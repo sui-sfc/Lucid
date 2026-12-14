@@ -1,0 +1,65 @@
+# Windows 版 lucid.exe を GitHub 上でビルドする。
+# - プッシュのたび: テストしてビルドし、Actions の実行結果ページに lucid.exe (zip) を置く
+# - v から始まるタグ (例: v0.1.0) を打ったとき: Releases ページにも添付する
+name: Windows build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch: # Actions タブから手動でも実行できる
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust (stable) を用意
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: ビルドキャッシュ
+        uses: Swatinem/rust-cache@v2
+
+      - name: テスト (解析エンジンとシェーダー)
+        run: cargo test --release --workspace
+
+      - name: ビルド
+        run: cargo build --release -p lucid
+
+      - name: 配布物をまとめる
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/lucid.exe dist/
+          Copy-Item README.md dist/
+
+      - name: Actions にアップロード
+        uses: actions/upload-artifact@v4
+        with:
+          name: lucid-windows-x64
+          path: dist/
+          retention-days: 30
+
+  release:
+    # タグを打ったときだけ Releases に添付する
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lucid-windows-x64
+          path: dist
+      - name: zip にまとめる
+        run: cd dist && zip -r ../lucid-windows-x64.zip .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: lucid-windows-x64.zip
+          generate_release_notes: true
