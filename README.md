@@ -6,6 +6,20 @@
 
 - 設計と技術選定の解説: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
+### ワイヤーモード (標準)
+
+歌詞の 1 行ごとに、言葉から選んだ形を 3D の線で描きます。線は歌に合わせて一筆書きのように伸び、感情や動きの語で変形します。
+
+| 「静かな街で 涙がこぼれる」→ 街並み・悲しみ | 「君と二人 手を繋いで走る」→ 2 つの形が並んで繋がる |
+|---|---|
+| ![city](docs/images/wire_city.jpg) | ![us](docs/images/wire_us.jpg) |
+| 「輝け 空に 響け この声」(サビ) → 光る球が膨らむ | 「Dance in the fire, we are free!」→ 2 つの炎が踊る |
+| ![sun](docs/images/wire_sun.jpg) | ![fire](docs/images/wire_fire.jpg) |
+| 「硝子の 心が 壊れた 夜」→「壊れた」の瞬間にハートが砕ける | 「花びらが舞う 春の風」→ 花が開いて揺れる |
+| ![break](docs/images/wire_break.jpg) | ![flower](docs/images/wire_flower.jpg) |
+
+### オーロラモード (V キーで切替)
+
 | ヴァース (歌詞「雨」→ 雨の粒子) | サビ前の溜め (BuildUp) |
 |---|---|
 | ![verse](docs/images/verse.jpg) | ![buildup](docs/images/buildup.jpg) |
@@ -39,6 +53,7 @@
 | F / F11 | 全画面 |
 | Esc | 全画面を解除 (通常時は終了) |
 | O | ファイルを開く |
+| V | ワイヤー / オーロラの表示切替 |
 | L | 歌詞の表示切替 |
 | H | 情報表示の切替 |
 | R | 解析をやり直す |
@@ -94,6 +109,7 @@ docs/
 - [x] テンポ / ビート / キー / コード / 曲構造の推定
 - [x] LRC 歌詞 (拡張 LRC の単語タイミング対応) と LRCLIB からの取得
 - [x] 歌詞のムード・モチーフ解析 (オフライン辞書)
+- [x] 歌詞の行ごとの感情・動き・人称・繰り返しの解析と、それに沿ったワイヤーアニメーション
 - [x] 先読み演出 (溜め・ドロップ)
 - [ ] Spotify 対応 (WASAPI ループバック + Windows メディアセッション)。方針は ARCHITECTURE.md の 8 章
 - [ ] ブルームなどのポストエフェクト、テーマの追加

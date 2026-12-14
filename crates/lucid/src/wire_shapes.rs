@@ -1,0 +1,453 @@
+//! ワイヤーの形を作る。どの形も原点中心・半径 1 前後の 3D の折れ線の集まりとして返す。
+//!
+//! 時間で動く形 (雨が落ちる・波がうねる・炎が揺れる) は、毎フレーム `t` を受け取って作り直す。
+//! 点の数は数百〜千程度なので、毎フレーム作っても負荷は小さい。
+
+use lucid_core::score::WireShape;
+use std::f32::consts::{PI, TAU};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+pub const fn v3(x: f32, y: f32, z: f32) -> V3 {
+    V3 { x, y, z }
+}
+
+impl V3 {
+    pub fn add(self, o: V3) -> V3 {
+        v3(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+    pub fn scale(self, k: f32) -> V3 {
+        v3(self.x * k, self.y * k, self.z * k)
+    }
+    pub fn len(self) -> f32 {
+        (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+    }
+    pub fn norm(self) -> V3 {
+        let l = self.len();
+        if l < 1e-6 { v3(0.0, 1.0, 0.0) } else { self.scale(1.0 / l) }
+    }
+    pub fn rot_y(self, a: f32) -> V3 {
+        let (s, c) = a.sin_cos();
+        v3(c * self.x + s * self.z, self.y, -s * self.x + c * self.z)
+    }
+    pub fn rot_x(self, a: f32) -> V3 {
+        let (s, c) = a.sin_cos();
+        v3(self.x, c * self.y - s * self.z, s * self.y + c * self.z)
+    }
+    pub fn rot_z(self, a: f32) -> V3 {
+        let (s, c) = a.sin_cos();
+        v3(c * self.x - s * self.y, s * self.x + c * self.y, self.z)
+    }
+}
+
+/// 1 本の折れ線。`u` は色のグラデーション位置 (0..1)。
+pub struct Poly {
+    pub pts: Vec<V3>,
+    pub u: f32,
+}
+
+/// 形を作るときに使う、音の今の状態。
+pub struct ShapeEnv<'a> {
+    pub t: f32,
+    pub energy: f32,
+    pub low: f32,
+    pub beat: f32,
+    pub spectrum: &'a [f32; 64],
+}
+
+/// 再現性のある乱数 (同じ歌詞なら同じ形にするため)。
+pub struct Rng(u32);
+impl Rng {
+    pub fn new(seed: u32) -> Self {
+        Rng(seed | 1)
+    }
+    pub fn f(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 >> 8) as f32 / (1u32 << 24) as f32
+    }
+    pub fn range(&mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.f()
+    }
+}
+
+fn circle(center: V3, r: f32, n: usize, plane: u8) -> Vec<V3> {
+    (0..=n)
+        .map(|i| {
+            let a = TAU * i as f32 / n as f32;
+            let (c, s) = (a.cos() * r, a.sin() * r);
+            center.add(match plane {
+                0 => v3(c, s, 0.0), // XY
+                1 => v3(c, 0.0, s), // XZ
+                _ => v3(0.0, c, s), // YZ
+            })
+        })
+        .collect()
+}
+
+fn line(a: V3, b: V3) -> Vec<V3> {
+    vec![a, b]
+}
+
+pub fn generate(shape: WireShape, seed: u32, env: &ShapeEnv) -> Vec<Poly> {
+    let mut rng = Rng::new(seed);
+    let t = env.t;
+    let mut out: Vec<Vec<V3>> = Vec::new();
+    match shape {
+        WireShape::Rain => {
+            for _ in 0..70 {
+                let (x, z, ph, sp) = (rng.range(-1.7, 1.7), rng.range(-1.0, 1.0), rng.f(), rng.range(0.7, 1.3));
+                let y = 1.4 - ((ph + t * 0.55 * sp) % 1.0) * 2.8;
+                out.push(line(v3(x, y, z), v3(x - 0.02, y - 0.16 * sp, z)));
+            }
+            for _ in 0..5 {
+                let (x, z, ph) = (rng.range(-1.2, 1.2), rng.range(-0.8, 0.8), rng.f());
+                let k = (ph + t * 0.45) % 1.0;
+                out.push(circle(v3(x, -1.15, z), 0.05 + 0.45 * k, 28, 1));
+            }
+        }
+        WireShape::Snowflake => {
+            for arm in 0..6 {
+                let a = TAU * arm as f32 / 6.0 + t * 0.1;
+                let dir = v3(a.cos(), a.sin(), 0.0);
+                out.push(line(v3(0.0, 0.0, 0.0), dir));
+                for (pos, len) in [(0.35, 0.28), (0.6, 0.22), (0.82, 0.12)] {
+                    let base = dir.scale(pos);
+                    for side in [-1.0f32, 1.0] {
+                        let b = a + side * PI / 3.0;
+                        out.push(line(base, base.add(v3(b.cos() * len, b.sin() * len, 0.0))));
+                    }
+                }
+            }
+            out.push(circle(v3(0.0, 0.0, 0.0), 0.18, 6, 0));
+            for i in 0..10 {
+                let (x, ph) = (rng.range(-1.7, 1.7), rng.f());
+                let y = 1.3 - ((ph + t * 0.08) % 1.0) * 2.6;
+                let mut c = circle(v3(x + 0.1 * (t + i as f32).sin(), y, rng.range(-0.6, 0.6)), 0.05, 6, 0);
+                c.iter_mut().for_each(|p| *p = p.rot_y(t + i as f32));
+                out.push(c);
+            }
+        }
+        WireShape::Star => {
+            let star = |z: f32| -> Vec<V3> {
+                (0..=10)
+                    .map(|i| {
+                        let a = PI / 2.0 + TAU * i as f32 / 10.0;
+                        let r = if i % 2 == 0 { 1.0 } else { 0.42 };
+                        v3(a.cos() * r, a.sin() * r, z)
+                    })
+                    .collect()
+            };
+            let (front, back) = (star(0.18), star(-0.18));
+            for i in (0..10).step_by(2) {
+                out.push(line(front[i], back[i]));
+                out.push(line(front[i], v3(0.0, 0.0, 0.55)));
+                out.push(line(back[i], v3(0.0, 0.0, -0.55)));
+            }
+            out.push(front);
+            out.push(back);
+            for _ in 0..8 {
+                let c = v3(rng.range(-1.6, 1.6), rng.range(-1.0, 1.0), rng.range(-0.8, 0.8));
+                let s = 0.05 + 0.04 * (t * 3.0 + c.x * 7.0).sin().abs();
+                out.push(line(c.add(v3(-s, 0.0, 0.0)), c.add(v3(s, 0.0, 0.0))));
+                out.push(line(c.add(v3(0.0, -s, 0.0)), c.add(v3(0.0, s, 0.0))));
+            }
+        }
+        WireShape::Moon => {
+            let r = 0.8;
+            for i in 1..7 {
+                let lat = -PI / 2.0 + PI * i as f32 / 7.0;
+                out.push(circle(v3(0.0, r * lat.sin(), 0.0), r * lat.cos(), 40, 1));
+            }
+            for i in 0..10 {
+                let mut c = circle(v3(0.0, 0.0, 0.0), r, 40, 0);
+                let a = PI * i as f32 / 10.0;
+                c.iter_mut().for_each(|p| *p = p.rot_y(a));
+                out.push(c);
+            }
+            let mut ring = circle(v3(0.0, 0.0, 0.0), 1.35, 64, 1);
+            ring.iter_mut().for_each(|p| *p = p.rot_x(0.35));
+            out.push(ring);
+        }
+        WireShape::Sun | WireShape::Burst => {
+            let r = if shape == WireShape::Sun { 0.62 } else { 0.72 + 0.12 * env.beat };
+            out.extend(icosphere_edges(r));
+            let rays = if shape == WireShape::Sun { 36 } else { 22 };
+            for i in 0..rays {
+                // 黄金角で球面に散らす
+                let k = (i as f32 + 0.5) / rays as f32;
+                let (phi, th) = ((1.0 - 2.0 * k).acos(), PI * (1.0 + 5f32.sqrt()) * i as f32);
+                let d = v3(phi.sin() * th.cos(), phi.cos(), phi.sin() * th.sin());
+                let band = env.spectrum[(i * 64 / rays).min(63)];
+                let len = if shape == WireShape::Sun { 0.25 + 0.6 * band } else { 0.3 + 0.9 * band * (0.5 + env.energy) };
+                out.push(line(d.scale(r + 0.08), d.scale(r + 0.08 + len)));
+            }
+        }
+        WireShape::Waves => {
+            let (nx, nz) = (26, 12);
+            let h = |x: f32, z: f32| -0.25 + (0.16 + 0.12 * env.low) * (x * 2.4 + t * 1.5).sin() * (z * 1.8 + t * 0.9).cos() + 0.05 * (x * 6.0 - t * 3.0).sin();
+            for j in 0..=nz {
+                let z = -1.2 + 2.4 * j as f32 / nz as f32;
+                out.push((0..=nx).map(|i| { let x = -1.7 + 3.4 * i as f32 / nx as f32; v3(x, h(x, z), z) }).collect());
+            }
+            for i in (0..=nx).step_by(2) {
+                let x = -1.7 + 3.4 * i as f32 / nx as f32;
+                out.push((0..=nz).map(|j| { let z = -1.2 + 2.4 * j as f32 / nz as f32; v3(x, h(x, z), z) }).collect());
+            }
+        }
+        WireShape::Flame => {
+            let n = 16;
+            for i in 0..n {
+                let a = TAU * i as f32 / n as f32;
+                let r0 = 0.5 + 0.1 * rng.f();
+                let h = 1.2 + 0.6 * env.energy + 0.3 * rng.f();
+                let k = 16;
+                out.push(
+                    (0..=k)
+                        .map(|j| {
+                            let f = j as f32 / k as f32;
+                            let r = r0 * (1.0 - f).powf(0.8);
+                            let sway = 0.18 * f * (t * 4.0 + i as f32 * 1.7 + f * 6.0).sin();
+                            v3(r * a.cos() + sway, -0.9 + h * f, r * a.sin() + 0.5 * sway)
+                        })
+                        .collect(),
+                );
+            }
+            for j in 0..4 {
+                let y = -0.9 + 0.25 * j as f32;
+                out.push(circle(v3(0.0, y, 0.0), 0.5 * (1.0 - 0.18 * j as f32), 32, 1));
+            }
+        }
+        WireShape::Flower => {
+            for (layer, (k, rad, rot)) in [(5.0f32, 1.0f32, 0.0f32), (5.0, 0.72, 0.31), (8.0, 0.45, 0.0)].into_iter().enumerate() {
+                let n = 220;
+                out.push(
+                    (0..=n)
+                        .map(|i| {
+                            let a = TAU * i as f32 / n as f32;
+                            let r = rad * (k * a / 2.0).cos().abs().powf(0.6);
+                            let z = 0.35 * (r / rad).powi(2) - 0.1 * layer as f32;
+                            v3(r * (a + rot).cos(), r * (a + rot).sin(), z)
+                        })
+                        .collect(),
+                );
+            }
+            out.push(circle(v3(0.0, 0.0, -0.05), 0.12, 16, 0));
+            out.push((0..=20).map(|i| { let f = i as f32 / 20.0; v3(0.15 * (f * 3.0).sin(), -f * 1.4, -0.3 - 0.3 * f) }).collect());
+        }
+        WireShape::Wind => {
+            for i in 0..11 {
+                let base = -0.9 + 1.8 * i as f32 / 10.0;
+                let ph = rng.f() * TAU;
+                out.push(
+                    (0..=48)
+                        .map(|j| {
+                            let x = -1.8 + 3.6 * j as f32 / 48.0;
+                            v3(x, base + 0.22 * (x * 1.6 + t * 1.3 + ph).sin(), 0.45 * (x * 0.8 + ph).sin())
+                        })
+                        .collect(),
+                );
+            }
+        }
+        WireShape::Heart => {
+            let curve = |s: f32| v3(16.0 * s.sin().powi(3) / 17.0, (13.0 * s.cos() - 5.0 * (2.0 * s).cos() - 2.0 * (3.0 * s).cos() - (4.0 * s).cos()) / 17.0 + 0.1, 0.0);
+            let layers = [-0.3f32, -0.15, 0.0, 0.15, 0.3];
+            for z in layers {
+                let k = (1.0 - (z / 0.36).powi(2)).max(0.0).sqrt();
+                out.push((0..=80).map(|i| { let p = curve(TAU * i as f32 / 80.0); v3(p.x * k, p.y * k, z) }).collect());
+            }
+            for i in (0..80).step_by(8) {
+                let p = curve(TAU * i as f32 / 80.0);
+                out.push(layers.iter().map(|&z| { let k = (1.0 - (z / 0.36).powi(2)).max(0.0).sqrt(); v3(p.x * k, p.y * k, z) }).collect());
+            }
+        }
+        WireShape::Tear => {
+            // 雫: 下が丸く上が尖った回転体
+            let prof = |s: f32| (0.55 * s.sin() * (s / 2.0).sin().powf(1.5), -0.75 * s.cos());
+            for m in 0..12 {
+                let a = TAU * m as f32 / 12.0;
+                out.push((0..=30).map(|i| { let (r, y) = prof(PI * i as f32 / 30.0); v3(r * a.cos(), -y + 0.1, r * a.sin()) }).collect());
+            }
+            for i in [6, 12, 18, 24] {
+                let (r, y) = prof(PI * i as f32 / 30.0);
+                out.push(circle(v3(0.0, -y + 0.1, 0.0), r, 36, 1));
+            }
+        }
+        WireShape::Constellation => {
+            let pts: Vec<V3> = (0..34)
+                .map(|_| {
+                    let (u, v) = (rng.range(-1.0, 1.0), rng.f() * TAU);
+                    let s = (1.0 - u * u).sqrt();
+                    v3(s * v.cos(), u, s * v.sin()).scale(rng.range(0.9, 1.4))
+                })
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            for (i, p) in pts.iter().enumerate() {
+                let mut d: Vec<(f32, usize)> = pts.iter().enumerate().filter(|(j, _)| *j != i).map(|(j, q)| (v3(p.x - q.x, p.y - q.y, p.z - q.z).len(), j)).collect();
+                d.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for &(_, j) in d.iter().take(2) {
+                    if seen.insert((i.min(j), i.max(j))) {
+                        out.push(line(*p, pts[j]));
+                    }
+                }
+                let s = 0.03 + 0.03 * (t * 2.0 + i as f32).sin().abs();
+                out.push(line(p.add(v3(-s, 0.0, 0.0)), p.add(v3(s, 0.0, 0.0))));
+                out.push(line(p.add(v3(0.0, -s, 0.0)), p.add(v3(0.0, s, 0.0))));
+            }
+        }
+        WireShape::City => {
+            for row in 0..2 {
+                let z = if row == 0 { 0.3 } else { -0.5 };
+                let mut x = -1.7;
+                while x < 1.6 {
+                    let w = rng.range(0.16, 0.32);
+                    let h = rng.range(0.3, 1.3) * if row == 0 { 0.8 } else { 1.2 };
+                    let d = 0.25;
+                    out.extend(box_edges(v3(x, -0.9, z), v3(x + w, -0.9 + h, z + d)));
+                    // 窓の明かり (高音で瞬く)
+                    let floors = (h / 0.16) as usize;
+                    for f in 1..floors {
+                        if rng.f() < 0.35 + 0.4 * env.energy {
+                            let y = -0.9 + f as f32 * 0.16;
+                            out.push(line(v3(x + 0.04, y, z + d), v3(x + w - 0.04, y, z + d)));
+                        }
+                    }
+                    x += w + rng.range(0.03, 0.1);
+                }
+            }
+        }
+        WireShape::Knot => {
+            for strand in 0..3 {
+                let off = strand as f32 * 0.025;
+                out.push(
+                    (0..=300)
+                        .map(|i| {
+                            let s = TAU * i as f32 / 300.0 + off;
+                            let r = 0.62 + 0.28 * (3.0 * s).cos();
+                            v3(r * (2.0 * s).cos(), r * (2.0 * s).sin(), 0.32 * (3.0 * s).sin())
+                        })
+                        .collect(),
+                );
+            }
+        }
+        WireShape::Curtain => {
+            for i in 0..20 {
+                let x0 = -1.5 + 3.0 * i as f32 / 19.0;
+                let len = rng.range(1.2, 2.0);
+                out.push(
+                    (0..=20)
+                        .map(|j| {
+                            let f = j as f32 / 20.0;
+                            let y = 1.0 - len * f;
+                            v3(x0 + 0.06 * f * (t * 0.8 + i as f32 + f * 3.0).sin(), y, 0.15 * (x0 * 2.0).sin())
+                        })
+                        .collect(),
+                );
+            }
+            out.push((0..=40).map(|i| v3(-1.6 + 3.2 * i as f32 / 40.0, 1.0, 0.15 * ((-1.6 + 3.2 * i as f32 / 40.0) * 2.0).sin())).collect());
+        }
+        WireShape::Spikes => {
+            for _ in 0..44 {
+                let (u, v) = (rng.range(-1.0, 1.0), rng.f() * TAU);
+                let s = (1.0 - u * u).sqrt();
+                let d = v3(s * v.cos(), u, s * v.sin());
+                let len = rng.range(0.5, 1.25) * (0.8 + 0.4 * env.energy);
+                let mid = d.scale(len * 0.5).add(v3(rng.range(-0.08, 0.08), rng.range(-0.08, 0.08), 0.0));
+                out.push(vec![d.scale(0.15), mid, d.scale(len)]);
+            }
+            out.push((0..=24).map(|i| { let a = TAU * i as f32 / 24.0; let r = if i % 2 == 0 { 0.5 } else { 0.32 }; v3(a.cos() * r, a.sin() * r, 0.0) }).collect());
+        }
+        WireShape::Cage => {
+            let g = [-0.7f32, -0.233, 0.233, 0.7];
+            for &a in &g {
+                for &b in &g {
+                    out.push(line(v3(-0.7, a, b), v3(0.7, a, b)));
+                    out.push(line(v3(a, -0.7, b), v3(a, 0.7, b)));
+                    out.push(line(v3(a, b, -0.7), v3(a, b, 0.7)));
+                }
+            }
+        }
+        WireShape::Torus => {
+            let (rr, r) = (0.8, 0.3);
+            for i in 0..20 {
+                let a = TAU * i as f32 / 20.0;
+                let mut ring = circle(v3(0.0, 0.0, 0.0), r, 20, 0);
+                ring.iter_mut().for_each(|p| *p = v3(p.x + rr, p.y, p.z).rot_y(-a));
+                out.push(ring);
+            }
+            for j in 0..6 {
+                let b = TAU * j as f32 / 6.0;
+                out.push(circle(v3(0.0, r * b.sin(), 0.0), rr + r * b.cos(), 60, 1));
+            }
+        }
+        WireShape::Helix => {
+            let n = 120;
+            let pt = |i: usize, ph: f32| {
+                let f = i as f32 / n as f32;
+                let a = f * TAU * 3.5 + ph + t * 0.6;
+                v3(0.45 * a.cos(), -1.1 + 2.2 * f, 0.45 * a.sin())
+            };
+            out.push((0..=n).map(|i| pt(i, 0.0)).collect());
+            out.push((0..=n).map(|i| pt(i, PI)).collect());
+            for i in (0..=n).step_by(6) {
+                out.push(line(pt(i, 0.0), pt(i, PI)));
+            }
+        }
+        WireShape::Tunnel => {
+            let n = 14;
+            for i in 0..n {
+                let z = ((i as f32 / n as f32 + t * 0.22) % 1.0) * 4.5 - 3.5;
+                let mut ring = circle(v3(0.0, 0.0, z), 1.0, 8, 0);
+                ring.iter_mut().for_each(|p| *p = p.rot_z(z * 0.3));
+                out.push(ring);
+            }
+            for k in 0..8 {
+                let a = TAU * k as f32 / 8.0;
+                out.push(line(v3(a.cos(), a.sin(), -3.5).rot_z(-1.05), v3(a.cos(), a.sin(), 1.0).rot_z(0.3)));
+            }
+        }
+    }
+    let n = out.len().max(1) as f32;
+    out.into_iter().enumerate().map(|(i, pts)| Poly { pts, u: i as f32 / n }).collect()
+}
+
+fn box_edges(a: V3, b: V3) -> Vec<Vec<V3>> {
+    let c = |x: bool, y: bool, z: bool| v3(if x { b.x } else { a.x }, if y { b.y } else { a.y }, if z { b.z } else { a.z });
+    vec![
+        vec![c(false, false, false), c(true, false, false), c(true, false, true), c(false, false, true), c(false, false, false)],
+        vec![c(false, true, false), c(true, true, false), c(true, true, true), c(false, true, true), c(false, true, false)],
+        line(c(false, false, false), c(false, true, false)),
+        line(c(true, false, false), c(true, true, false)),
+        line(c(true, false, true), c(true, true, true)),
+        line(c(false, false, true), c(false, true, true)),
+    ]
+}
+
+/// 正二十面体を 1 回分割した球の辺。
+fn icosphere_edges(r: f32) -> Vec<Vec<V3>> {
+    let p = (1.0 + 5f32.sqrt()) / 2.0;
+    let v = [
+        v3(-1.0, p, 0.0), v3(1.0, p, 0.0), v3(-1.0, -p, 0.0), v3(1.0, -p, 0.0),
+        v3(0.0, -1.0, p), v3(0.0, 1.0, p), v3(0.0, -1.0, -p), v3(0.0, 1.0, -p),
+        v3(p, 0.0, -1.0), v3(p, 0.0, 1.0), v3(-p, 0.0, -1.0), v3(-p, 0.0, 1.0),
+    ];
+    let f: [[usize; 3]; 20] = [
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ];
+    let mut edges = Vec::new();
+    for tri in f {
+        let (a, b, c) = (v[tri[0]].norm(), v[tri[1]].norm(), v[tri[2]].norm());
+        let (ab, bc, ca) = (a.add(b).norm(), b.add(c).norm(), c.add(a).norm());
+        // 各三角形を 4 つに割り、外周と内側の三角形を描く (共有辺の重複は見た目に影響しない)
+        edges.push(vec![a, ab, b, bc, c, ca, a].into_iter().map(|p| p.scale(r)).collect());
+        edges.push(vec![ab, bc, ca, ab].into_iter().map(|p| p.scale(r)).collect());
+    }
+    edges
+}

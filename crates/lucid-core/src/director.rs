@@ -12,11 +12,13 @@
 //! | サビ (Climax) | 補色寄りのアクセントで場面転換 |
 //! | コード | 主音からの五度圏の距離で色相を少し揺らす |
 //! | サビの手前 | BuildUp (溜め) と Drop (一撃) のキュー |
+//! | 歌詞の行 (モチーフ > 感情) | ワイヤーの形 ([`WireShape`]) |
+//! | 歌詞の無い区間 | 区間の役割に応じたワイヤーの形 |
 
 use crate::color::{mix_hue, oklch};
 use crate::decode::TrackMeta;
-use crate::lyrics::LyricsAnalysis;
-use crate::lyrics::lexicon::Motif;
+use crate::lyrics::lexicon::{Action, Emotion, Motif};
+use crate::lyrics::{EventKind, LyricsAnalysis};
 use crate::score::*;
 
 pub fn direct(meta: &TrackMeta, music: MusicFeatures, lyrics: Option<LyricsAnalysis>) -> VisualScore {
@@ -43,12 +45,13 @@ pub fn direct(meta: &TrackMeta, music: MusicFeatures, lyrics: Option<LyricsAnaly
         .collect();
 
     let cues = make_cues(&music);
+    let wire = wire_scenes(&music, lyrics.as_ref());
     VisualScore {
         version: SCORE_VERSION,
         meta: meta.clone(),
         music,
         lyrics,
-        direction: Direction { mood, palettes, cues, chord_hue },
+        direction: Direction { mood, palettes, cues, chord_hue, wire },
     }
 }
 
@@ -157,4 +160,171 @@ fn make_cues(m: &MusicFeatures) -> Vec<Cue> {
     }
     cues.sort_by(|a, b| a.start.total_cmp(&b.start));
     cues
+}
+
+/// 歌詞のモチーフ → ワイヤーの形。
+pub fn motif_shape(m: Motif) -> WireShape {
+    match m {
+        Motif::Rain => WireShape::Rain,
+        Motif::Snow => WireShape::Snowflake,
+        Motif::Star => WireShape::Star,
+        Motif::Moon => WireShape::Moon,
+        Motif::Sun => WireShape::Sun,
+        Motif::Sea => WireShape::Waves,
+        Motif::Fire => WireShape::Flame,
+        Motif::Flower => WireShape::Flower,
+        Motif::Wind => WireShape::Wind,
+        Motif::Heart => WireShape::Heart,
+        Motif::Tears => WireShape::Tear,
+        Motif::Night => WireShape::Constellation,
+        Motif::City => WireShape::City,
+        Motif::Dream => WireShape::Knot,
+    }
+}
+
+/// 感情 → ワイヤーの形 (モチーフの無い行用)。
+pub fn emotion_shape(e: Emotion) -> Option<WireShape> {
+    Some(match e {
+        Emotion::Joy => WireShape::Burst,
+        Emotion::Sadness => WireShape::Curtain,
+        Emotion::Anger => WireShape::Spikes,
+        Emotion::Fear => WireShape::Cage,
+        Emotion::Love => WireShape::Heart,
+        Emotion::Calm => WireShape::Torus,
+        Emotion::Hope => WireShape::Helix,
+        Emotion::Neutral => return None,
+    })
+}
+
+/// 曲の区間 → ワイヤーの形 (歌詞の無い部分用)。
+fn section_shape(s: &Section) -> (WireShape, Vec<Action>) {
+    match s.kind {
+        SectionKind::Intro | SectionKind::Outro => (WireShape::Torus, vec![]),
+        SectionKind::Build => (WireShape::Tunnel, vec![Action::Rise]),
+        SectionKind::Climax => (WireShape::Burst, vec![Action::Spin, Action::Shout]),
+        SectionKind::Break => (WireShape::Waves, vec![Action::Sway]),
+        SectionKind::Verse => match s.label.as_str() {
+            "A" => (WireShape::Helix, vec![]),
+            "B" => (WireShape::Cage, vec![Action::Spin]),
+            _ => (WireShape::Knot, vec![]),
+        },
+    }
+}
+
+fn hash(s: &str) -> u32 {
+    s.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
+/// 曲全体をワイヤーの場面で隙間なく埋める。
+/// 歌詞の行がある所は行から、無い所 (前奏・間奏) は曲の区間から場面を作る。
+fn wire_scenes(m: &MusicFeatures, lyrics: Option<&LyricsAnalysis>) -> Vec<WireScene> {
+    let section_at = |t: f64| m.sections.iter().find(|s| t >= s.start && t < s.end).or(m.sections.last());
+    let song_motif = lyrics.and_then(|l| l.motifs.first()).map(|x| x.0);
+    let song_emotion = lyrics.map(|l| l.emotion).unwrap_or_default();
+
+    // 歌詞の行の場面
+    let mut lyric: Vec<WireScene> = Vec::new();
+    if let Some(l) = lyrics {
+        for (i, line) in l.lines.iter().enumerate() {
+            let sec = section_at(line.start);
+            let shape = line
+                .motifs
+                .first()
+                .map(|&m| motif_shape(m))
+                .or_else(|| emotion_shape(line.emotion))
+                .or_else(|| song_motif.map(motif_shape))
+                .or_else(|| sec.map(|s| section_shape(s).0))
+                .unwrap_or(WireShape::Torus);
+            let climax = sec.is_some_and(|s| s.kind == SectionKind::Climax);
+            let energy = sec.map(|s| s.energy).unwrap_or(0.5);
+            let intensity = (0.55 * line.intensity + 0.35 * energy + if climax { 0.2 } else { 0.0 }).clamp(0.0, 1.0);
+            let events = line
+                .events
+                .iter()
+                .filter_map(|e| match e.kind {
+                    EventKind::Action(a) => Some((e.t, a)),
+                    _ => None,
+                })
+                .collect();
+            lyric.push(WireScene {
+                start: line.start,
+                end: line.end,
+                shape,
+                emotion: if line.emotion == Emotion::Neutral { song_emotion } else { line.emotion },
+                actions: line.actions.clone(),
+                person: line.person,
+                intensity,
+                seed: hash(&line.text),
+                line: Some(i),
+                events,
+            });
+        }
+    }
+
+    // 隙間を区間の場面で埋める。1 秒未満の隙間は前の行を延ばして、細切れの場面を作らない
+    let mut out: Vec<WireScene> = Vec::new();
+    let mut cursor = 0.0;
+    let fill = |out: &mut Vec<WireScene>, from: f64, to: f64| {
+        for s in m.sections.iter().filter(|s| s.end > from && s.start < to) {
+            let (a, b) = (s.start.max(from), s.end.min(to));
+            if b - a < 0.05 {
+                continue;
+            }
+            let (shape, actions) = section_shape(s);
+            out.push(WireScene {
+                start: a,
+                end: b,
+                shape,
+                emotion: song_emotion,
+                actions,
+                person: None,
+                intensity: (0.3 + 0.7 * s.energy).clamp(0.0, 1.0),
+                seed: hash(&s.label).wrapping_add(s.start as u32),
+                line: None,
+                events: vec![],
+            });
+        }
+    };
+    for sc in lyric {
+        if sc.start - cursor >= 1.0 {
+            fill(&mut out, cursor, sc.start);
+        } else if let Some(prev) = out.last_mut() {
+            prev.end = sc.start;
+        }
+        cursor = sc.end;
+        out.push(sc);
+    }
+    if m.duration - cursor >= 1.0 {
+        fill(&mut out, cursor, m.duration);
+    } else if let Some(prev) = out.last_mut() {
+        prev.end = m.duration;
+    }
+    // 0.8 秒未満の場面は短すぎて形が描き切れないので、前の場面に吸収させる
+    let mut merged: Vec<WireScene> = Vec::with_capacity(out.len());
+    for sc in out {
+        match merged.last_mut() {
+            Some(prev) if sc.end - sc.start < 0.8 && sc.line.is_none() => prev.end = sc.end,
+            Some(prev) if prev.end - prev.start < 0.8 && prev.line.is_none() => {
+                let start = prev.start;
+                *prev = WireScene { start, ..sc };
+            }
+            _ => merged.push(sc),
+        }
+    }
+    let mut out = merged;
+    if out.is_empty() {
+        out.push(WireScene {
+            start: 0.0,
+            end: m.duration,
+            shape: WireShape::Torus,
+            emotion: song_emotion,
+            actions: vec![],
+            person: None,
+            intensity: 0.5,
+            seed: 1,
+            line: None,
+            events: vec![],
+        });
+    }
+    out
 }

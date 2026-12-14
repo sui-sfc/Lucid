@@ -27,7 +27,7 @@ pub struct Globals {
     pub col_bg: [f32; 4],
     pub col_main: [f32; 4],
     pub col_accent: [f32; 4],
-    /// フェードイン, 再生中か, 歌詞の表示中 (0..1), 未使用
+    /// フェードイン, 再生中か, 歌詞の表示中 (0..1), ワイヤーモード (0..1)
     pub misc: [f32; 4],
     pub spectrum: [[f32; 4]; BANDS / 4],
 }
@@ -94,6 +94,9 @@ pub struct VisualState {
     fade_in: f32,
     rng: u32,
     pub style: Style,
+    /// ワイヤーモードのとき 1 (背景と粒子を控えめにする)。切り替えはなめらかに
+    pub wire_mode: f32,
+    wire_target: f32,
     /// 曲全体の代表モチーフ
     song_motif: Option<Motif>,
 }
@@ -114,12 +117,21 @@ impl VisualState {
             fade_in: 0.0,
             rng: 0x1234_5678,
             style: Style::Burst,
+            wire_mode: 1.0,
+            wire_target: 1.0,
             song_motif: None,
         }
     }
 
+    pub fn set_wire_mode(&mut self, on: bool) {
+        self.wire_target = if on { 1.0 } else { 0.0 };
+    }
+
     pub fn reset_for(&mut self, score: &VisualScore) {
+        let target = self.wire_target;
         *self = Self::new();
+        self.wire_target = target;
+        self.wire_mode = target;
         self.song_motif = score.lyrics.as_ref().and_then(|l| l.motifs.first()).map(|m| m.0);
         self.style = Style::from_motif(self.song_motif);
     }
@@ -146,6 +158,8 @@ impl VisualState {
         decay(&mut self.beat_pulse, 0.18);
         decay(&mut self.down_pulse, 0.35);
         decay(&mut self.onset_pulse, 0.12);
+        self.wire_mode += (self.wire_target - self.wire_mode) * (1.0 - (-dt / 0.4).exp());
+        let wire_mode = self.wire_mode;
 
         let Some(score) = score else {
             // 曲が無いときは待機画面としてゆっくり動かす
@@ -156,7 +170,7 @@ impl VisualState {
             g.col_main = [0.25, 0.3, 0.6, 1.0];
             g.col_accent = [0.6, 0.3, 0.7, 1.0];
             g.energy = [0.2, 0.1, 0.1, 0.1];
-            g.misc = [1.0, 0.0, 0.0, 0.0];
+            g.misc = [1.0, 0.0, 0.0, wire_mode];
             self.step_particles(dt, aspect);
             return;
         };
@@ -269,7 +283,7 @@ impl VisualState {
         g.col_bg = rgba(colors[0]);
         g.col_main = rgba(colors[1]);
         g.col_accent = rgba(colors[2]);
-        g.misc = [self.fade_in, playing as u8 as f32, self.lyric_presence, 0.0];
+        g.misc = [self.fade_in, playing as u8 as f32, self.lyric_presence, wire_mode];
 
         // ── 粒子の発生 ──
         if jumped {

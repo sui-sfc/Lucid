@@ -16,3 +16,8 @@ fn background_shader_is_valid() {
 fn particle_shader_is_valid() {
     validate("particles.wgsl", include_str!("../src/shaders/particles.wgsl"));
 }
+
+#[test]
+fn wire_shader_is_valid() {
+    validate("wire.wgsl", include_str!("../src/shaders/wire.wgsl"));
+}

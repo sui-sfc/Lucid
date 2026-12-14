@@ -10,6 +10,8 @@ mod loader;
 mod player;
 mod render;
 mod visual;
+mod wire;
+mod wire_shapes;
 
 use loader::{LoadEvent, Loaded};
 use lucid_core::VisualScore;
@@ -21,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use visual::VisualState;
+use wire::WireLayer;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
@@ -48,6 +51,9 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     visual: VisualState,
+    wire: WireLayer,
+    /// true = ワイヤーモード (歌詞に沿った線画が主役)、false = オーロラモード
+    wire_mode: bool,
     song: Option<Song>,
     /// 画面中央に出すメッセージ (読み込み中・エラーなど)
     status: Option<String>,
@@ -159,6 +165,10 @@ impl App {
                 "o" => self.open_dialog(),
                 "h" => self.show_hud = !self.show_hud,
                 "l" => self.show_lyrics = !self.show_lyrics,
+                "v" => {
+                    self.wire_mode = !self.wire_mode;
+                    self.visual.set_wire_mode(self.wire_mode);
+                }
                 "r" => {
                     if let Some(p) = self.song.as_ref().map(|s| s.path.clone()) {
                         self.open(p, true);
@@ -187,12 +197,16 @@ impl App {
         let size = renderer.size();
 
         let mut text = TextFrame::default();
+        let mut spectrum = [0.0f32; BANDS];
+        let mut song_t = 0.0;
         match self.song.as_mut() {
             Some(s) => {
                 let t = s.player.position();
                 let playing = s.player.is_playing();
                 let frame_pos = (t * s.player.sample_rate as f64) as usize;
                 let bands = *s.spectrum.update(&s.samples, s.channels, frame_pos, if playing { dt } else { dt * 0.3 });
+                spectrum = bands;
+                song_t = t;
                 self.visual.update(Some(&s.score), t, dt, size, playing, &bands);
                 if self.show_lyrics {
                     let (lyric, next) = lyric_at(&s.score, t);
@@ -201,7 +215,7 @@ impl App {
                 }
                 let idle = self.last_input.elapsed() > Duration::from_secs(4);
                 if self.show_hud && (!idle || !playing) {
-                    text.hud = Some(hud(s, t, playing));
+                    text.hud = Some(hud(s, t, playing, self.wire_mode));
                 }
                 if !playing && t < 0.01 {
                     text.center = Some("Space で再生".into());
@@ -217,11 +231,24 @@ impl App {
         text.beat_pulse = self.visual.globals.beat[1];
         let a = self.visual.globals.col_accent;
         text.accent = [a[0], a[1], a[2]];
-        renderer.render(&self.visual, &text);
+
+        if self.visual.wire_mode > 0.01 {
+            let g = &self.visual.globals;
+            let frame = wire::Frame { song_t, vt: g.res_time[2], g, aspect: size.0 / size.1.max(1.0), spectrum: &spectrum };
+            self.wire.update(self.song.as_ref().map(|s| &s.score), &frame);
+            // モード切替中はワイヤー全体を薄くしてなめらかに出し入れする
+            let k = self.visual.wire_mode;
+            if k < 0.99 {
+                self.wire.segs.iter_mut().for_each(|s| s.color[3] *= k);
+            }
+        } else {
+            self.wire.segs.clear();
+        }
+        renderer.render(&self.visual, &self.wire.segs, &text);
     }
 }
 
-fn hud(s: &Song, t: f64, playing: bool) -> String {
+fn hud(s: &Song, t: f64, playing: bool, wire_mode: bool) -> String {
     let m = &s.score.music;
     let meta = &s.score.meta;
     let title = meta.title.clone().unwrap_or_else(|| file_name(&s.path));
@@ -235,8 +262,21 @@ fn hud(s: &Song, t: f64, playing: bool) -> String {
         None => "歌詞: なし (音から演出)".into(),
     };
     let mood = s.score.direction.mood;
+    let wire = if wire_mode {
+        s.score
+            .wire_at(t)
+            .map(|i| {
+                let w = &s.score.direction.wire[i];
+                let acts = if w.actions.is_empty() { String::new() } else { format!(" · 動き {:?}", w.actions) };
+                let person = w.person.map(|p| format!(" · 人称 {p:?}")).unwrap_or_default();
+                format!("\nワイヤー: {:?} · {}{acts}{person}", w.shape, w.emotion.label_ja())
+            })
+            .unwrap_or_default()
+    } else {
+        "\n表示: オーロラ".into()
+    };
     format!(
-        "{title}{artist}\n{} {} / {}   音量 {:.0}%\n{} · {bpm} · 区間 {section} · コード {chord}\nムード 快さ {:+.2} / 激しさ {:.2}   {lyrics}{}\n\n[Space] 再生/停止  [←→] 5秒移動  [↑↓] 音量  [F] 全画面  [O] 開く  [L] 歌詞  [H] 情報  [R] 再解析",
+        "{title}{artist}\n{} {} / {}   音量 {:.0}%\n{} · {bpm} · 区間 {section} · コード {chord}\nムード 快さ {:+.2} / 激しさ {:.2}   {lyrics}{}{wire}\n\n[Space] 再生/停止  [←→] 5秒移動  [↑↓] 音量  [F] 全画面  [O] 開く  [V] 表示切替  [L] 歌詞  [H] 情報  [R] 再解析",
         if playing { "▶" } else { "❚❚" },
         mmss(t),
         mmss(m.duration),
@@ -342,6 +382,8 @@ fn main() -> anyhow::Result<()> {
         window: None,
         renderer: None,
         visual: VisualState::new(),
+        wire: WireLayer::new(),
+        wire_mode: true,
         song: None,
         status: None,
         loading: false,

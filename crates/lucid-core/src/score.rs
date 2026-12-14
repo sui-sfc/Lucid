@@ -5,10 +5,11 @@
 
 use crate::decode::TrackMeta;
 use crate::lyrics::LyricsAnalysis;
+use crate::lyrics::lexicon::{Action, Emotion, Person};
 use serde::{Deserialize, Serialize};
 
 /// 形式を変えたら上げる。古いキャッシュは読み捨てて再解析する。
-pub const SCORE_VERSION: u32 = 1;
+pub const SCORE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualScore {
@@ -150,6 +151,56 @@ pub struct Direction {
     pub cues: Vec<Cue>,
     /// コードごとの色相のずらし量 (ラジアン)。chords と同じ並び
     pub chord_hue: Vec<f32>,
+    /// ワイヤーアニメーションの場面 (時刻順・隙間なし)
+    pub wire: Vec<WireScene>,
+}
+
+/// ワイヤーで描く形。歌詞のモチーフ・感情、または曲の区間から選ばれる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireShape {
+    // 情景 (歌詞のモチーフ)
+    Rain,
+    Snowflake,
+    Star,
+    Moon,
+    Sun,
+    Waves,
+    Flame,
+    Flower,
+    Wind,
+    Heart,
+    Tear,
+    Constellation,
+    City,
+    Knot,
+    // 感情 (モチーフが無い行)
+    Burst,
+    Curtain,
+    Spikes,
+    Cage,
+    Torus,
+    Helix,
+    // 曲の区間 (歌詞が無い部分)
+    Tunnel,
+}
+
+/// ワイヤーアニメーションの 1 場面 (歌詞の 1 行、または歌詞の無い区間)。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireScene {
+    pub start: f64,
+    pub end: f64,
+    pub shape: WireShape,
+    pub emotion: Emotion,
+    pub actions: Vec<Action>,
+    pub person: Option<Person>,
+    /// 0..1: 線の太さ・光・動きの大きさ
+    pub intensity: f32,
+    /// 形のばらつき用の乱数の種 (同じ歌詞なら同じ形になる)
+    pub seed: u32,
+    /// 歌詞の何行目か (歌詞の無い区間は None)
+    pub line: Option<usize>,
+    /// 行の中で動きの語が歌われる時刻 (「壊れた」で砕ける、など)
+    pub events: Vec<(f64, Action)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -194,6 +245,10 @@ pub fn index_at<T>(items: &[T], t: f64, key: impl Fn(&T) -> f64) -> Option<usize
 impl VisualScore {
     pub fn section_at(&self, t: f64) -> Option<&Section> {
         index_at(&self.music.sections, t, |s| s.start).map(|i| &self.music.sections[i])
+    }
+
+    pub fn wire_at(&self, t: f64) -> Option<usize> {
+        index_at(&self.direction.wire, t, |w| w.start)
     }
 
     pub fn chord_at(&self, t: f64) -> Option<(usize, &Chord)> {

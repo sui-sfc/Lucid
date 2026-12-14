@@ -3,11 +3,13 @@
 //! 1 フレームは 1 つのレンダーパスで、次の順に重ねる:
 //! 1. 背景 (全画面シェーダー)
 //! 2. 粒子 (インスタンス描画・加算合成)
-//! 3. 歌詞と情報表示 (glyphon)
+//! 3. ワイヤー (線分のインスタンス描画・加算合成)
+//! 4. 歌詞と情報表示 (glyphon)
 
 pub mod text;
 
 use crate::visual::{Globals, Particle, VisualState};
+use crate::wire::Seg;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use text::{TextFrame, TextLayer};
@@ -25,6 +27,9 @@ pub struct Renderer {
     particle_pipeline: wgpu::RenderPipeline,
     inst_buf: wgpu::Buffer,
     inst_cap: usize,
+    wire_pipeline: wgpu::RenderPipeline,
+    wire_buf: wgpu::Buffer,
+    wire_cap: usize,
     pub text: TextLayer,
     // wgpu のサーフェスより後に破棄されるよう、ウィンドウは最後に置く
     window: Arc<Window>,
@@ -109,10 +114,20 @@ impl Renderer {
         };
         let particle_pipeline = pipeline(&device, &layout, &p_module, format, &[Some(inst_layout)], Some(additive), "particles");
         let inst_cap = 4096;
-        let inst_buf = instance_buffer(&device, inst_cap);
+        let inst_buf = instance_buffer(&device, inst_cap * std::mem::size_of::<Particle>());
+
+        let w_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/wire.wgsl"));
+        let seg_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Seg>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
+        };
+        let wire_pipeline = pipeline(&device, &layout, &w_module, format, &[Some(seg_layout)], Some(additive), "wire");
+        let wire_cap = 8192;
+        let wire_buf = instance_buffer(&device, wire_cap * std::mem::size_of::<Seg>());
 
         let text = TextLayer::new(&device, &queue, format);
-        Ok(Self { instance, surface, device, queue, config, globals_buf, globals_bg, bg_pipeline, particle_pipeline, inst_buf, inst_cap, text, window })
+        Ok(Self { instance, surface, device, queue, config, globals_buf, globals_bg, bg_pipeline, particle_pipeline, inst_buf, inst_cap, wire_pipeline, wire_buf, wire_cap, text, window })
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -128,7 +143,7 @@ impl Renderer {
         (self.config.width as f32, self.config.height as f32)
     }
 
-    pub fn render(&mut self, vs: &VisualState, frame_text: &TextFrame) {
+    pub fn render(&mut self, vs: &VisualState, wire: &[Seg], frame_text: &TextFrame) {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
@@ -152,7 +167,14 @@ impl Renderer {
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&vs.globals));
         if vs.particles.len() > self.inst_cap {
             self.inst_cap = vs.particles.len().next_power_of_two();
-            self.inst_buf = instance_buffer(&self.device, self.inst_cap);
+            self.inst_buf = instance_buffer(&self.device, self.inst_cap * std::mem::size_of::<Particle>());
+        }
+        if wire.len() > self.wire_cap {
+            self.wire_cap = wire.len().next_power_of_two();
+            self.wire_buf = instance_buffer(&self.device, self.wire_cap * std::mem::size_of::<Seg>());
+        }
+        if !wire.is_empty() {
+            self.queue.write_buffer(&self.wire_buf, 0, bytemuck::cast_slice(wire));
         }
         if !vs.particles.is_empty() {
             self.queue.write_buffer(&self.inst_buf, 0, bytemuck::cast_slice(&vs.particles));
@@ -183,6 +205,11 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.inst_buf.slice(..));
                 pass.draw(0..6, 0..vs.particles.len() as u32);
             }
+            if !wire.is_empty() {
+                pass.set_pipeline(&self.wire_pipeline);
+                pass.set_vertex_buffer(0, self.wire_buf.slice(..));
+                pass.draw(0..6, 0..wire.len() as u32);
+            }
             self.text.render(&mut pass);
         }
         self.queue.submit(Some(enc.finish()));
@@ -192,10 +219,10 @@ impl Renderer {
     }
 }
 
-fn instance_buffer(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
+fn instance_buffer(device: &wgpu::Device, bytes: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("particles"),
-        size: (cap * std::mem::size_of::<Particle>()) as u64,
+        label: Some("instances"),
+        size: bytes as u64,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })

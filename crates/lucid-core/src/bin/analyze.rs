@@ -40,8 +40,28 @@ fn main() -> anyhow::Result<()> {
     let chords: Vec<String> = m.chords.iter().take(16).map(|c| c.name()).collect();
     println!("コード(先頭16): {}", chords.join(" "));
     match &score.lyrics {
-        Some(l) => println!("歌詞     : {} 行 ({}) モチーフ {:?}", l.lines.len(), l.origin, l.motifs.iter().take(4).collect::<Vec<_>>()),
+        Some(l) => {
+            println!("歌詞     : {} 行 ({}) 感情 {} モチーフ {:?}", l.lines.len(), l.origin, l.emotion.label_ja(), l.motifs.iter().take(4).collect::<Vec<_>>());
+            for line in &l.lines {
+                println!(
+                    "  {:>6.1}s {}  [{}{}] 情景 {:?} 動き {:?} 人称 {:?} 強さ {:.2}",
+                    line.start,
+                    line.text,
+                    line.emotion.label_ja(),
+                    if line.repeat >= 2 { format!(" ×{}", line.repeat) } else { String::new() },
+                    line.motifs,
+                    line.actions,
+                    line.person,
+                    line.intensity,
+                );
+            }
+        }
         None => println!("歌詞     : なし (音のみで演出)"),
+    }
+    println!("ワイヤーの場面:");
+    for w in &score.direction.wire {
+        let src = w.line.map(|i| format!("歌詞{}行目", i + 1)).unwrap_or_else(|| "区間".into());
+        println!("  {:>6.1}s - {:>6.1}s  {:<13} {:<6} {} 動き {:?}", w.start, w.end, format!("{:?}", w.shape), w.emotion.label_ja(), src, w.actions);
     }
     if let Some(out) = json_out {
         std::fs::write(&out, serde_json::to_string(&score)?)?;

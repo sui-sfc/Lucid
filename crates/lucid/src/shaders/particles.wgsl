@@ -63,7 +63,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
     // 歌詞の表示帯 (画面下寄り) では粒子を薄くして文字を読みやすくする
     let lyric_band = 1.0 - smoothstep(0.08, 0.3, abs(world.y + 0.55));
     let readable = 1.0 - 0.75 * g.misc.z * lyric_band;
-    o.color = vec4<f32>(inst.color.rgb * (0.7 + 0.8 * g.energy.x), fade * readable * g.misc.x);
+    o.color = vec4<f32>(inst.color.rgb * (0.7 + 0.8 * g.energy.x), fade * readable * g.misc.x * mix(1.0, 0.25, g.misc.w));
     o.shape = shape;
     return o;
 }

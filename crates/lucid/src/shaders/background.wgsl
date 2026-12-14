@@ -157,6 +157,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     col = col * (1.0 - 0.45 * brk);
     let grain = (hash2(in.uv * res + fract(t) * 91.0) - 0.5) * 0.015;
     col = tonemap(col * 1.1) + vec3<f32>(grain);
-    col = col * g.misc.x;
+    // ワイヤーモードでは背景を暗く沈めて、線を主役にする (トーンマップ後に掛ける。リニア値なので 0.09 倍でも見た目は 3 割ほどの明るさ)
+    col = col * g.misc.x * mix(1.0, 0.09, g.misc.w);
     return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
 }

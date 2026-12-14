@@ -35,6 +35,8 @@ pub struct LyricView {
     pub alpha: f32,
     /// 登場時の浮き上がり (0..1)
     pub rise: f32,
+    /// 強調する語 (情景・動き・感情) のバイト範囲
+    pub highlights: Vec<(usize, usize)>,
 }
 
 /// 再生位置 t での歌詞の表示状態を作る。
@@ -74,11 +76,12 @@ pub fn lyric_at(score: &VisualScore, t: f64) -> (Option<LyricView>, Option<Strin
         }
         b
     });
-    (Some(LyricView { text: line.text.clone(), sung, alpha: fade_in.min(fade_out), rise: 1.0 - fade_in }), next)
+    let highlights = line.highlights.iter().map(|h| (h.start, h.end)).filter(|&(a, b)| a < b && b <= line.text.len()).collect();
+    (Some(LyricView { text: line.text.clone(), sung, alpha: fade_in.min(fade_out), rise: 1.0 - fade_in, highlights }), next)
 }
 
 /// 前回レイアウトした内容 (歌詞と歌った位置, 次の行, 情報, 中央, 幅, 高さ)。変わったときだけ整形し直す
-type LayoutKey = (Option<(String, Option<usize>)>, Option<String>, Option<String>, Option<String>, u32, u32);
+type LayoutKey = (Option<(String, Option<usize>)>, Option<String>, Option<String>, Option<String>, u32, u32, [u8; 3]);
 
 pub struct TextLayer {
     font_system: FontSystem,
@@ -127,6 +130,7 @@ impl TextLayer {
             f.center.clone(),
             w,
             h,
+            f.accent.map(|v| (v * 16.0) as u8),
         );
         if key != self.key {
             let base = attrs(&self.family);
@@ -138,17 +142,29 @@ impl TextLayer {
                 for b in [&mut self.lyric, &mut self.shadow] {
                     b.set_metrics_and_size(m, Some(wf * 0.9), None);
                 }
-                let sung_c = Color::rgba(255, 255, 255, 255);
-                let todo_c = Color::rgba(255, 255, 255, 150);
-                match l.sung {
-                    Some(b) => self.lyric.set_rich_text(
-                        [(&l.text[..b], bold.clone().color(sung_c)), (&l.text[b..], bold.clone().color(todo_c))],
-                        &bold,
-                        Shaping::Advanced,
-                        Some(Align::Center),
-                    ),
-                    None => self.lyric.set_text(&l.text, &bold.clone().color(sung_c), Shaping::Advanced, Some(Align::Center)),
+                // 区切り: 歌った位置と強調語の境目。各区間を「歌ったか」「強調語か」で色分けする
+                let hl = f.accent.map(|v| (v.powf(1.0 / 2.2) * 255.0).clamp(0.0, 255.0) as u8);
+                let hl = [hl[0].max(120), hl[1].max(120), hl[2].max(120)];
+                let sung_end = l.sung.unwrap_or(l.text.len());
+                let mut cuts = vec![0, sung_end, l.text.len()];
+                for &(a, b) in &l.highlights {
+                    cuts.push(a);
+                    cuts.push(b);
                 }
+                cuts.sort_unstable();
+                cuts.dedup();
+                let spans: Vec<(&str, Attrs)> = cuts
+                    .windows(2)
+                    .filter(|c| c[0] < c[1] && l.text.is_char_boundary(c[0]) && l.text.is_char_boundary(c[1]))
+                    .map(|c| {
+                        let sung = c[0] < sung_end;
+                        let a = if sung { 255 } else { 150 };
+                        let lit = l.highlights.iter().any(|&(x, y)| c[0] >= x && c[1] <= y);
+                        let col = if lit { Color::rgba(hl[0], hl[1], hl[2], a) } else { Color::rgba(255, 255, 255, a) };
+                        (&l.text[c[0]..c[1]], bold.clone().color(col))
+                    })
+                    .collect();
+                self.lyric.set_rich_text(spans, &bold, Shaping::Advanced, Some(Align::Center));
                 self.shadow.set_text(&l.text, &bold.clone().color(Color::rgba(0, 0, 0, 160)), Shaping::Advanced, Some(Align::Center));
                 self.lyric.shape_until_scroll(fs, false);
                 self.shadow.shape_until_scroll(fs, false);
