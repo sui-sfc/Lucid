@@ -21,3 +21,13 @@ fn particle_shader_is_valid() {
 fn wire_shader_is_valid() {
     validate("wire.wgsl", include_str!("../src/shaders/wire.wgsl"));
 }
+
+#[test]
+fn bloom_shader_is_valid() {
+    validate("bloom.wgsl", include_str!("../src/shaders/bloom.wgsl"));
+}
+
+#[test]
+fn post_shader_is_valid() {
+    validate("post.wgsl", include_str!("../src/shaders/post.wgsl"));
+}

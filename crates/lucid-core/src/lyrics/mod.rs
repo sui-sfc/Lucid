@@ -250,7 +250,11 @@ pub fn analyze_with(an: &dyn Analyzer, src: LyricsSource, duration: f64) -> Lyri
             let lmood = ta.mood.unwrap_or(mood);
             let repeat = counts.get(&norm(&l.text)).copied().unwrap_or(1);
             let bangs = l.text.matches(['!', '！']).count() as f32;
-            let intensity = (0.6 * lmood.arousal + 0.1 * bangs + if repeat >= 2 { 0.2 } else { 0.0 } + 0.1).clamp(0.0, 1.0);
+            // 1 行の中に「闇と光」「涙と笑顔」のような明暗コントラストがあれば、アニソン特有のドラマ性を強さに反映する
+            let has_pos = ta.hits.iter().filter_map(|h| h.affect()).any(|(v, _)| v >= 0.4);
+            let has_neg = ta.hits.iter().filter_map(|h| h.affect()).any(|(v, _)| v <= -0.4);
+            let contrast = if has_pos && has_neg { 0.14 } else { 0.0 };
+            let intensity = (0.58 * lmood.arousal + 0.1 * bangs + contrast + if repeat >= 2 { 0.18 } else { 0.0 } + 0.1).clamp(0.0, 1.0);
 
             let mut highlights = Vec::new();
             let mut events = Vec::new();
@@ -361,5 +365,16 @@ mod tests {
         let a = analyze(synced("[00:00.00]あいうえお雨\n[00:10.00]"), 20.0);
         let t = a.lines[0].events[0].t;
         assert!(t > 6.0 && t < 8.5, "{t}");
+    }
+
+    #[test]
+    fn anime_op_dramatic_contrast_and_motifs() {
+        let a = analyze(
+            synced("[00:01.00]闇を切り裂く光 運命の扉を超えろ！\n[00:05.00]静かな部屋で眠る\n[00:09.00]電脳ノイズが響く世界\n[00:13.00]"),
+            20.0,
+        );
+        assert!(a.lines[0].motifs.contains(&Motif::Blade) && a.lines[0].motifs.contains(&Motif::World), "{:?}", a.lines[0].motifs);
+        assert!(a.lines[0].intensity > a.lines[1].intensity + 0.3, "{} vs {}", a.lines[0].intensity, a.lines[1].intensity);
+        assert!(a.lines[2].motifs.contains(&Motif::Cyber), "{:?}", a.lines[2].motifs);
     }
 }

@@ -36,11 +36,32 @@ fn main() -> anyhow::Result<()> {
         }
     })?;
     let m = &score.music;
+    let kicks = m.onsets.iter().filter(|o| o.kind == lucid_core::score::OnsetKind::Kick).count();
+    let snares = m.onsets.iter().filter(|o| o.kind == lucid_core::score::OnsetKind::Snare).count();
+    let hats = m.onsets.iter().filter(|o| o.kind == lucid_core::score::OnsetKind::HiHat).count();
     println!("曲名     : {:?} / {:?}", score.meta.title, score.meta.artist);
     println!("長さ     : {:.1} 秒 (解析 {:.2} 秒)", m.duration, t0.elapsed().as_secs_f32());
-    println!("テンポ   : {:.1} BPM (信頼度 {:.2})", m.bpm, m.tempo_confidence);
+    println!("テンポ   : {:.1} BPM ({}/4 拍子, 信頼度 {:.2})", m.bpm, m.beats_per_bar.max(1), m.tempo_confidence);
     println!("キー     : {} (信頼度 {:.2})", m.key.name(), m.key.confidence);
-    println!("ビート   : {} 個 / オンセット {} 個 / コード {} 個", m.beats.len(), m.onsets.len(), m.chords.len());
+    println!("ビート   : {} 個 / オンセット {} 個 (Kick {kicks} · Snare {snares} · HiHat {hats}) / コード {} 個", m.beats.len(), m.onsets.len(), m.chords.len());
+    println!(
+        "音響特徴 : 打撃度 {:.2} · 裏拍 {:.2} · ダイナミクス {:.2} · 和声複雑度 {:.2} · ボーカル {:.2} · ノイズ感 {:.2}",
+        m.summary.percussiveness,
+        m.summary.syncopation,
+        m.summary.dynamic_range,
+        m.summary.harmonic_complexity,
+        m.summary.vocal_presence,
+        m.summary.noisiness,
+    );
+    if !m.summary.progressions.is_empty() {
+        println!("定番進行 : {}", m.summary.progressions.join(" / "));
+    }
+    if !m.modulations.is_empty() {
+        println!("転調     :");
+        for md in &m.modulations {
+            println!("  {:>6.1}s  {} → {} ({:+} 半音)", md.t, md.from.name(), md.to.name(), md.semitones);
+        }
+    }
     println!("ムード   : 快さ {:+.2} 激しさ {:.2}", score.direction.mood.valence, score.direction.mood.arousal);
     println!("区間:");
     for s in &m.sections {
