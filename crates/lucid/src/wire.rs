@@ -7,9 +7,12 @@
 //!    動きの語 (昇る・落ちる・砕ける・繋がる…) で変形する。「壊れた」と歌った瞬間に砕ける
 //! 4. 構図: 人称で配置を変える (僕 = 中央、君 = 奥、僕ら = 2 つが寄り添って繋がる)
 //! 5. 次の行に移るとき、前の形はほどけながら消える
+//!
+//! ローカル LLM で歌詞を解析した場合は、1 の形の代わりに LLM の絵コンテ (部品の組み合わせ) を
+//! [`crate::wire_shapes::compose`] で組み立てる。構図は絵コンテが決めるので、人称による複製はしない。
 
 use crate::visual::Globals;
-use crate::wire_shapes::{Poly, Rng, ShapeEnv, V3, generate, v3};
+use crate::wire_shapes::{Poly, Rng, ShapeEnv, V3, compose, generate, v3};
 use bytemuck::{Pod, Zeroable};
 use lucid_core::VisualScore;
 use lucid_core::lyrics::lexicon::{Action, Emotion, Person};
@@ -89,6 +92,7 @@ impl WireLayer {
                 seed: 7,
                 line: None,
                 events: vec![],
+                sketch: vec![],
             };
             self.draw(&idle, 1.0, 0.0, f);
             return;
@@ -118,14 +122,16 @@ impl WireLayer {
         let life = (age / dur).clamp(0.0, 1.0) as f32;
 
         let env = ShapeEnv { t, energy, low: g.energy[1], beat: beat_pulse, spectrum: f.spectrum };
-        let polys = generate(sc.shape, sc.seed, &env);
+        let sketched = !sc.sketch.is_empty();
+        let polys = if sketched { compose(&sc.sketch, sc.seed, &env, life) } else { generate(sc.shape, sc.seed, &env) };
 
         // ── 全体の変形 ──
         let mut rot_speed = st.rot_speed * if has(Action::Spin) { 3.0 } else { 1.0 } * if has(Action::Run) { 2.0 } else { 1.0 };
         rot_speed += build * 1.5;
         let seed_angle = (sc.seed % 628) as f32 / 100.0;
-        let yaw = seed_angle + t * rot_speed + 0.2 * down;
-        let mut pitch = 0.3 + 0.08 * (t * 0.37).sin();
+        // 絵コンテは配置に意味があるので、全体はぐるぐる回さず軽く揺らすだけにする
+        let yaw = if sketched { 0.25 * (t * rot_speed * 0.8).sin() + 0.05 * down } else { seed_angle + t * rot_speed + 0.2 * down };
+        let mut pitch = if sketched { 0.08 + 0.04 * (t * 0.37).sin() } else { 0.3 + 0.08 * (t * 0.37).sin() };
         let mut roll = 0.0;
         // 歌詞 (画面下寄り) と重なりすぎないよう、全体を少し上に置く
         let mut offset = v3(0.0, 0.22, 0.0);
@@ -135,16 +141,18 @@ impl WireLayer {
         if has(Action::Bloom) {
             scale *= 0.3 + 0.7 * ease(reveal);
         }
+        // 絵コンテでは部品ごとに動きが付いているので、全体を上下に動かす変形は控えめにする
+        let move_k = if sketched { 0.25 } else { 1.0 };
         if has(Action::Rise) {
-            offset.y += 0.45 * ease(life) - 0.2;
+            offset.y += move_k * (0.45 * ease(life) - 0.2);
         }
         if has(Action::Fall) {
-            offset.y -= 0.45 * ease(life) - 0.15;
-            pitch += 0.25 * life;
+            offset.y -= move_k * (0.45 * ease(life) - 0.15);
+            pitch += move_k * 0.25 * life;
         }
         if has(Action::Fly) {
-            offset.y += 0.12 * (t * 0.9).sin();
-            offset.z += 0.35 * (t * 0.6).sin();
+            offset.y += move_k * 0.12 * (t * 0.9).sin();
+            offset.z += move_k * 0.35 * (t * 0.6).sin();
         }
         if has(Action::Dance) {
             offset.y += 0.14 * (beat_phase * std::f32::consts::PI).sin().abs();
@@ -169,6 +177,7 @@ impl WireLayer {
 
         // ── 人称による構図 ──
         let copies: Vec<(V3, f32)> = match sc.person {
+            _ if sketched => vec![(v3(0.0, 0.0, 0.0), 1.0)],
             Some(Person::Me) => vec![(v3(0.0, 0.0, 0.0), 0.8)],
             Some(Person::You) => vec![(v3(0.5, 0.05, -0.9), 0.85)],
             Some(Person::Us) => {

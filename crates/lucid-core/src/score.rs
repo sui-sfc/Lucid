@@ -6,10 +6,11 @@
 use crate::decode::TrackMeta;
 use crate::lyrics::LyricsAnalysis;
 use crate::lyrics::lexicon::{Action, Emotion, Person};
+use crate::sketch::WirePrim;
 use serde::{Deserialize, Serialize};
 
 /// 形式を変えたら上げる。古いキャッシュは読み捨てて再解析する。
-pub const SCORE_VERSION: u32 = 2;
+pub const SCORE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualScore {
@@ -201,6 +202,9 @@ pub struct WireScene {
     pub line: Option<usize>,
     /// 行の中で動きの語が歌われる時刻 (「壊れた」で砕ける、など)
     pub events: Vec<(f64, Action)>,
+    /// LLM の絵コンテ。空でなければ `shape` の代わりにこれを組み立てて描く
+    #[serde(default)]
+    pub sketch: Vec<WirePrim>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

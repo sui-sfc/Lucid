@@ -1,11 +1,12 @@
 //! Lucid: 歌詞と音楽構造を先読みするオーディオビジュアライザー。
 //!
-//! 使い方: `lucid [音声ファイル] [--offline] [--reanalyze] [--start 秒]`
+//! 使い方: `lucid [音声ファイル] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-model 名前] [--llm-endpoint URL]`
 //! ファイルはウィンドウへのドラッグ＆ドロップや O キーでも開ける。
 
 // リリースビルドでは Windows のコンソール窓を出さない
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod config;
 mod loader;
 mod player;
 mod render;
@@ -13,7 +14,8 @@ mod visual;
 mod wire;
 mod wire_shapes;
 
-use loader::{LoadEvent, Loaded};
+use loader::{LoadEvent, LoadOptions, Loaded};
+use lucid_core::lyrics::llm::LlmConfig;
 use lucid_core::VisualScore;
 use lucid_core::spectrum::{BANDS, RealtimeSpectrum};
 use player::Player;
@@ -21,6 +23,7 @@ use render::Renderer;
 use render::text::{TextFrame, lyric_at};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use visual::VisualState;
 use wire::WireLayer;
@@ -45,6 +48,11 @@ struct Song {
 struct App {
     proxy: EventLoopProxy<LoadEvent>,
     offline: bool,
+    llm: Option<LlmConfig>,
+    /// 開いた曲の番号 (裏の LLM 解析を古い曲のまま続けないため)
+    generation: Arc<AtomicU64>,
+    /// 裏で動いている LLM 解析の状況
+    llm_status: Option<String>,
     initial: Option<(PathBuf, bool)>,
     /// 最初の曲を再生し始める位置 (秒)
     start_at: f64,
@@ -75,8 +83,11 @@ impl App {
         self.song = None;
         self.loading = true;
         self.status = Some(format!("{}\n読み込み中…", file_name(&path)));
+        self.llm_status = None;
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let proxy = self.proxy.clone();
-        loader::spawn(path, self.offline, force, move |ev| {
+        let opts = LoadOptions { offline: self.offline, force, llm: self.llm.clone(), generation: self.generation.clone() };
+        loader::spawn(path, opts, move |ev| {
             let _ = proxy.send_event(ev);
         });
     }
@@ -215,7 +226,7 @@ impl App {
                 }
                 let idle = self.last_input.elapsed() > Duration::from_secs(4);
                 if self.show_hud && (!idle || !playing) {
-                    text.hud = Some(hud(s, t, playing, self.wire_mode));
+                    text.hud = Some(hud(s, t, playing, self.wire_mode, self.llm_status.as_deref()));
                 }
                 if !playing && t < 0.01 {
                     text.center = Some("Space で再生".into());
@@ -248,7 +259,7 @@ impl App {
     }
 }
 
-fn hud(s: &Song, t: f64, playing: bool, wire_mode: bool) -> String {
+fn hud(s: &Song, t: f64, playing: bool, wire_mode: bool, llm_status: Option<&str>) -> String {
     let m = &s.score.music;
     let meta = &s.score.meta;
     let title = meta.title.clone().unwrap_or_else(|| file_name(&s.path));
@@ -258,7 +269,13 @@ fn hud(s: &Song, t: f64, playing: bool, wire_mode: bool) -> String {
     let bpm = if m.bpm > 0.0 { format!("{:.0} BPM", m.bpm) } else { "テンポ不明".into() };
     let lyrics = match &s.score.lyrics {
         Some(l) if l.lines.is_empty() => format!("歌詞: {} (時刻なし・ムードのみ)", l.origin),
-        Some(l) => format!("歌詞: {} ({} 行)", l.origin, l.lines.len()),
+        Some(l) => {
+            let by = match l.analyzer.strip_prefix("llm:") {
+                Some(model) => format!("LLM {model}"),
+                None => "辞書".into(),
+            };
+            format!("歌詞: {} ({} 行 · 解析 {by})", l.origin, l.lines.len())
+        }
         None => "歌詞: なし (音から演出)".into(),
     };
     let mood = s.score.direction.mood;
@@ -269,14 +286,20 @@ fn hud(s: &Song, t: f64, playing: bool, wire_mode: bool) -> String {
                 let w = &s.score.direction.wire[i];
                 let acts = if w.actions.is_empty() { String::new() } else { format!(" · 動き {:?}", w.actions) };
                 let person = w.person.map(|p| format!(" · 人称 {p:?}")).unwrap_or_default();
-                format!("\nワイヤー: {:?} · {}{acts}{person}", w.shape, w.emotion.label_ja())
+                let shape = if w.sketch.is_empty() {
+                    format!("{:?}", w.shape)
+                } else {
+                    let parts: Vec<String> = w.sketch.iter().map(|p| if p.count > 1 { format!("{}×{}", p.shape.name(), p.count) } else { p.shape.name().into() }).collect();
+                    format!("絵コンテ [{}]", parts.join(" + "))
+                };
+                format!("\nワイヤー: {shape} · {}{acts}{person}", w.emotion.label_ja())
             })
             .unwrap_or_default()
     } else {
         "\n表示: オーロラ".into()
     };
     format!(
-        "{title}{artist}\n{} {} / {}   音量 {:.0}%\n{} · {bpm} · 区間 {section} · コード {chord}\nムード 快さ {:+.2} / 激しさ {:.2}   {lyrics}{}{wire}\n\n[Space] 再生/停止  [←→] 5秒移動  [↑↓] 音量  [F] 全画面  [O] 開く  [V] 表示切替  [L] 歌詞  [H] 情報  [R] 再解析",
+        "{title}{artist}\n{} {} / {}   音量 {:.0}%\n{} · {bpm} · 区間 {section} · コード {chord}\nムード 快さ {:+.2} / 激しさ {:.2}   {lyrics}{}{wire}{}\n\n[Space] 再生/停止  [←→] 5秒移動  [↑↓] 音量  [F] 全画面  [O] 開く  [V] 表示切替  [L] 歌詞  [H] 情報  [R] 再解析",
         if playing { "▶" } else { "❚❚" },
         mmss(t),
         mmss(m.duration),
@@ -289,6 +312,7 @@ fn hud(s: &Song, t: f64, playing: bool, wire_mode: bool) -> String {
             (true, _) => "  (解析キャッシュ)",
             _ => "",
         },
+        llm_status.filter(|m| !m.is_empty()).map(|m| format!("\n{m}")).unwrap_or_default(),
     )
 }
 
@@ -331,6 +355,17 @@ impl ApplicationHandler<LoadEvent> for App {
                 self.status = Some(format!("{}\n{msg}", self.status.as_deref().and_then(|s| s.lines().next()).unwrap_or("")));
             }
             LoadEvent::Done(l) => self.on_loaded(*l),
+            LoadEvent::LlmStatus(path, msg) => {
+                if self.song.as_ref().is_some_and(|s| s.path == path) {
+                    self.llm_status = Some(msg);
+                }
+            }
+            LoadEvent::Refined(path, score) => {
+                // 再生位置はそのままで、歌詞の解析とワイヤーの場面だけが新しくなる
+                if let Some(s) = self.song.as_mut().filter(|s| s.path == path) {
+                    s.score = *score;
+                }
+            }
             LoadEvent::Failed(e) => {
                 self.loading = false;
                 self.status = Some(format!("読み込みに失敗しました\n{e}"));
@@ -366,17 +401,30 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let offline = args.iter().any(|a| a == "--offline");
     let force = args.iter().any(|a| a == "--reanalyze");
-    let start_at = args.iter().position(|a| a == "--start").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let start_at = value("--start").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let takes_value = ["--start", "--llm-model", "--llm-endpoint"];
+    let mut cfg = config::load();
+    if let Some(m) = value("--llm-model") {
+        cfg.llm.model = Some(m);
+    }
+    if let Some(e) = value("--llm-endpoint") {
+        cfg.llm.endpoint = Some(e);
+    }
+    let llm = (cfg.llm.enabled && !args.iter().any(|a| a == "--no-llm")).then_some(cfg.llm);
     let initial = args
         .iter()
         .enumerate()
-        .find(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--start"))
+        .find(|(i, a)| !a.starts_with("--") && (*i == 0 || !takes_value.contains(&args[i - 1].as_str())))
         .map(|(_, p)| (PathBuf::from(p), force));
 
     let event_loop = EventLoop::<LoadEvent>::with_user_event().build()?;
     let mut app = App {
         proxy: event_loop.create_proxy(),
         offline,
+        llm,
+        generation: Arc::new(AtomicU64::new(0)),
+        llm_status: None,
         initial,
         start_at,
         window: None,

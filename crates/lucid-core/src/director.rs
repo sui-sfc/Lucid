@@ -257,6 +257,7 @@ fn wire_scenes(m: &MusicFeatures, lyrics: Option<&LyricsAnalysis>) -> Vec<WireSc
                 seed: hash(&line.text),
                 line: Some(i),
                 events,
+                sketch: line.sketch.clone(),
             });
         }
     }
@@ -282,6 +283,7 @@ fn wire_scenes(m: &MusicFeatures, lyrics: Option<&LyricsAnalysis>) -> Vec<WireSc
                 seed: hash(&s.label).wrapping_add(s.start as u32),
                 line: None,
                 events: vec![],
+                sketch: vec![],
             });
         }
     };
@@ -324,6 +326,7 @@ fn wire_scenes(m: &MusicFeatures, lyrics: Option<&LyricsAnalysis>) -> Vec<WireSc
             seed: 1,
             line: None,
             events: vec![],
+            sketch: vec![],
         });
     }
     out

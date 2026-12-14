@@ -8,6 +8,7 @@
 //! - [`lyrics`]   : LRC の解析、歌詞の感情・モチーフ解析、LRCLIB からの取得
 //! - [`director`] : 特徴量から配色や演出キュー (溜め・ドロップ) を決める「演出家」
 //! - [`score`]    : 上記をまとめた Visual Score (JSON でキャッシュできる)
+//! - [`sketch`]   : ワイヤーの絵コンテ (LLM が選ぶ部品の組み合わせ)
 //! - [`spectrum`] : 再生中に使うリアルタイムのスペクトル計算
 
 pub mod analysis;
@@ -16,6 +17,7 @@ pub mod decode;
 pub mod director;
 pub mod lyrics;
 pub mod score;
+pub mod sketch;
 pub mod spectrum;
 
 pub use score::VisualScore;
@@ -28,6 +30,8 @@ pub enum Progress {
     Decoding,
     Analyzing(&'static str),
     Lyrics(&'static str),
+    /// LLM による歌詞解析の進み具合 (済んだ行, 全体の行)
+    Llm(usize, usize),
     Done,
 }
 
@@ -36,6 +40,9 @@ pub enum Progress {
 pub struct BuildOptions {
     /// true のとき LRCLIB などネットワークへの問い合わせを行わない
     pub offline: bool,
+    /// ローカル LLM の設定。None なら辞書ベースの解析だけ
+    #[cfg(feature = "llm")]
+    pub llm: Option<lyrics::llm::LlmConfig>,
 }
 
 /// 音声ファイルから PCM と Visual Score を作る。パイプライン全体の入口。
@@ -52,7 +59,21 @@ pub fn build(
     progress(Progress::Lyrics("歌詞を探しています"));
     let lyrics_src = lyrics::find_lyrics(path, &audio.meta, audio.duration(), opts.offline);
     progress(Progress::Lyrics("歌詞を解析しています"));
-    let lyrics = lyrics_src.map(|src| lyrics::analyze(src, audio.duration()));
+    #[allow(unused_mut)]
+    let mut lyrics = lyrics_src.map(|src| lyrics::analyze(src, audio.duration()));
+    #[cfg(feature = "llm")]
+    if let (Some(an), Some(cfg)) = (lyrics.as_mut(), &opts.llm)
+        && !an.lines.is_empty() {
+            match lyrics::llm::LlmClient::connect(cfg) {
+                Ok(client) => {
+                    client.enrich(an, cfg.batch, |done, total| {
+                        progress(Progress::Llm(done, total));
+                        true
+                    });
+                }
+                Err(e) => eprintln!("  … {e} (辞書で解析します)"),
+            }
+        }
 
     let score = director::direct(&audio.meta, features, lyrics);
     progress(Progress::Done);

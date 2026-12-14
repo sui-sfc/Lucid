@@ -6,12 +6,15 @@
 //! 3. LRCLIB (無料・登録不要の歌詞データベース) から曲名・アーティスト・長さで検索
 
 pub mod lexicon;
+#[cfg(feature = "llm")]
+pub mod llm;
 pub mod lrc;
 #[cfg(feature = "lrclib")]
 pub mod lrclib;
 
 use crate::decode::TrackMeta;
 use crate::score::Mood;
+use crate::sketch::WirePrim;
 use lexicon::{Action, Emotion, Hit, Motif, Person, Tag};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -36,6 +39,9 @@ pub struct LyricsAnalysis {
     pub emotion: Emotion,
     /// 曲全体で目立つモチーフと、その重み (0..1、大きい順)
     pub motifs: Vec<(Motif, f32)>,
+    /// 意味解析に使ったもの ("lexicon" = 辞書、"llm:<モデル名>" = ローカル LLM)
+    #[serde(default)]
+    pub analyzer: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +68,12 @@ pub struct LyricLine {
     pub highlights: Vec<Highlight>,
     /// 語が歌われる (推定) 時刻。ワイヤーの変形のきっかけに使う
     pub events: Vec<LineEvent>,
+    /// LLM が抜き出した情景の語 (辞書解析だけのときは空)
+    #[serde(default)]
+    pub imagery: Vec<String>,
+    /// LLM が作ったワイヤーの絵コンテ (辞書解析だけのときは空 = 決まった形を使う)
+    #[serde(default)]
+    pub sketch: Vec<WirePrim>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,10 +295,12 @@ pub fn analyze_with(an: &dyn Analyzer, src: LyricsSource, duration: f64) -> Lyri
                 intensity,
                 highlights,
                 events,
+                imagery: vec![],
+                sketch: vec![],
             });
         }
     }
-    LyricsAnalysis { origin, lines, mood, emotion, motifs: whole.motifs }
+    LyricsAnalysis { origin, lines, mood, emotion, motifs: whole.motifs, analyzer: "lexicon".into() }
 }
 
 /// 行の中のバイト位置 `pos` が歌われる時刻を推定する。

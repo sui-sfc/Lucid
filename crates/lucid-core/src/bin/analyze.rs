@@ -2,24 +2,37 @@
 //! 解析アルゴリズムの調整や、ウィンドウを出せない環境での確認に使う。
 //!
 //! 使い方: lucid-analyze <音声ファイル> [--json 出力先.json] [--offline]
+//!         [--no-llm] [--llm-model 名前] [--llm-endpoint URL]
+//!
+//! ローカル LLM サーバー (Ollama など) が動いていれば、歌詞の解析に自動で使う。
 
 use lucid_core::{BuildOptions, Progress, build};
 use std::path::PathBuf;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let path = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+    let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let takes_value = ["--json", "--llm-model", "--llm-endpoint"];
+    let path = args
+        .iter()
+        .enumerate()
+        .find(|(i, a)| !a.starts_with("--") && (*i == 0 || !takes_value.contains(&args[i - 1].as_str())))
+        .map(|(_, a)| PathBuf::from(a));
     let Some(path) = path else {
-        eprintln!("使い方: lucid-analyze <音声ファイル> [--json out.json] [--offline]");
+        eprintln!("使い方: lucid-analyze <音声ファイル> [--json out.json] [--offline] [--no-llm] [--llm-model 名前] [--llm-endpoint URL]");
         std::process::exit(2);
     };
-    let json_out = args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).map(PathBuf::from);
-    let opts = BuildOptions { offline: args.iter().any(|a| a == "--offline") };
+    let json_out = value("--json").map(PathBuf::from);
+    let llm = (!args.iter().any(|a| a == "--no-llm"))
+        .then(|| lucid_core::lyrics::llm::LlmConfig { model: value("--llm-model"), endpoint: value("--llm-endpoint"), ..Default::default() });
+    let opts = BuildOptions { offline: args.iter().any(|a| a == "--offline"), llm };
 
     let t0 = std::time::Instant::now();
     let (_, score) = build(&path, &opts, |p| {
-        if let Progress::Analyzing(s) | Progress::Lyrics(s) = p {
-            eprintln!("  … {s}");
+        match p {
+            Progress::Analyzing(s) | Progress::Lyrics(s) => eprintln!("  … {s}"),
+            Progress::Llm(done, total) => eprintln!("  … LLM で歌詞を解析中 {done}/{total}"),
+            _ => {}
         }
     })?;
     let m = &score.music;
@@ -41,7 +54,14 @@ fn main() -> anyhow::Result<()> {
     println!("コード(先頭16): {}", chords.join(" "));
     match &score.lyrics {
         Some(l) => {
-            println!("歌詞     : {} 行 ({}) 感情 {} モチーフ {:?}", l.lines.len(), l.origin, l.emotion.label_ja(), l.motifs.iter().take(4).collect::<Vec<_>>());
+            println!(
+                "歌詞     : {} 行 ({}) 解析 {} 感情 {} モチーフ {:?}",
+                l.lines.len(),
+                l.origin,
+                l.analyzer,
+                l.emotion.label_ja(),
+                l.motifs.iter().take(4).collect::<Vec<_>>()
+            );
             for line in &l.lines {
                 println!(
                     "  {:>6.1}s {}  [{}{}] 情景 {:?} 動き {:?} 人称 {:?} 強さ {:.2}",
@@ -54,6 +74,14 @@ fn main() -> anyhow::Result<()> {
                     line.person,
                     line.intensity,
                 );
+                if !line.sketch.is_empty() {
+                    let parts: Vec<String> = line
+                        .sketch
+                        .iter()
+                        .map(|p| format!("{}×{} ({:+.1},{:+.1}) {:.1} {}", p.shape.name(), p.count, p.x, p.y, p.size, p.motion.name()))
+                        .collect();
+                    println!("          絵コンテ: {}", parts.join(" / "));
+                }
             }
         }
         None => println!("歌詞     : なし (音のみで演出)"),
@@ -61,7 +89,8 @@ fn main() -> anyhow::Result<()> {
     println!("ワイヤーの場面:");
     for w in &score.direction.wire {
         let src = w.line.map(|i| format!("歌詞{}行目", i + 1)).unwrap_or_else(|| "区間".into());
-        println!("  {:>6.1}s - {:>6.1}s  {:<13} {:<6} {} 動き {:?}", w.start, w.end, format!("{:?}", w.shape), w.emotion.label_ja(), src, w.actions);
+        let shape = if w.sketch.is_empty() { format!("{:?}", w.shape) } else { format!("絵コンテ({})", w.sketch.len()) };
+        println!("  {:>6.1}s - {:>6.1}s  {:<13} {:<6} {} 動き {:?}", w.start, w.end, shape, w.emotion.label_ja(), src, w.actions);
     }
     if let Some(out) = json_out {
         std::fs::write(&out, serde_json::to_string(&score)?)?;

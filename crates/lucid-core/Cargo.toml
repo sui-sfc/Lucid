@@ -6,9 +6,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["lrclib"]
+default = ["lrclib", "llm"]
 # LRCLIB (無料・登録不要) から同期歌詞を取得する
 lrclib = ["dep:ureq"]
+# ローカル LLM サーバー (Ollama / LM Studio / llama.cpp server) で歌詞を解析する
+llm = ["dep:ureq"]
 
 [dependencies]
 anyhow.workspace = true

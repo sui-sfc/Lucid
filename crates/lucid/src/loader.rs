@@ -2,11 +2,25 @@
 //!
 //! 解析結果 (Visual Score) は `%LOCALAPPDATA%\Lucid\scores\` に JSON で保存し、
 //! 同じファイルを再生するときは解析を省略する。
+//!
+//! ローカル LLM が使えるときは、まず辞書ベースの解析結果で再生を始め、
+//! 裏で LLM に歌詞を解析させて、終わったら譜面を差し替える (LLM の解析は数十秒〜数分かかるため)。
 
+use lucid_core::lyrics::llm::{LlmClient, LlmConfig};
 use lucid_core::score::SCORE_VERSION;
 use lucid_core::{VisualScore, analysis, decode, director, lyrics};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub struct LoadOptions {
+    pub offline: bool,
+    /// キャッシュを使わずに解析し直す
+    pub force: bool,
+    pub llm: Option<LlmConfig>,
+    /// 別の曲を開いたら増える番号。自分の番号と違ったら裏の LLM 解析をやめる
+    pub generation: Arc<AtomicU64>,
+}
 
 pub struct Loaded {
     pub path: PathBuf,
@@ -21,13 +35,56 @@ pub enum LoadEvent {
     Progress(String),
     Done(Box<Loaded>),
     Failed(String),
+    /// 裏で動いている LLM 解析の状況 (HUD に出す)
+    LlmStatus(PathBuf, String),
+    /// LLM の解析結果で作り直した譜面
+    Refined(PathBuf, Box<VisualScore>),
 }
 
-pub fn spawn(path: PathBuf, offline: bool, force: bool, send: impl Fn(LoadEvent) + Send + 'static) {
-    std::thread::spawn(move || match load(&path, offline, force, &send) {
-        Ok(l) => send(LoadEvent::Done(Box::new(l))),
+pub fn spawn(path: PathBuf, opts: LoadOptions, send: impl Fn(LoadEvent) + Send + 'static) {
+    let my_gen = opts.generation.load(Ordering::SeqCst);
+    std::thread::spawn(move || match load(&path, opts.offline, opts.force, &send) {
+        Ok(l) => {
+            let score = l.score.clone();
+            send(LoadEvent::Done(Box::new(l)));
+            if let Some(cfg) = &opts.llm {
+                refine(&path, score, cfg, &opts.generation, my_gen, &send);
+            }
+        }
         Err(e) => send(LoadEvent::Failed(format!("{e:#}"))),
     });
+}
+
+/// 歌詞があり、まだ LLM で解析していなければ、LLM で解析して譜面を作り直す。
+fn refine(path: &Path, mut score: VisualScore, cfg: &LlmConfig, generation: &AtomicU64, my_gen: u64, send: &impl Fn(LoadEvent)) {
+    let Some(mut an) = score.lyrics.take() else { return };
+    if an.lines.is_empty() || an.analyzer.starts_with("llm:") {
+        return;
+    }
+    let status = |msg: String| send(LoadEvent::LlmStatus(path.to_path_buf(), msg));
+    let client = match LlmClient::connect(cfg) {
+        Ok(c) => c,
+        // 既定のポートを探して見つからないのは普通のこと (LLM を入れていない) なので、短く知らせる
+        Err(_) if cfg.endpoint.is_none() => return status("LLM サーバーなし: 辞書で解析しています".into()),
+        Err(e) => return status(e),
+    };
+    let used = client.enrich(&mut an, cfg.batch, |done, total| {
+        status(format!("LLM ({}) で歌詞を解析中… {done}/{total} 行", client.model));
+        generation.load(Ordering::SeqCst) == my_gen
+    });
+    if generation.load(Ordering::SeqCst) != my_gen {
+        return;
+    }
+    if used == 0 {
+        return status(format!("LLM ({}) から使える答えが返りませんでした。辞書の解析を使います", client.model));
+    }
+    let refined = director::direct(&score.meta, score.music.clone(), Some(an));
+    if let Some(c) = cache_path(path)
+        && let Ok(json) = serde_json::to_vec(&refined) {
+            let _ = std::fs::write(c, json);
+        }
+    status(String::new());
+    send(LoadEvent::Refined(path.to_path_buf(), Box::new(refined)));
 }
 
 fn load(path: &Path, offline: bool, force: bool, send: &impl Fn(LoadEvent)) -> anyhow::Result<Loaded> {
