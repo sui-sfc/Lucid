@@ -80,7 +80,7 @@ impl App {
         self.cfg.visual.mode = self.mode.key().into();
         self.cfg.visual.theme = self.theme.key().into();
         self.cfg.visual.fx = self.fx_level.key().into();
-        config::save(&self.cfg);
+        config::save_visual(&self.cfg.visual);
     }
 
     fn open(&mut self, path: PathBuf, force: bool) {

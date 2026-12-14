@@ -55,6 +55,22 @@ pub fn load() -> Config {
     }
 }
 
+/// 表示設定だけを書き戻す。ファイルの他の項目は、ファイルにある値のまま残す
+/// (起動オプション `--llm-model` などの一時的な上書きを保存しないため)。
+/// ファイルが壊れていて読めないときは、利用者の書いた内容を消さないよう何もしない。
+pub fn save_visual(v: &VisualConfig) {
+    let Some(p) = path() else { return };
+    let mut c = match std::fs::read(&p) {
+        Ok(b) => match serde_json::from_slice::<Config>(&b) {
+            Ok(c) => c,
+            Err(_) => return,
+        },
+        Err(_) => Config::default(),
+    };
+    c.visual = v.clone();
+    save(&c);
+}
+
 pub fn save(c: &Config) {
     let Some(p) = path() else { return };
     if let (Some(dir), Ok(json)) = (p.parent(), serde_json::to_string_pretty(c)) {

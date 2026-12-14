@@ -249,7 +249,7 @@ fn compute_syncopation(beats: &[Beat], onsets: &[Onset], rhythmic: bool) -> f32 
         let span = (beats[bi + 1].t - beats[bi].t).max(1e-3);
         let ph = ((o.t - beats[bi].t) / span).clamp(0.0, 1.0);
         // 拍頭付近 (±18%) なら表拍、中間付近 (0.28..0.72) なら裏拍・シンコペーション
-        if ph < 0.18 || ph > 0.82 {
+        if !(0.18..=0.82).contains(&ph) {
             on_w += o.strength;
         } else if (0.28..=0.72).contains(&ph) {
             off_w += o.strength;
