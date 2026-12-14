@@ -1,0 +1,18 @@
+//! WGSL シェーダーを GPU なしで検証する (実行時に初めて壊れていると分かるのを防ぐ)。
+
+fn validate(name: &str, src: &str) {
+    let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+}
+
+#[test]
+fn background_shader_is_valid() {
+    validate("background.wgsl", include_str!("../src/shaders/background.wgsl"));
+}
+
+#[test]
+fn particle_shader_is_valid() {
+    validate("particles.wgsl", include_str!("../src/shaders/particles.wgsl"));
+}

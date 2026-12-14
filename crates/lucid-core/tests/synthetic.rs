@@ -1,0 +1,77 @@
+//! 合成した「曲」で解析結果を検証する。
+//! 120 BPM・C メジャー、静かなイントロ → ヴァース → 大きなサビ、という構成。
+
+use lucid_core::analysis::analyze;
+use lucid_core::decode::{DecodedAudio, TrackMeta};
+use lucid_core::score::{Mode, SectionKind};
+
+const SR: u32 = 44100;
+
+fn tone(f: f32, t: f32) -> f32 {
+    (std::f32::consts::TAU * f * t).sin()
+}
+
+/// (区間の長さ[小節], 音量, ドラムの有無, ハイハットの有無)
+fn synth_song() -> Vec<f32> {
+    let bpm = 120.0;
+    let beat = 60.0 / bpm;
+    let bar = beat * 4.0;
+    // C, Am, F, G (各 1 小節)
+    let progression: [[f32; 3]; 4] = [
+        [261.63, 329.63, 392.00],
+        [220.00, 261.63, 329.63],
+        [174.61, 220.00, 261.63],
+        [196.00, 246.94, 293.66],
+    ];
+    let parts = [(8, 0.15, false, false), (16, 0.35, true, false), (16, 0.9, true, true), (8, 0.35, true, false)];
+    let mut out = Vec::new();
+    let mut t0 = 0.0f32;
+    let mut seed = 1u32;
+    for (bars, vol, drums, hats) in parts {
+        let n = (bars as f32 * bar * SR as f32) as usize;
+        for i in 0..n {
+            let t = i as f32 / SR as f32;
+            let abs_t = t0 + t;
+            let chord = progression[((abs_t / bar) as usize) % 4];
+            let mut s: f32 = chord.iter().map(|&f| tone(f, abs_t) + 0.3 * tone(f * 2.0, abs_t)).sum::<f32>() * 0.12;
+            let bt = abs_t % beat;
+            if drums {
+                s += 0.9 * (-bt * 30.0).exp() * tone(55.0 + 60.0 * (-bt * 40.0).exp(), bt);
+            }
+            if hats {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = (seed >> 9) as f32 / (1u32 << 23) as f32 * 2.0 - 1.0;
+                let ht = abs_t % (beat / 2.0);
+                s += 0.25 * (-ht * 80.0).exp() * noise;
+            }
+            out.push(s * vol);
+        }
+        t0 += n as f32 / SR as f32;
+    }
+    out
+}
+
+#[test]
+fn analyzes_synthetic_song() {
+    let samples = synth_song();
+    let audio = DecodedAudio { sample_rate: SR, channels: 1, samples, meta: TrackMeta::default() };
+    let m = analyze(&audio, |_| {});
+
+    println!("bpm={} key={} sections={:?}", m.bpm, m.key.name(), m.sections.iter().map(|s| (s.start, s.kind)).collect::<Vec<_>>());
+    // テンポ: 120 (倍・半分の取り違えは許さない)
+    assert!((m.bpm - 120.0).abs() < 3.0, "bpm = {}", m.bpm);
+    // キー: C メジャー (相対調の A マイナーとの取り違えは許容)
+    let ok = (m.key.tonic == 0 && m.key.mode == Mode::Major) || (m.key.tonic == 9 && m.key.mode == Mode::Minor);
+    assert!(ok, "key = {}", m.key.name());
+    // ビートは ~0.5 秒間隔
+    let gaps: Vec<f64> = m.beats.windows(2).map(|w| w[1].t - w[0].t).collect();
+    let median = { let mut g = gaps.clone(); g.sort_by(|a, b| a.total_cmp(b)); g[g.len() / 2] };
+    assert!((median - 0.5).abs() < 0.03, "beat gap = {median}");
+    // サビ (32〜64 秒付近) が Climax と判定される
+    let climax = m.sections.iter().find(|s| s.kind == SectionKind::Climax).expect("climax がない");
+    assert!((climax.start - 48.0).abs() < 4.0, "climax start = {}", climax.start);
+    // コードは C, Am, F, G のいずれか
+    let names: Vec<String> = m.chords.iter().map(|c| c.name()).collect();
+    let good = names.iter().filter(|n| ["C", "Am", "F", "G"].contains(&n.as_str())).count();
+    assert!(good as f32 / names.len() as f32 > 0.7, "chords = {names:?}");
+}

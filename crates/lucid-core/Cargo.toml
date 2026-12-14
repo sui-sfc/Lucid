@@ -1,0 +1,24 @@
+[package]
+name = "lucid-core"
+description = "Lucid の解析エンジン: デコード・音楽特徴量・歌詞解析・Visual Score 生成"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["lrclib"]
+# LRCLIB (無料・登録不要) から同期歌詞を取得する
+lrclib = ["dep:ureq"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia = { version = "0.6", features = ["all"] }
+realfft = "3.5"
+encoding_rs = "0.8"
+ureq = { version = "3", optional = true, features = ["json"] }
+
+[[bin]]
+name = "lucid-analyze"
+path = "src/bin/analyze.rs"

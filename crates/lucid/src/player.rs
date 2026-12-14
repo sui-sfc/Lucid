@@ -1,0 +1,199 @@
+//! 音声再生 (cpal → Windows では WASAPI)。
+//!
+//! デコード済みの PCM をメモリに持ち、出力コールバックで直接書き出す。
+//! 自前で再生位置を管理するので、描画との同期を正確に取れる。
+//! 出力デバイスとファイルのサンプルレートが違う場合は線形補間でリサンプルする。
+
+use anyhow::{Context, Result, anyhow};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SizedSample};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
+
+const NO_SEEK: u64 = u64::MAX;
+
+struct Shared {
+    samples: Arc<Vec<f32>>,
+    channels: usize,
+    /// 再生位置 (入力側のフレーム番号、f64 のビット列)
+    pos: AtomicU64,
+    /// 最後にコールバックが位置を書いた時刻 (base からのナノ秒)
+    stamp_ns: AtomicU64,
+    seek: AtomicU64,
+    playing: AtomicBool,
+    volume: AtomicU32,
+    base: Instant,
+}
+
+pub struct Player {
+    /// None のときは音声デバイスが無く、時計だけで再生位置を進めている
+    _stream: Option<cpal::Stream>,
+    shared: Arc<Shared>,
+    pub sample_rate: u32,
+    frames: usize,
+}
+
+impl Player {
+    /// 音声デバイスを開く。開けなければ無音のまま映像だけ進める (デバイス未接続の PC でも動かすため)。
+    pub fn new(samples: Arc<Vec<f32>>, channels: usize, sample_rate: u32) -> Self {
+        let frames = samples.len() / channels.max(1);
+        let shared = Arc::new(Shared {
+            samples,
+            channels,
+            pos: AtomicU64::new(0f64.to_bits()),
+            stamp_ns: AtomicU64::new(0),
+            seek: AtomicU64::new(NO_SEEK),
+            playing: AtomicBool::new(false),
+            volume: AtomicU32::new(1f32.to_bits()),
+            base: Instant::now(),
+        });
+        let stream = match open_stream(shared.clone(), sample_rate) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("音声出力を開けません。無音で再生します: {e:#}");
+                spawn_clock(Arc::downgrade(&shared), sample_rate, frames);
+                None
+            }
+        };
+        Self { _stream: stream, shared, sample_rate, frames }
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self._stream.is_some()
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.frames as f64 / self.sample_rate as f64
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.shared.playing.load(Ordering::Relaxed)
+    }
+
+    pub fn set_playing(&self, on: bool) {
+        // 曲の最後で再生を押したら頭から
+        if on && self.position() >= self.duration() - 0.05 {
+            self.seek(0.0);
+        }
+        self.shared.playing.store(on, Ordering::Relaxed);
+    }
+
+    pub fn seek(&self, sec: f64) {
+        let f = (sec.clamp(0.0, self.duration()) * self.sample_rate as f64).to_bits();
+        self.shared.seek.store(f, Ordering::Relaxed);
+        self.shared.pos.store(f, Ordering::Relaxed);
+        self.shared.stamp_ns.store(self.shared.base.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.shared.volume.load(Ordering::Relaxed))
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        self.shared.volume.store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+    }
+
+    /// 現在の再生位置 (秒)。コールバックは 10ms 程度の塊で進むので、
+    /// その間は経過時間で補って描画がカクつかないようにする。
+    pub fn position(&self) -> f64 {
+        let s = &self.shared;
+        let pos = f64::from_bits(s.pos.load(Ordering::Relaxed)) / self.sample_rate as f64;
+        if !s.playing.load(Ordering::Relaxed) {
+            return pos;
+        }
+        let since = s.base.elapsed().as_nanos() as u64 - s.stamp_ns.load(Ordering::Relaxed).min(s.base.elapsed().as_nanos() as u64);
+        (pos + (since as f64 / 1e9).min(0.1)).min(self.duration())
+    }
+}
+
+fn open_stream(shared: Arc<Shared>, sample_rate: u32) -> Result<cpal::Stream> {
+    let host = cpal::default_host();
+    let device = host.default_output_device().ok_or_else(|| anyhow!("音声出力デバイスが見つかりません"))?;
+    let supported = device.default_output_config().context("出力設定を取得できません")?;
+    let format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+    use cpal::SampleFormat as F;
+    let stream = match format {
+        F::F32 => build::<f32>(&device, config, shared, sample_rate),
+        F::I16 => build::<i16>(&device, config, shared, sample_rate),
+        F::I32 => build::<i32>(&device, config, shared, sample_rate),
+        F::U16 => build::<u16>(&device, config, shared, sample_rate),
+        F::F64 => build::<f64>(&device, config, shared, sample_rate),
+        f => Err(anyhow!("未対応のサンプル形式です: {f}")),
+    }?;
+    stream.play().context("再生を開始できません")?;
+    Ok(stream)
+}
+
+/// 音声デバイスが無いときの代わりの時計。Player が破棄されると止まる。
+fn spawn_clock(shared: std::sync::Weak<Shared>, rate: u32, frames: usize) {
+    std::thread::spawn(move || {
+        let mut last = Instant::now();
+        while let Some(s) = shared.upgrade() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let now = Instant::now();
+            let seek = s.seek.swap(NO_SEEK, Ordering::Relaxed);
+            let mut pos = if seek != NO_SEEK { f64::from_bits(seek) } else { f64::from_bits(s.pos.load(Ordering::Relaxed)) };
+            if s.playing.load(Ordering::Relaxed) {
+                pos += (now - last).as_secs_f64() * rate as f64;
+                if pos + 1.0 >= frames as f64 {
+                    pos = frames.saturating_sub(1) as f64;
+                    s.playing.store(false, Ordering::Relaxed);
+                }
+            }
+            last = now;
+            s.pos.store(pos.to_bits(), Ordering::Relaxed);
+            s.stamp_ns.store(s.base.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    });
+}
+
+fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, shared: Arc<Shared>, src_rate: u32) -> Result<cpal::Stream>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let out_ch = config.channels as usize;
+    let ratio = src_rate as f64 / config.sample_rate as f64;
+    let in_ch = shared.channels;
+    let frames = shared.samples.len() / in_ch.max(1);
+    let stream = device.build_output_stream(
+        config,
+        move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+            let s = &*shared;
+            let seek = s.seek.swap(NO_SEEK, Ordering::Relaxed);
+            let mut pos = if seek != NO_SEEK { f64::from_bits(seek) } else { f64::from_bits(s.pos.load(Ordering::Relaxed)) };
+            let playing = s.playing.load(Ordering::Relaxed);
+            let vol = f32::from_bits(s.volume.load(Ordering::Relaxed));
+            for frame in out.chunks_mut(out_ch) {
+                if !playing || pos + 1.0 >= frames as f64 {
+                    frame.iter_mut().for_each(|v| *v = T::from_sample(0.0));
+                    continue;
+                }
+                let i = pos as usize;
+                let f = (pos - i as f64) as f32;
+                for (c, v) in frame.iter_mut().enumerate() {
+                    // 入力がモノラルなら全チャンネルに、ステレオ以上ならそのまま (余るチャンネルは無音)
+                    let sc = if in_ch == 1 { 0 } else if c < in_ch { c } else { usize::MAX };
+                    let x = if sc == usize::MAX {
+                        0.0
+                    } else {
+                        let a = s.samples[i * in_ch + sc];
+                        let b = s.samples[(i + 1) * in_ch + sc];
+                        a + (b - a) * f
+                    };
+                    *v = T::from_sample(x * vol);
+                }
+                pos += ratio;
+            }
+            if playing && pos + 1.0 >= frames as f64 {
+                s.playing.store(false, Ordering::Relaxed);
+            }
+            s.pos.store(pos.to_bits(), Ordering::Relaxed);
+            s.stamp_ns.store(s.base.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        },
+        |err| eprintln!("音声出力エラー: {err}"),
+        None,
+    )?;
+    Ok(stream)
+}

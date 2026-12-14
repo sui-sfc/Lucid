@@ -1,0 +1,24 @@
+[package]
+name = "lucid"
+description = "Lucid: 歌詞と音楽構造を先読みするオーディオビジュアライザー"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lucid-core = { path = "../lucid-core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wgpu = "30"
+winit = "0.30"
+glyphon = "0.12"
+cpal = "0.18"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+rfd = "0.15"
+dirs = "6"
+
+[dev-dependencies]
+# シェーダー (WGSL) の文法・型をテストで検証する。wgpu が内部で使うものと同じ版
+naga = { version = "30", features = ["wgsl-in"] }
