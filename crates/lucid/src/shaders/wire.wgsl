@@ -1,4 +1,5 @@
-// ワイヤー: 線分を 1 本ずつ四角形に広げ、中心線からの距離で「芯」と「光のにじみ」を描く (加算合成)。
+// ワイヤー (HDR 出力): レーザー管のように白熱する芯と彩度の高いネオンの滲みを描く (加算合成)。
+// スネアや高ノイズ時に水平グリッチ・オフセットを掛け、高エネルギー時に線上の電流パルスを走らせる。
 
 struct Globals {
     res_time: vec4<f32>,
@@ -10,6 +11,10 @@ struct Globals {
     col_main: vec4<f32>,
     col_accent: vec4<f32>,
     misc: vec4<f32>,
+    cyber: vec4<f32>,
+    pulse: vec4<f32>,
+    fx: vec4<f32>,
+    extra: vec4<f32>,
     spectrum: array<vec4<f32>, 16>,
 };
 
@@ -19,30 +24,49 @@ struct Seg {
     @location(0) a: vec2<f32>,
     @location(1) b: vec2<f32>,
     @location(2) color: vec4<f32>,
+    // x: 太さ (px), y: にじみ, z: HUDフラグ (>0.5 なら歌詞帯で薄くしない), w: 電流パルス位相
     @location(3) params: vec4<f32>,
 };
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
-    // x: 線分方向の位置 (px), y: 垂直方向の距離 (px)
     @location(0) local: vec2<f32>,
     @location(1) color: vec4<f32>,
-    // x: 線分の長さ, y: 太さ, z: にじみ
-    @location(2) shape: vec3<f32>,
+    @location(2) shape: vec4<f32>,
 };
+
+fn hash1(x: f32) -> f32 {
+    return fract(sin(x * 127.1) * 43758.5453);
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, s: Seg) -> VsOut {
     let res = g.res_time.xy;
-    let pa = (s.a * 0.5 + 0.5) * res;
-    let pb = (s.b * 0.5 + 0.5) * res;
+    var pa = (s.a * 0.5 + 0.5) * res;
+    var pb = (s.b * 0.5 + 0.5) * res;
+
+    // サイバーグリッチ: スネア / 転調 / 高ノイズ時に一部スライスの線分を鋭く横ずれさせる (HUD 要素は除外)
+    let is_hud = s.params.z;
+    let glitch_lvl = g.fx.y;
+    if (is_hud < 0.5 && glitch_lvl > 0.1) {
+        let trigger = max(g.pulse.z * 0.9, max(g.pulse.y, max(0.0, g.cyber.x - 0.55) * 1.4));
+        if (trigger > 0.25) {
+            let slice = floor(pa.y / 28.0) + floor(g.res_time.z * 18.0) * 13.0;
+            let rnd = hash1(slice);
+            if (rnd > 0.84 - 0.12 * trigger * glitch_lvl) {
+                let shift = (hash1(slice + 5.7) - 0.5) * 32.0 * trigger * glitch_lvl;
+                pa.x = pa.x + shift;
+                pb.x = pb.x + shift;
+            }
+        }
+    }
+
     let d = pb - pa;
     let len = length(d);
     let dir = select(vec2<f32>(1.0, 0.0), d / len, len > 1e-4);
     let nrm = vec2<f32>(-dir.y, dir.x);
     let w = s.params.x;
-    // にじみが十分に減衰する所まで四角形を広げる (狭いと四角い縁が見える)
-    let pad = w * 0.5 + (w * 1.2 + 1.5) * 4.0 * min(s.params.y, 1.5) + 2.0;
+    let pad = w * 0.5 + (w * 1.2 + 1.5) * 4.0 * min(s.params.y, 1.8) + 2.0;
 
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
@@ -56,7 +80,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, s: Seg) -> VsOut {
     o.clip = vec4<f32>(p / res * 2.0 - 1.0, 0.0, 1.0);
     o.local = vec2<f32>(along, across);
     o.color = s.color;
-    o.shape = vec3<f32>(len, w, s.params.y);
+    o.shape = vec4<f32>(len, w, s.params.y, is_hud);
     return o;
 }
 
@@ -64,17 +88,23 @@ fn vs_main(@builtin(vertex_index) vi: u32, s: Seg) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let len = in.shape.x;
     let w = in.shape.y;
-    // 線分 (端は丸い) までの距離
+    let is_hud = in.shape.w;
     let dx = max(max(-in.local.x, in.local.x - len), 0.0);
     let dist = length(vec2<f32>(dx, in.local.y));
-    let core = 1.0 - smoothstep(w * 0.5 - 0.5, w * 0.5 + 0.8, dist);
-    let fall = w * 1.2 + 1.5;
-    let edge = 1.0 - smoothstep(fall * 2.5, fall * 4.0, dist);
-    let glow = exp(-dist / fall) * in.shape.z * 0.45 * edge;
-    // 歌詞の表示帯 (画面の上から 68〜88%) では線を薄くして文字を読みやすくする
+    let core = 1.0 - smoothstep(w * 0.45 - 0.4, w * 0.5 + 0.75, dist);
+    let fall = w * 1.25 + 1.6;
+    let edge = 1.0 - smoothstep(fall * 2.6, fall * 4.0, dist);
+    let glow = exp(-dist / fall) * in.shape.z * 0.52 * edge;
+
+    // 歌詞の表示帯 (画面の上から 68〜88%) では線を薄くして文字を読みやすくする (HUD 要素はそのまま)
     let y = in.clip.y / g.res_time.y;
-    let band = smoothstep(0.62, 0.7, y) * (1.0 - smoothstep(0.86, 0.94, y));
-    let readable = 1.0 - 0.6 * g.misc.z * band;
-    let k = (core + glow) * in.color.a * readable;
-    return vec4<f32>(in.color.rgb * k, 0.0);
+    let band = smoothstep(0.62, 0.70, y) * (1.0 - smoothstep(0.86, 0.94, y));
+    let readable = select(1.0 - 0.62 * g.misc.z * band, 1.0, is_hud > 0.5);
+
+    // レーザー管のような白熱コア + 鮮やかなネオン光彩 (HDR 出力でブルームさせる)
+    let base_col = in.color.rgb;
+    let hot_core = mix(base_col, vec3<f32>(1.0), 0.55) * core * 1.45;
+    let neon_halo = base_col * glow * 1.15;
+    let final_rgb = (hot_core + neon_halo) * in.color.a * readable;
+    return vec4<f32>(final_rgb, 0.0);
 }

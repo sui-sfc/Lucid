@@ -1,26 +1,52 @@
 //! GPU 描画 (wgpu)。Windows では DirectX 12 (なければ Vulkan) で動く。
 //!
-//! 1 フレームは 1 つのレンダーパスで、次の順に重ねる:
-//! 1. 背景 (全画面シェーダー)
-//! 2. 粒子 (インスタンス描画・加算合成)
-//! 3. ワイヤー (線分のインスタンス描画・加算合成)
-//! 4. 歌詞と情報表示 (glyphon)
+//! 1 フレームは次の HDR マルチパスで描く:
+//! 1. シーンパス (Rgba16Float HDR): 背景 → 粒子 (加算) → ワイヤー + サイバー HUD (加算)
+//! 2. 2 段階ピラミッドブルーム:
+//!    - Level 1 (1/2 解像度): 高輝度抽出 → 水平/垂直ぼかし (タイトなネオン芯)
+//!    - Level 2 (1/4 解像度): Level 1 からダウンサンプル → 広域水平/垂直ぼかし (シネマティックな大気ハロー)
+//! 3. ポストプロセス合成 (sRGB): 色収差・グリッチ・2 段階ブルーム・スキャンライン・ACES トーンマップ
+//! 4. 歌詞とテレメトリ HUD (glyphon): トーンマップ後にくっきり重ねる
 
 pub mod text;
 
 use crate::visual::{Globals, Particle, VisualState};
 use crate::wire::Seg;
 use anyhow::{Context, Result};
+use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 use text::{TextFrame, TextLayer};
 use winit::window::Window;
 
-pub struct Renderer {
-    instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BloomParams {
+    dir_thresh: [f32; 4],
+}
+
+struct PostTargets {
+    scene_view: wgpu::TextureView,
+    bloom_a_view: wgpu::TextureView,
+    bloom_b_view: wgpu::TextureView,
+    bloom_qa_view: wgpu::TextureView,
+    bloom_qb_view: wgpu::TextureView,
+    bright_bg: wgpu::BindGroup,
+    blur_h1_bg: wgpu::BindGroup,
+    blur_v1_bg: wgpu::BindGroup,
+    down_q_bg: wgpu::BindGroup,
+    blur_qh_bg: wgpu::BindGroup,
+    blur_qv_bg: wgpu::BindGroup,
+    post_bg: wgpu::BindGroup,
+}
+
+/// サーフェスに依存しない描画パイプライン本体 (ウィンドウ描画とオフスクリーン検証の両方で共有)。
+struct CoreRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
+    width: u32,
+    height: u32,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     bg_pipeline: wgpu::RenderPipeline,
@@ -30,52 +56,31 @@ pub struct Renderer {
     wire_pipeline: wgpu::RenderPipeline,
     wire_buf: wgpu::Buffer,
     wire_cap: usize,
+    sampler: wgpu::Sampler,
+    bloom_bgl: wgpu::BindGroupLayout,
+    post_bgl: wgpu::BindGroupLayout,
+    bright_pipeline: wgpu::RenderPipeline,
+    blur_pipeline: wgpu::RenderPipeline,
+    post_pipeline: wgpu::RenderPipeline,
+    bloom_buf_bright: wgpu::Buffer,
+    bloom_buf_h1: wgpu::Buffer,
+    bloom_buf_v1: wgpu::Buffer,
+    bloom_buf_down_q: wgpu::Buffer,
+    bloom_buf_qh: wgpu::Buffer,
+    bloom_buf_qv: wgpu::Buffer,
+    targets: PostTargets,
     pub text: TextLayer,
-    // wgpu のサーフェスより後に破棄されるよう、ウィンドウは最後に置く
-    window: Arc<Window>,
 }
 
-impl Renderer {
-    pub async fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle) -> Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display)));
-        let surface = instance.create_surface(window.clone()).context("描画面を作れません")?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .context("GPU が見つかりません")?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor { label: Some("lucid"), ..Default::default() })
-            .await
-            .context("GPU を初期化できません")?;
-
-        let caps = surface.get_capabilities(&adapter);
-        // シェーダーはリニアな色で計算するので、sRGB 形式の描画面を選ぶ
-        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
-        let size = window.inner_size();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-        };
-        surface.configure(&device, &config);
-
+impl CoreRenderer {
+    fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, width: u32, height: u32) -> Self {
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: std::mem::size_of::<Globals>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -90,17 +95,17 @@ impl Renderer {
         });
         let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
-            layout: &bgl,
+            layout: &globals_bgl,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() }],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("lucid"),
-            bind_group_layouts: &[Some(&bgl)],
+        let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lucid_scene"),
+            bind_group_layouts: &[Some(&globals_bgl)],
             immediate_size: 0,
         });
 
         let bg_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/background.wgsl"));
-        let bg_pipeline = pipeline(&device, &layout, &bg_module, format, &[], None, "background");
+        let bg_pipeline = pipeline(&device, &scene_layout, &bg_module, "fs_main", HDR_FORMAT, &[], None, "background");
 
         let p_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/particles.wgsl"));
         let inst_layout = wgpu::VertexBufferLayout {
@@ -112,7 +117,7 @@ impl Renderer {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent::OVER,
         };
-        let particle_pipeline = pipeline(&device, &layout, &p_module, format, &[Some(inst_layout)], Some(additive), "particles");
+        let particle_pipeline = pipeline(&device, &scene_layout, &p_module, "fs_main", HDR_FORMAT, &[Some(inst_layout)], Some(additive), "particles");
         let inst_cap = 4096;
         let inst_buf = instance_buffer(&device, inst_cap * std::mem::size_of::<Particle>());
 
@@ -122,48 +127,165 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
         };
-        let wire_pipeline = pipeline(&device, &layout, &w_module, format, &[Some(seg_layout)], Some(additive), "wire");
+        let wire_pipeline = pipeline(&device, &scene_layout, &w_module, "fs_main", HDR_FORMAT, &[Some(seg_layout)], Some(additive), "wire");
         let wire_cap = 8192;
         let wire_buf = instance_buffer(&device, wire_cap * std::mem::size_of::<Seg>());
 
-        let text = TextLayer::new(&device, &queue, format);
-        Ok(Self { instance, surface, device, queue, config, globals_buf, globals_bg, bg_pipeline, particle_pipeline, inst_buf, inst_cap, wire_pipeline, wire_buf, wire_cap, text, window })
-    }
-
-    pub fn resize(&mut self, w: u32, h: u32) {
-        if w == 0 || h == 0 {
-            return;
-        }
-        self.config.width = w;
-        self.config.height = h;
-        self.surface.configure(&self.device, &self.config);
-    }
-
-    pub fn size(&self) -> (f32, f32) {
-        (self.config.width as f32, self.config.height as f32)
-    }
-
-    pub fn render(&mut self, vs: &VisualState, wire: &[Seg], frame_text: &TextFrame) {
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => f,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
-                self.surface.configure(&self.device, &self.config);
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                if let Ok(s) = self.instance.create_surface(self.window.clone()) {
-                    self.surface = s;
-                    self.surface.configure(&self.device, &self.config);
-                }
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                eprintln!("描画面の検証エラー");
-                return;
-            }
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("linear_clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
         };
+        let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bloom_bgl"),
+            entries: &[
+                tex_entry(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post_bgl"),
+            entries: &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bloom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bloom_layout"),
+            bind_group_layouts: &[Some(&bloom_bgl)],
+            immediate_size: 0,
+        });
+        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post_layout"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&post_bgl)],
+            immediate_size: 0,
+        });
 
+        let bloom_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/bloom.wgsl"));
+        let bright_pipeline = pipeline(&device, &bloom_layout, &bloom_module, "fs_bright", HDR_FORMAT, &[], None, "bloom_bright");
+        let blur_pipeline = pipeline(&device, &bloom_layout, &bloom_module, "fs_blur", HDR_FORMAT, &[], None, "bloom_blur");
+
+        let post_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/post.wgsl"));
+        let post_pipeline = pipeline(&device, &post_layout, &post_module, "fs_main", format, &[], None, "post");
+
+        let mk_ubuf = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<BloomParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let bloom_buf_bright = mk_ubuf("bloom_bright");
+        let bloom_buf_h1 = mk_ubuf("bloom_h1");
+        let bloom_buf_v1 = mk_ubuf("bloom_v1");
+        let bloom_buf_down_q = mk_ubuf("bloom_down_q");
+        let bloom_buf_qh = mk_ubuf("bloom_qh");
+        let bloom_buf_qv = mk_ubuf("bloom_qv");
+
+        let targets = create_targets(
+            &device,
+            &queue,
+            &sampler,
+            &bloom_bgl,
+            &post_bgl,
+            &bloom_buf_bright,
+            &bloom_buf_h1,
+            &bloom_buf_v1,
+            &bloom_buf_down_q,
+            &bloom_buf_qh,
+            &bloom_buf_qv,
+            width,
+            height,
+        );
+        let text = TextLayer::new(&device, &queue, format);
+        Self {
+            device,
+            queue,
+            width,
+            height,
+            globals_buf,
+            globals_bg,
+            bg_pipeline,
+            particle_pipeline,
+            inst_buf,
+            inst_cap,
+            wire_pipeline,
+            wire_buf,
+            wire_cap,
+            sampler,
+            bloom_bgl,
+            post_bgl,
+            bright_pipeline,
+            blur_pipeline,
+            post_pipeline,
+            bloom_buf_bright,
+            bloom_buf_h1,
+            bloom_buf_v1,
+            bloom_buf_down_q,
+            bloom_buf_qh,
+            bloom_buf_qv,
+            targets,
+            text,
+        }
+    }
+
+    fn resize(&mut self, w: u32, h: u32) {
+        self.width = w.max(1);
+        self.height = h.max(1);
+        self.targets = create_targets(
+            &self.device,
+            &self.queue,
+            &self.sampler,
+            &self.bloom_bgl,
+            &self.post_bgl,
+            &self.bloom_buf_bright,
+            &self.bloom_buf_h1,
+            &self.bloom_buf_v1,
+            &self.bloom_buf_down_q,
+            &self.bloom_buf_qh,
+            &self.bloom_buf_qv,
+            self.width,
+            self.height,
+        );
+    }
+
+    fn encode_frame(&mut self, enc: &mut wgpu::CommandEncoder, target_view: &wgpu::TextureView, vs: &VisualState, wire: &[Seg], frame_text: &TextFrame) {
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&vs.globals));
         if vs.particles.len() > self.inst_cap {
             self.inst_cap = vs.particles.len().next_power_of_two();
@@ -179,15 +301,14 @@ impl Renderer {
         if !vs.particles.is_empty() {
             self.queue.write_buffer(&self.inst_buf, 0, bytemuck::cast_slice(&vs.particles));
         }
-        self.text.prepare(&self.device, &self.queue, self.config.width, self.config.height, frame_text);
+        self.text.prepare(&self.device, &self.queue, self.width, self.height, frame_text);
 
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        // 1. HDR シーンパス (背景 + 粒子 + ワイヤー)
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main"),
+                label: Some("hdr_scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.targets.scene_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
@@ -210,12 +331,248 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.wire_buf.slice(..));
                 pass.draw(0..6, 0..wire.len() as u32);
             }
+        }
+
+        // 2. 2 段階ピラミッド HDR ブルーム (1/2 解像度タイト + 1/4 解像度広域ハロー)
+        run_fs_pass(enc, "bloom_bright", &self.targets.bloom_a_view, &self.bright_pipeline, &self.targets.bright_bg);
+        run_fs_pass(enc, "bloom_h1", &self.targets.bloom_b_view, &self.blur_pipeline, &self.targets.blur_h1_bg);
+        run_fs_pass(enc, "bloom_v1", &self.targets.bloom_a_view, &self.blur_pipeline, &self.targets.blur_v1_bg);
+        run_fs_pass(enc, "bloom_down_q", &self.targets.bloom_qa_view, &self.bright_pipeline, &self.targets.down_q_bg);
+        run_fs_pass(enc, "bloom_qh", &self.targets.bloom_qb_view, &self.blur_pipeline, &self.targets.blur_qh_bg);
+        run_fs_pass(enc, "bloom_qv", &self.targets.bloom_qa_view, &self.blur_pipeline, &self.targets.blur_qv_bg);
+
+        // 3. ポストプロセス合成 + 4. テキスト (歌詞・テレメトリ HUD)
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post_and_text"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.post_pipeline);
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(1, &self.targets.post_bg, &[]);
+            pass.draw(0..3, 0..1);
             self.text.render(&mut pass);
         }
-        self.queue.submit(Some(enc.finish()));
+    }
+}
+
+pub struct Renderer {
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    core: CoreRenderer,
+    // wgpu のサーフェスより後に破棄されるよう、ウィンドウは最後に置く
+    window: Arc<Window>,
+}
+
+impl Renderer {
+    pub async fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle) -> Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display)));
+        let surface = instance.create_surface(window.clone()).context("描画面を作れません")?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })
+            .await
+            .context("GPU が見つかりません")?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor { label: Some("lucid"), ..Default::default() })
+            .await
+            .context("GPU を初期化できません")?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        surface.configure(&device, &config);
+        let core = CoreRenderer::new(device, queue, format, config.width, config.height);
+        Ok(Self { instance, surface, config, core, window })
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.config.width = w;
+        self.config.height = h;
+        self.surface.configure(&self.core.device, &self.config);
+        self.core.resize(w, h);
+    }
+
+    pub fn size(&self) -> (f32, f32) {
+        (self.config.width as f32, self.config.height as f32)
+    }
+
+    pub fn render(&mut self, vs: &VisualState, wire: &[Seg], frame_text: &TextFrame) {
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => f,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
+                self.surface.configure(&self.core.device, &self.config);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                if let Ok(s) = self.instance.create_surface(self.window.clone()) {
+                    self.surface = s;
+                    self.surface.configure(&self.core.device, &self.config);
+                }
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                eprintln!("描画面の検証エラー");
+                return;
+            }
+        };
+
+        let swap_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        self.core.encode_frame(&mut enc, &swap_view, vs, wire, frame_text);
+        self.core.queue.submit(Some(enc.finish()));
         self.window.pre_present_notify();
-        self.queue.present(frame);
-        self.text.trim();
+        self.core.queue.present(frame);
+        self.core.text.trim();
+    }
+}
+
+fn run_fs_pass(
+    enc: &mut wgpu::CommandEncoder,
+    label: &str,
+    target: &wgpu::TextureView,
+    pipe: &wgpu::RenderPipeline,
+    bg: &wgpu::BindGroup,
+) {
+    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(0, bg, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_targets(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    sampler: &wgpu::Sampler,
+    bloom_bgl: &wgpu::BindGroupLayout,
+    post_bgl: &wgpu::BindGroupLayout,
+    buf_bright: &wgpu::Buffer,
+    buf_h1: &wgpu::Buffer,
+    buf_v1: &wgpu::Buffer,
+    buf_down_q: &wgpu::Buffer,
+    buf_qh: &wgpu::Buffer,
+    buf_qv: &wgpu::Buffer,
+    w: u32,
+    h: u32,
+) -> PostTargets {
+    let mk_tex = |label: &str, tw: u32, th: u32| {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: tw.max(1), height: th.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    };
+    let bw = (w / 2).max(1);
+    let bh = (h / 2).max(1);
+    let qw = (w / 4).max(1);
+    let qh = (h / 4).max(1);
+    let scene_view = mk_tex("hdr_scene", w, h);
+    let bloom_a_view = mk_tex("bloom_a", bw, bh);
+    let bloom_b_view = mk_tex("bloom_b", bw, bh);
+    let bloom_qa_view = mk_tex("bloom_qa", qw, qh);
+    let bloom_qb_view = mk_tex("bloom_qb", qw, qh);
+
+    let (sw, sh) = (1.0 / w.max(1) as f32, 1.0 / h.max(1) as f32);
+    let (tbw, tbh) = (1.0 / bw as f32, 1.0 / bh as f32);
+    let (tqw, tqh) = (1.0 / qw as f32, 1.0 / qh as f32);
+    queue.write_buffer(buf_bright, 0, bytemuck::bytes_of(&BloomParams { dir_thresh: [sw, sh, 0.72, 0.45] }));
+    queue.write_buffer(buf_h1, 0, bytemuck::bytes_of(&BloomParams { dir_thresh: [tbw * 1.15, 0.0, 0.0, 0.0] }));
+    queue.write_buffer(buf_v1, 0, bytemuck::bytes_of(&BloomParams { dir_thresh: [0.0, tbh * 1.15, 0.0, 0.0] }));
+    // 1/4 解像度へのダウンサンプルは閾値 0 (すでに高輝度抽出済み)
+    queue.write_buffer(buf_down_q, 0, bytemuck::bytes_of(&BloomParams { dir_thresh: [tbw, tbh, 0.0, 0.01] }));
+    queue.write_buffer(buf_qh, 0, bytemuck::bytes_of(&BloomParams { dir_thresh: [tqw * 1.75, 0.0, 0.0, 0.0] }));
+    queue.write_buffer(buf_qv, 0, bytemuck::bytes_of(&BloomParams { dir_thresh: [0.0, tqh * 1.75, 0.0, 0.0] }));
+
+    let mk_bloom_bg = |label: &str, src: &wgpu::TextureView, buf: &wgpu::Buffer| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: bloom_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: buf.as_entire_binding() },
+            ],
+        })
+    };
+    let bright_bg = mk_bloom_bg("bright_bg", &scene_view, buf_bright);
+    let blur_h1_bg = mk_bloom_bg("blur_h1_bg", &bloom_a_view, buf_h1);
+    let blur_v1_bg = mk_bloom_bg("blur_v1_bg", &bloom_b_view, buf_v1);
+    let down_q_bg = mk_bloom_bg("down_q_bg", &bloom_a_view, buf_down_q);
+    let blur_qh_bg = mk_bloom_bg("blur_qh_bg", &bloom_qa_view, buf_qh);
+    let blur_qv_bg = mk_bloom_bg("blur_qv_bg", &bloom_qb_view, buf_qv);
+
+    let post_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("post_bg"),
+        layout: post_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&scene_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&bloom_a_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&bloom_qa_view) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    });
+
+    PostTargets {
+        scene_view,
+        bloom_a_view,
+        bloom_b_view,
+        bloom_qa_view,
+        bloom_qb_view,
+        bright_bg,
+        blur_h1_bg,
+        blur_v1_bg,
+        down_q_bg,
+        blur_qh_bg,
+        blur_qv_bg,
+        post_bg,
     }
 }
 
@@ -228,10 +585,12 @@ fn instance_buffer(device: &wgpu::Device, bytes: usize) -> wgpu::Buffer {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
+    fs_entry: &str,
     format: wgpu::TextureFormat,
     buffers: &[Option<wgpu::VertexBufferLayout>],
     blend: Option<wgpu::BlendState>,
@@ -246,11 +605,166 @@ fn pipeline(
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module,
-            entry_point: Some("fs_main"),
+            entry_point: Some(fs_entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
         }),
         multiview_mask: None,
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use crate::visual::{FxLevel, Theme, VisualMode};
+    use crate::wire::{Frame, WireLayer};
+    use lucid_core::decode::{DecodedAudio, TrackMeta};
+    use lucid_core::lyrics::{self, LyricsSource, lrc};
+    use lucid_core::{analysis, director};
+
+    /// ヘッドレス Vulkan (lavapipe 等) で実描画パイプラインを動かし、
+    /// 各モード・テーマ・新ワイヤー形状の 1280x720 プレビュー画像を書き出す。
+    /// `LUCID_PREVIEW_DIR=/path cargo test -p lucid render_cyberpunk_previews -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn render_cyberpunk_previews() {
+        let out_dir = std::env::var("LUCID_PREVIEW_DIR").unwrap_or_else(|_| "/tmp/lucid_previews".into());
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let (w, h) = (1280u32, 720u32);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .expect("Vulkan / GPU アダプタが見つかりません");
+        eprintln!("Preview GPU adapter: {:?}", adapter.get_info());
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let mut core = CoreRenderer::new(device, queue, format, w, h);
+
+        let out_tex = core.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("preview_out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
+        let readback = core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        // デモ曲 + アニソン/サイバーパンク風歌詞を解析して本物の VisualScore を作る
+        let sr = 44100u32;
+        let dur_s = 28.0f32;
+        let beat = 60.0 / 156.0;
+        let mut samples = Vec::with_capacity((sr as f32 * dur_s) as usize);
+        for i in 0..(sr as f32 * dur_s) as usize {
+            let t = i as f32 / sr as f32;
+            let bar = (t / (beat * 4.0)) as usize % 4;
+            let freqs: [f32; 4] = match bar {
+                0 => [174.61, 220.0, 261.63, 329.63],
+                1 => [196.0, 246.94, 293.66, 349.23],
+                2 => [164.81, 196.0, 246.94, 293.66],
+                _ => [220.0, 261.63, 329.63, 440.0],
+            };
+            let env = if t > 12.0 { 0.9 } else { 0.4 };
+            let bt = t % beat;
+            let kick = 0.8 * (-bt * 32.0).exp() * (std::f32::consts::TAU * (55.0 + 60.0 * (-bt * 40.0).exp()) * bt).sin();
+            let chord: f32 = freqs.iter().map(|&f| (std::f32::consts::TAU * f * t).sin()).sum::<f32>() * 0.12;
+            samples.push((chord + kick) * env);
+        }
+        let audio = DecodedAudio {
+            sample_rate: sr,
+            channels: 1,
+            samples,
+            meta: TrackMeta { title: Some("NEON OVERDRIVE".into()), artist: Some("LUCID SYNTH".into()), album: None },
+        };
+        let features = analysis::analyze(&audio, |_| {});
+        let lrc_text = "[00:01.00]電脳ノイズが響くネオン街\n[00:07.00]運命の歯車が回り出す世界\n[00:13.00]刃で闇を切り裂け 閃光よ 超えてゆけ！\n[00:19.00]硝子の鏡に映る君と僕\n[00:25.00]";
+        let lyr = lyrics::analyze(LyricsSource::Synced { lines: lrc::parse(lrc_text).unwrap(), origin: "demo.lrc".into() }, audio.duration());
+        let score = director::direct(&audio.meta, features, Some(lyr));
+
+        let shots: [(&str, VisualMode, Theme, FxLevel, f64); 5] = [
+            ("01_cyberwire_cyber", VisualMode::CyberWire, Theme::Cyberpunk, FxLevel::Normal, 3.8),
+            ("02_cyberwire_blade_tokyo", VisualMode::CyberWire, Theme::NeonTokyo, FxLevel::Overdrive, 15.6),
+            ("03_cybergrid_clockwork", VisualMode::CyberGrid, Theme::Cyberpunk, FxLevel::Normal, 9.8),
+            ("04_cyberwire_prism_matrix", VisualMode::CyberWire, Theme::Matrix, FxLevel::Normal, 21.8),
+            ("05_aurora_original", VisualMode::Aurora, Theme::Original, FxLevel::Normal, 16.0),
+        ];
+
+        for (name, mode, theme, fx, target_t) in shots {
+            let mut vs = VisualState::new();
+            vs.set_mode(mode);
+            vs.set_theme(theme);
+            vs.set_fx_level(fx);
+            vs.reset_for(&score);
+            let mut wire = WireLayer::new();
+            let mut spec = [0.0f32; 64];
+            for step in 0..75 {
+                let t = (target_t - 1.2 + step as f64 * (1.2 / 74.0)).max(0.0);
+                for (k, s) in spec.iter_mut().enumerate() {
+                    let u = k as f32 / 64.0;
+                    *s = (0.18 + 0.65 * (1.0 - u * 0.65) * (0.5 + 0.5 * (t as f32 * 5.0 + k as f32 * 0.45).sin())).clamp(0.0, 1.0);
+                }
+                vs.update(Some(&score), t, 1.0 / 60.0, (w as f32, h as f32), true, &spec);
+            }
+            let g = &vs.globals;
+            let frame = Frame { song_t: target_t, vt: g.res_time[2], g, aspect: w as f32 / h as f32, spectrum: &spec, wire_alpha: vs.wire_mode, show_hud_frame: true };
+            wire.update(Some(&score), &frame);
+            let (lyric, next) = text::lyric_at(&score, target_t);
+            let tf = TextFrame {
+                lyric,
+                next_line: next,
+                hud: Some(format!("[LUCID // {} // {} // FX:{}]\nNEON OVERDRIVE — LUCID SYNTH\n▶ 0:{:02} / 0:28  156 BPM (4/4)  王道進行", mode.label(), theme.label(), fx.label(), target_t as u32)),
+                center: None,
+                beat_pulse: g.beat[1],
+                main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
+                accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+            };
+
+            let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            core.encode_frame(&mut enc, &out_view, &vs, &wire.segs, &tf);
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) },
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            core.queue.submit(Some(enc.finish()));
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            let _ = core.device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range().unwrap();
+            let mut ppm = Vec::with_capacity((w * h * 3 + 32) as usize);
+            ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+            for row in 0..h {
+                let start = (row * bytes_per_row) as usize;
+                for col in 0..w as usize {
+                    let px = start + col * 4;
+                    ppm.extend_from_slice(&data[px..px + 3]);
+                }
+            }
+            drop(data);
+            readback.unmap();
+            let path = format!("{out_dir}/{name}.ppm");
+            std::fs::write(&path, ppm).unwrap();
+            eprintln!("Wrote {path}");
+        }
+    }
 }

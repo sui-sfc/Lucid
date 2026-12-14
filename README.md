@@ -6,7 +6,17 @@
 
 - 設計と技術選定の解説: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
-### ワイヤーモード (標準)
+### サイバーパンク表現 (CYBER WIRE / CYBER GRID / テーマ切替)
+
+2 段 HDR ピラミッドブルーム・3D ネオン透視グリッド・メガシティ FFT スカイライン・色収差/グリッチ・ホログラムワイヤー・先読みセクションタイムライン HUD を組み合わせたサイバーパンク空間で描画します。`V` でモード、`T` でカラーテーマ、`G` でエフェクト強度をいつでも切り替えられます。
+
+| CYBER WIRE × CYBERPUNK (電脳コア) | CYBER WIRE × NEON TOKYO × OVERDRIVE (刃) |
+|---|---|
+| ![cyber wire](docs/images/cyber_wire.jpg) | ![cyber blade](docs/images/cyber_blade.jpg) |
+| CYBER GRID × CYBERPUNK (時計歯車) | CYBER WIRE × NETRUNNER (鏡プリズム×2) |
+| ![cyber grid](docs/images/cyber_grid.jpg) | ![cyber matrix](docs/images/cyber_matrix.jpg) |
+
+### ワイヤーモード (歌詞のモチーフ・動きの対応例)
 
 歌詞の 1 行ごとに、言葉から選んだ形を 3D の線で描きます。線は歌に合わせて一筆書きのように伸び、感情や動きの語で変形します。
 
@@ -65,17 +75,20 @@
 | F / F11 | 全画面 |
 | Esc | 全画面を解除 (通常時は終了) |
 | O | ファイルを開く |
-| V | ワイヤー / オーロラの表示切替 |
+| V | 表示モード切替 (CYBER WIRE / CYBER GRID / AURORA) |
+| T | カラーテーマ切替 (CYBERPUNK / NEON TOKYO / NETRUNNER / ORIGINAL) |
+| G | ポストエフェクト強度切替 (NORMAL / OVERDRIVE / MINIMAL) |
 | L | 歌詞の表示切替 |
-| H | 情報表示の切替 |
+| H | テレメトリ HUD・先読みタイムラインの表示切替 |
 | R | 解析をやり直す |
 
-コマンドライン: `lucid.exe [ファイル] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-model 名前] [--llm-endpoint URL]`
+コマンドライン: `lucid.exe [ファイル] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-model 名前] [--llm-endpoint URL] [--mode wire|grid|aurora] [--theme cyberpunk|tokyo|matrix|original] [--fx normal|overdrive|minimal]`
 - `--offline`: 歌詞のネット検索をしない (手元の LLM サーバーは使う)
 - `--reanalyze`: 解析キャッシュを使わない
 - `--start 秒`: 指定した位置から再生する
 - `--no-llm`: ローカル LLM を使わない
 - `--llm-model 名前` / `--llm-endpoint URL`: 使うモデルとサーバーを指定する (設定ファイルより優先)
+- `--mode` / `--theme` / `--fx`: 起動時の表示モード・カラーテーマ・ポストエフェクト強度を指定する (`V` / `T` / `G` キーでの変更は設定ファイルへ自動保存)
 
 ### ローカル LLM で歌詞を解析する (任意)
 
@@ -95,7 +108,10 @@ LM Studio (localhost:1234) や llama.cpp の `llama-server` (localhost:8080) も
 - **時間の目安**: 7B モデルで 1 曲 (同じ行の繰り返しを除いて 30 行程度) あたり、GPU で数十秒〜1 分程度、CPU だけだと数分以上かかる見込みです (実機では未計測)
 - **設定ファイル**: `%APPDATA%\Lucid\config.json` (初回起動時に作られます)
   ```json
-  { "llm": { "enabled": true, "endpoint": null, "model": null, "timeout_secs": 180, "batch": 8 } }
+  {
+    "llm": { "enabled": true, "endpoint": null, "model": null, "timeout_secs": 180, "batch": 8 },
+    "visual": { "mode": "wire", "theme": "cyberpunk", "fx": "normal" }
+  }
   ```
   `model` が空なら、サーバーにあるモデルから Qwen → Gemma → Llama → Mistral → Phi の順に選びます (埋め込み専用モデルは除外)
 - LLM を入れたあと、前に辞書で解析した曲は自動で LLM 解析し直されます。モデルを替えたときは R キーで解析し直してください
@@ -143,11 +159,11 @@ docs/
 ## ロードマップ
 
 - [x] ローカル音声ファイルの再生と事前解析
-- [x] テンポ / ビート / キー / コード / 曲構造の推定
+- [x] テンポ (高速アニソン倍速補正) / ビート / 拍子 (3/4・4/4) / キー / 拡張コード (7th・sus4・dim) / コード進行 (王道・丸サ・小室等) / 転調 / 曲構造 / HPSS 音源分離の推定
 - [x] LRC 歌詞 (拡張 LRC の単語タイミング対応) と LRCLIB からの取得
-- [x] 歌詞のムード・モチーフ解析 (オフライン辞書)
+- [x] 歌詞のムード・モチーフ解析 (アニソン・ボカロ・サイバーパンク頻出語を含む約 1,000 語のオフライン辞書)
 - [x] 歌詞の行ごとの感情・動き・人称・繰り返しの解析と、それに沿ったワイヤーアニメーション
-- [x] ローカル LLM (Ollama / LM Studio / llama.cpp server) による歌詞解析と、部品を組み合わせた絵コンテ
-- [x] 先読み演出 (溜め・ドロップ)
-- [ ] Spotify 対応 (WASAPI ループバック + Windows メディアセッション)。方針は ARCHITECTURE.md の 8 章
-- [ ] ブルームなどのポストエフェクト、テーマの追加
+- [x] ローカル LLM (Ollama / LM Studio / llama.cpp server) による歌詞解析と、24 種の部品を組み合わせた絵コンテ
+- [x] 先読み演出 (溜め・ドロップ・転調) と先読みセクションタイムライン HUD
+- [x] 2 段 HDR ピラミッドブルーム・色収差・グリッチのポストエフェクト、サイバーパンク空間モード、4 種のカラーテーマ
+- [ ] Spotify 対応 (WASAPI ループバック + Windows メディアセッション)。方針は ARCHITECTURE.md の 9 章

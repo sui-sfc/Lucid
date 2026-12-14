@@ -10,7 +10,7 @@ use crate::sketch::WirePrim;
 use serde::{Deserialize, Serialize};
 
 /// 形式を変えたら上げる。古いキャッシュは読み捨てて再解析する。
-pub const SCORE_VERSION: u32 = 3;
+pub const SCORE_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualScore {
@@ -27,12 +27,25 @@ pub struct MusicFeatures {
     pub duration: f64,
     pub bpm: f32,
     pub tempo_confidence: f32,
+    /// 推定された 1 小節あたりの拍数 (通常 4、ワルツ等では 3)
+    #[serde(default = "default_beats_per_bar")]
+    pub beats_per_bar: u8,
     pub key: Key,
     pub beats: Vec<Beat>,
     pub onsets: Vec<Onset>,
     pub chords: Vec<Chord>,
     pub sections: Vec<Section>,
     pub envelope: Envelope,
+    /// 曲中の転調 (ラスサビの半音/全音上げなど)
+    #[serde(default)]
+    pub modulations: Vec<Modulation>,
+    /// 曲全体の音楽的な統計サマリ
+    #[serde(default)]
+    pub summary: MusicSummary,
+}
+
+fn default_beats_per_bar() -> u8 {
+    4
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -42,10 +55,22 @@ pub struct Beat {
     pub downbeat: bool,
 }
 
+/// オンセットの帯域・打撃種別 (HPSS 解析で分類)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OnsetKind {
+    Kick,
+    Snare,
+    HiHat,
+    #[default]
+    Tonal,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Onset {
     pub t: f64,
     pub strength: f32,
+    #[serde(default)]
+    pub kind: OnsetKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +79,7 @@ pub enum Mode {
     Minor,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Key {
     /// 主音の音名 (0 = C, 1 = C#, ... 11 = B)
     pub tonic: u8,
@@ -69,12 +94,59 @@ impl Key {
         let m = if self.mode == Mode::Major { "major" } else { "minor" };
         format!("{} {m}", NOTE_NAMES[self.tonic as usize % 12])
     }
+
+    /// 平行調 (例: C major と A minor) も同じ調性圏とみなすか判定する。
+    pub fn same_tonality(&self, other: &Key) -> bool {
+        if self.tonic == other.tonic && self.mode == other.mode {
+            return true;
+        }
+        match (self.mode, other.mode) {
+            (Mode::Major, Mode::Minor) => (self.tonic + 9) % 12 == other.tonic,
+            (Mode::Minor, Mode::Major) => (self.tonic + 3) % 12 == other.tonic,
+            _ => false,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// 曲の途中で検出された転調。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Modulation {
+    pub t: f64,
+    pub from: Key,
+    pub to: Key,
+    /// 半音単位の変化量 (-6..=+6)
+    pub semitones: i8,
+}
+
+/// 曲全体の音楽解析サマリ (HUD や CLI 表示・演出強度調整に使う)。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MusicSummary {
+    /// パーカッシブ比率 (0 = アンビエント/持続音中心 .. 1 = 打楽器が強い)
+    pub percussiveness: f32,
+    /// シンコペーション度 (拍裏のアクセントの多さ 0..1)
+    pub syncopation: f32,
+    /// ダイナミックレンジ (音量の振れ幅 0..1)
+    pub dynamic_range: f32,
+    /// ハーモニーの複雑さ (ユニークコード数・進行変化率 0..1)
+    pub harmonic_complexity: f32,
+    /// ボーカル・主旋律帯域の存在率 (0..1)
+    pub vocal_presence: f32,
+    /// ノイズ感・歪み感の平均 (0..1)
+    pub noisiness: f32,
+    /// 検出された代表的なコード進行パターン (王道進行・丸サ進行・小室進行・カノン進行など)
+    #[serde(default)]
+    pub progressions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ChordQuality {
     Major,
     Minor,
+    Dom7,
+    Maj7,
+    Min7,
+    Sus4,
+    Dim,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -83,11 +155,22 @@ pub struct Chord {
     pub end: f64,
     pub root: u8,
     pub quality: ChordQuality,
+    /// 主調に対する和声的緊張度 (0 = トニック安定 .. 1 = ドミナント/ディミニッシュ/非ダイアトニック)
+    #[serde(default)]
+    pub tension: f32,
 }
 
 impl Chord {
     pub fn name(&self) -> String {
-        let q = if self.quality == ChordQuality::Minor { "m" } else { "" };
+        let q = match self.quality {
+            ChordQuality::Major => "",
+            ChordQuality::Minor => "m",
+            ChordQuality::Dom7 => "7",
+            ChordQuality::Maj7 => "M7",
+            ChordQuality::Min7 => "m7",
+            ChordQuality::Sus4 => "sus4",
+            ChordQuality::Dim => "dim",
+        };
         format!("{}{q}", NOTE_NAMES[self.root as usize % 12])
     }
 }
@@ -125,6 +208,30 @@ pub struct Envelope {
     pub high: Vec<u8>,
     pub brightness: Vec<u8>,
     pub onset: Vec<u8>,
+    /// サブベース (20..100 Hz)
+    #[serde(default)]
+    pub sub_bass: Vec<u8>,
+    /// パーカッシブ強度 (HPSS 分離)
+    #[serde(default)]
+    pub percussive: Vec<u8>,
+    /// ボーカル・主旋律帯域の存在感
+    #[serde(default)]
+    pub vocal: Vec<u8>,
+    /// スペクトル平坦度 (ノイズ感・歪み・シンバル)
+    #[serde(default)]
+    pub noisiness: Vec<u8>,
+    /// 和声＋エネルギーの緊張度 (0..1)
+    #[serde(default)]
+    pub tension: Vec<u8>,
+    /// 主旋律の推定ピッチ高さ (0..1)
+    #[serde(default)]
+    pub pitch: Vec<u8>,
+    /// スネア/クラップ帯域の打撃強度 (0..1)
+    #[serde(default)]
+    pub snare: Vec<u8>,
+    /// 構造変化の新規性 (展開の変わり目・フィルインの予兆 0..1)
+    #[serde(default)]
+    pub novelty: Vec<u8>,
 }
 
 impl Envelope {
@@ -148,7 +255,7 @@ pub struct Direction {
     pub mood: Mood,
     /// 時刻ごとの配色 (各区間の頭に置く)。レンダラは前後をなめらかにつなぐ
     pub palettes: Vec<PaletteCue>,
-    /// 溜め・ドロップなどの時間指定の演出
+    /// 溜め・ドロップ・転調などの時間指定の演出
     pub cues: Vec<Cue>,
     /// コードごとの色相のずらし量 (ラジアン)。chords と同じ並び
     pub chord_hue: Vec<f32>,
@@ -174,6 +281,14 @@ pub enum WireShape {
     Constellation,
     City,
     Knot,
+    /// 刃・雷・斬撃・弾丸 (アニソンバトル/アクション系)
+    Blade,
+    /// 電脳・回路・データ・ノイズ (サイバーパンク系)
+    Cyber,
+    /// 世界・運命・時計・歯車・扉 (アニソン壮大系)
+    Clockwork,
+    /// 鏡・硝子・仮面・瞳 (反射・プリズム系)
+    Prism,
     // 感情 (モチーフが無い行)
     Burst,
     Curtain,
@@ -230,6 +345,8 @@ pub enum CueKind {
     Drop,
     /// 静かな区間
     Breakdown,
+    /// 転調 (キーの移動による視界・配色の急変)
+    Modulation,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

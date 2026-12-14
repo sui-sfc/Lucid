@@ -413,6 +413,165 @@ pub fn generate(shape: WireShape, seed: u32, env: &ShapeEnv) -> Vec<Poly> {
                 out.push(line(v3(a.cos(), a.sin(), -3.5).rot_z(-1.05), v3(a.cos(), a.sin(), 1.0).rot_z(0.3)));
             }
         }
+        WireShape::Blade => {
+            // 交差する二振りのサイバーブレード + 弧を描く斬撃波 + 稲妻アーク
+            for side in [-1.0f32, 1.0] {
+                let tilt = side * 0.62;
+                let blade_pts: Vec<V3> = vec![
+                    v3(0.0, -0.85, 0.0),
+                    v3(0.07, -0.35, 0.04),
+                    v3(0.09, 0.55, 0.03),
+                    v3(0.0, 1.25, 0.0),
+                    v3(-0.06, 0.55, -0.03),
+                    v3(-0.05, -0.35, -0.04),
+                    v3(0.0, -0.85, 0.0),
+                ]
+                .into_iter()
+                .map(|p| p.rot_z(tilt).rot_y(side * 0.25))
+                .collect();
+                out.push(blade_pts);
+                // 鍔 (ガード) と中心のエネルギーライン
+                let guard = line(v3(-0.26, -0.36, 0.0).rot_z(tilt), v3(0.26, -0.36, 0.0).rot_z(tilt));
+                out.push(guard);
+                out.push(line(v3(0.0, -0.35, 0.0).rot_z(tilt), v3(0.0, 1.15, 0.0).rot_z(tilt)));
+            }
+            // 弧状のプラズマ斬撃波 (スペクトルで膨らむ)
+            for layer in 0..3 {
+                let r = 1.05 + 0.16 * layer as f32 + 0.12 * env.beat;
+                let arc: Vec<V3> = (0..=40)
+                    .map(|i| {
+                        let a = -0.75 + 2.35 * i as f32 / 40.0 + t * 0.9;
+                        v3(r * a.cos(), r * a.sin() * 0.72, 0.25 * (a * 2.0).sin())
+                    })
+                    .collect();
+                out.push(arc);
+            }
+            // 走る稲妻の亀裂
+            for b in 0..4 {
+                let a0 = TAU * b as f32 / 4.0 + t * 0.5;
+                let mut bolt = Vec::with_capacity(9);
+                for j in 0..=8 {
+                    let f = j as f32 / 8.0;
+                    let r = 0.2 + 1.15 * f;
+                    let zig = if j == 0 || j == 8 { 0.0 } else { (if j % 2 == 0 { 1.0 } else { -1.0 }) * 0.12 * (0.6 + env.energy) };
+                    let a = a0 + zig;
+                    bolt.push(v3(r * a.cos(), r * a.sin(), rng.range(-0.2, 0.2)));
+                }
+                out.push(bolt);
+            }
+        }
+        WireShape::Cyber => {
+            // 電脳データコア (二重八面体) + 3 軸ホログラムデータリング + 垂直データバス柱
+            let oct = |r: f32, spin: f32| -> Vec<Vec<V3>> {
+                let pts = [
+                    v3(0.0, r, 0.0), v3(0.0, -r, 0.0),
+                    v3(r, 0.0, 0.0), v3(0.0, 0.0, r), v3(-r, 0.0, 0.0), v3(0.0, 0.0, -r),
+                ]
+                .map(|p| p.rot_y(spin));
+                let mut e = vec![vec![pts[2], pts[3], pts[4], pts[5], pts[2]]];
+                for i in 2..6 {
+                    e.push(line(pts[0], pts[i]));
+                    e.push(line(pts[1], pts[i]));
+                }
+                e
+            };
+            out.extend(oct(0.55 + 0.1 * env.beat, t * 0.8));
+            out.extend(oct(0.32, -t * 1.4));
+            // 3 枚の傾いたセグメントリング
+            for (k, (rad, rx, rz, dir)) in [(0.92f32, 0.35f32, 0.2f32, 1.0f32), (1.15, -0.5, 0.45, -0.7), (1.32, 0.8, -0.3, 0.45)].into_iter().enumerate() {
+                for seg in 0..4 {
+                    let a0 = TAU * seg as f32 / 4.0 + t * dir + k as f32;
+                    let arc: Vec<V3> = (0..=14)
+                        .map(|i| {
+                            let a = a0 + 1.15 * i as f32 / 14.0;
+                            v3(rad * a.cos(), 0.0, rad * a.sin()).rot_x(rx).rot_z(rz)
+                        })
+                        .collect();
+                    out.push(arc);
+                }
+            }
+            // 周囲の垂直データバス・ノード
+            for i in 0..12 {
+                let a = TAU * i as f32 / 12.0;
+                let sp = env.spectrum[(i * 5).min(63)];
+                let h = 0.25 + 0.75 * sp;
+                let r = 1.25;
+                out.push(line(v3(r * a.cos(), -h, r * a.sin()), v3(r * a.cos(), h, r * a.sin())));
+            }
+        }
+        WireShape::Clockwork => {
+            // 運命の時計盤・アストロラーベ (噛み合う歯車 + 回転リング + 時計の針)
+            let gear = |center: V3, r_in: f32, r_out: f32, teeth: usize, spin: f32, z: f32| -> Vec<V3> {
+                let mut pts = Vec::with_capacity(teeth * 4 + 1);
+                for i in 0..=teeth {
+                    let a0 = TAU * i as f32 / teeth as f32 + spin;
+                    let da = TAU / teeth as f32;
+                    for (off, r) in [(0.0, r_in), (0.18, r_out), (0.52, r_out), (0.7, r_in)] {
+                        if i == teeth && off > 0.0 {
+                            break;
+                        }
+                        let a = a0 + da * off;
+                        pts.push(center.add(v3(r * a.cos(), r * a.sin(), z)));
+                    }
+                }
+                pts
+            };
+            // 外周の文字盤リング + 12 時刻の目盛り
+            out.push(circle(v3(0.0, 0.0, 0.0), 1.18, 60, 0));
+            out.push(circle(v3(0.0, 0.0, 0.0), 1.02, 60, 0));
+            for i in 0..12 {
+                let a = TAU * i as f32 / 12.0;
+                out.push(line(v3(0.95 * a.cos(), 0.95 * a.sin(), 0.0), v3(1.18 * a.cos(), 1.18 * a.sin(), 0.0)));
+            }
+            // 噛み合う 3 つの歯車
+            out.push(gear(v3(0.0, 0.0, 0.05), 0.56, 0.68, 16, t * 0.4, 0.05));
+            out.push(gear(v3(0.68, 0.42, -0.1), 0.26, 0.34, 10, -t * 0.64, -0.1));
+            out.push(gear(v3(-0.66, -0.45, -0.1), 0.30, 0.38, 12, -t * 0.53, -0.1));
+            // 針 (時針・分針・高速秒針)
+            let h_a = PI / 2.0 - t * 0.15;
+            let m_a = PI / 2.0 - t * 0.85;
+            let s_a = PI / 2.0 - t * 2.4;
+            out.push(line(v3(0.0, 0.0, 0.12), v3(0.55 * h_a.cos(), 0.55 * h_a.sin(), 0.12)));
+            out.push(line(v3(0.0, 0.0, 0.15), v3(0.88 * m_a.cos(), 0.88 * m_a.sin(), 0.15)));
+            out.push(line(v3(-0.2 * s_a.cos(), -0.2 * s_a.sin(), 0.18), v3(0.98 * s_a.cos(), 0.98 * s_a.sin(), 0.18)));
+            // 傾いた次元リング
+            let mut dim_ring = circle(v3(0.0, 0.0, 0.0), 1.32, 48, 1);
+            dim_ring.iter_mut().for_each(|p| *p = p.rot_x(0.45).rot_y(t * 0.3));
+            out.push(dim_ring);
+        }
+        WireShape::Prism => {
+            // 浮遊する多面体プリズム結晶 + 周囲を周回する硝子の破片 + 屈折光線
+            let sides = 6usize;
+            let (r, h) = (0.55 + 0.06 * env.beat, 1.05);
+            let top = v3(0.0, h, 0.0);
+            let bot = v3(0.0, -h, 0.0);
+            let ring_hi: Vec<V3> = (0..=sides)
+                .map(|i| { let a = TAU * i as f32 / sides as f32; v3(r * a.cos(), 0.25, r * a.sin()) })
+                .collect();
+            let ring_lo: Vec<V3> = (0..=sides)
+                .map(|i| { let a = TAU * i as f32 / sides as f32 + PI / sides as f32; v3(r * 0.85 * a.cos(), -0.25, r * 0.85 * a.sin()) })
+                .collect();
+            for i in 0..sides {
+                out.push(line(top, ring_hi[i]));
+                out.push(line(ring_hi[i], ring_lo[i]));
+                out.push(line(ring_hi[(i + 1) % sides], ring_lo[i]));
+                out.push(line(ring_lo[i], bot));
+            }
+            out.push(ring_hi);
+            out.push(ring_lo);
+            // 周囲に浮かぶ鏡の破片 (三角形シャード)
+            for i in 0..10 {
+                let a = TAU * i as f32 / 10.0 + t * 0.35;
+                let dist = rng.range(0.95, 1.45);
+                let c = v3(dist * a.cos(), rng.range(-0.6, 0.6) + 0.12 * (t + i as f32).sin(), dist * a.sin());
+                let s = rng.range(0.12, 0.24);
+                let tri = vec![v3(0.0, s, 0.0), v3(-s * 0.7, -s * 0.6, 0.0), v3(s * 0.7, -s * 0.4, 0.0), v3(0.0, s, 0.0)]
+                    .into_iter()
+                    .map(|q| q.rot_y(t * 1.1 + i as f32).rot_x(0.4 * i as f32).add(c))
+                    .collect();
+                out.push(tri);
+            }
+        }
     }
     let n = out.len().max(1) as f32;
     out.into_iter().enumerate().map(|(i, pts)| Poly { pts, u: i as f32 / n }).collect()
@@ -736,6 +895,50 @@ fn prim(shape: Prim, rng: &mut Rng, env: &ShapeEnv, ph: f32) -> Vec<Vec<V3>> {
                     })
                     .collect(),
             );
+        }
+        Prim::Blade => {
+            out.push(vec![
+                v3(0.0, -0.9, 0.0), v3(0.08, -0.35, 0.03), v3(0.10, 0.5, 0.02),
+                v3(0.0, 1.0, 0.0), v3(-0.07, 0.5, -0.02), v3(-0.06, -0.35, -0.03), v3(0.0, -0.9, 0.0),
+            ]);
+            out.push(line(v3(-0.28, -0.35, 0.0), v3(0.28, -0.35, 0.0)));
+            out.push(line(v3(0.0, -0.35, 0.0), v3(0.0, 0.95, 0.0)));
+        }
+        Prim::Circuit => {
+            out.push(circle(o, 0.9, 6, 0));
+            out.push(circle(o, 0.52, 6, 0));
+            for i in 0..6 {
+                let a = TAU * i as f32 / 6.0;
+                out.push(line(v3(0.52 * a.cos(), 0.52 * a.sin(), 0.0), v3(0.9 * a.cos(), 0.9 * a.sin(), 0.0)));
+                out.push(line(v3(0.9 * a.cos(), 0.9 * a.sin(), 0.0), v3(1.15 * a.cos(), 1.15 * a.sin(), 0.0)));
+            }
+        }
+        Prim::Gear => {
+            let teeth = 10usize;
+            let mut pts = Vec::with_capacity(teeth * 4 + 1);
+            for i in 0..=teeth {
+                let a0 = TAU * i as f32 / teeth as f32;
+                let da = TAU / teeth as f32;
+                for (off, r) in [(0.0, 0.68f32), (0.18, 0.95), (0.52, 0.95), (0.7, 0.68)] {
+                    if i == teeth && off > 0.0 {
+                        break;
+                    }
+                    let a = a0 + da * off;
+                    pts.push(v3(r * a.cos(), r * a.sin(), 0.0));
+                }
+            }
+            out.push(pts);
+            out.push(circle(o, 0.32, 20, 0));
+        }
+        Prim::Prism => {
+            let top = v3(0.0, 1.0, 0.0);
+            let bot = v3(0.0, -1.0, 0.0);
+            let ring = circle(o, 0.65, 6, 1);
+            for p in ring.iter().take(6) {
+                out.push(line(top, *p));
+                out.push(line(*p, bot));
+            }
+            out.push(ring);
         }
     }
     out
