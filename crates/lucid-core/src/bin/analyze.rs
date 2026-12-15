@@ -99,7 +99,7 @@ fn main() -> anyhow::Result<()> {
                     let parts: Vec<String> = line
                         .sketch
                         .iter()
-                        .map(|p| format!("{}×{} ({:+.1},{:+.1}) {:.1} {}", p.shape.name(), p.count, p.x, p.y, p.size, p.motion.name()))
+                        .map(|p| format!("{}×{} ({:+.1},{:+.1}) {:.1} {}", p.display_name(), p.count, p.x, p.y, p.size, p.motion.name()))
                         .collect();
                     println!("          絵コンテ: {}", parts.join(" / "));
                 }

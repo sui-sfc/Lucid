@@ -1,10 +1,12 @@
-//! 歌詞とテレメトリ HUD 表示 (glyphon = cosmic-text + wgpu)。
+//! 歌詞とテレメトリ HUD + UI ラベル表示 (glyphon = cosmic-text + wgpu)。
 //!
-//! - 現在の行を大きく、次の行を小さく表示する
+//! - 曲解析 (`LyricCue`) に基づいて、左右サイバーカットイン帯・中央スラムインパクト・
+//!   人称別サイドテロップ・浮上フローティング・下部字幕を切り替えて描画する
 //! - 拡張 LRC の単語タイミングがあれば、歌った部分からネオン発光する (カラオケ風)
 //! - 情景 (シアン/アクセント)・動き (ネオンピンク)・感情 (サイバーゴールド) で強調語を色分け
-//! - ネオングロー背光 + 濃コントラスト影でサイバーパンク字幕風に浮かび上がらせる
+//! - カットイン帯の GPU プレート (`lyric_cutin_rects`) とテキスト座標を共有して完全同期させる
 
+use crate::render::UiRect;
 use glyphon::cosmic_text::Align;
 use glyphon::{
     Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea, TextAtlas, TextBounds,
@@ -12,7 +14,7 @@ use glyphon::{
 };
 use lucid_core::VisualScore;
 use lucid_core::lyrics::HighlightKind;
-use lucid_core::score::index_at;
+use lucid_core::score::{LyricMotion, LyricStyle, index_at};
 
 /// 1 フレームぶんの表示内容。
 #[derive(Default)]
@@ -22,9 +24,38 @@ pub struct TextFrame {
     pub hud: Option<String>,
     /// 画面中央のメッセージ (読み込み中・エラー・ファイル待ち)
     pub center: Option<String>,
+    /// サイバーパンク GUI パネル・ライブラリ・設定画面のラベル群
+    pub ui_labels: Vec<UiLabel>,
+    /// Stage HUD の Y オフセット (0 のとき既定 22px)
+    pub hud_top: f32,
     pub beat_pulse: f32,
+    pub beat_phase: f32,
+    pub time: f32,
     pub main_col: [f32; 3],
     pub accent: [f32; 3],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// GUI 上に配置するテキストラベル (スクロール等のクリップ境界付き)。
+#[derive(Clone, PartialEq)]
+pub struct UiLabel {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub size: f32,
+    pub color: [u8; 4],
+    pub bold: bool,
+    pub align: UiAlign,
+    /// ピクセル単位のクリップ境界 [left, top, right, bottom]
+    pub clip: [i32; 4],
 }
 
 #[derive(Clone, PartialEq)]
@@ -38,10 +69,26 @@ pub struct LyricView {
     pub rise: f32,
     /// 強調する語 (情景・動き・感情) のバイト範囲と種類
     pub highlights: Vec<(usize, usize, HighlightKind)>,
+    /// 曲解析で決定されたカットイン・配置スタイル
+    pub style: LyricStyle,
+    /// 曲解析・歌詞の動きで決定されたキネティックモーション
+    pub motion: LyricMotion,
+    /// 縦方向の配置帯 (0.0=上 .. 1.0=下)
+    pub lane_y: f32,
+    /// 演出の強さ (0..1)
+    pub emphasis: f32,
+    /// 行開始からの経過時間 (秒)
+    pub age: f32,
+    /// 行内の進行度 (0..1)
+    pub life: f32,
+    /// 退場フェード度 (0=通常 .. 1=消滅)
+    pub exit: f32,
+    /// マイクログリッチ等のシード
+    pub seed: u32,
 }
 
-/// 再生位置 t での歌詞の表示状態を作る。
-pub fn lyric_at(score: &VisualScore, t: f64) -> (Option<LyricView>, Option<String>) {
+/// 再生位置 t での歌詞の表示状態を作る。`kinetic == false` のときは従来の下部固定表示。
+pub fn lyric_at(score: &VisualScore, t: f64, kinetic: bool) -> (Option<LyricView>, Option<String>) {
     let Some(l) = &score.lyrics else { return (None, None) };
     let Some(i) = index_at(&l.lines, t, |x| x.start) else {
         return (None, l.lines.first().filter(|f| f.start - t < 3.0).map(|f| f.text.clone()));
@@ -51,8 +98,11 @@ pub fn lyric_at(score: &VisualScore, t: f64) -> (Option<LyricView>, Option<Strin
     if t >= line.end {
         return (None, next.filter(|_| l.lines[i + 1].start - t < 3.0));
     }
-    let fade_in = (((t - line.start) / 0.18) as f32).clamp(0.0, 1.0);
-    let fade_out = (((line.end - t) / 0.28) as f32).clamp(0.0, 1.0);
+    let age = (t - line.start).max(0.0) as f32;
+    let dur = (line.end - line.start).max(0.25) as f32;
+    let life = (age / dur).clamp(0.0, 1.0);
+    let fade_in = (age / 0.16).clamp(0.0, 1.0);
+    let fade_out = (((line.end - t) / 0.26) as f32).clamp(0.0, 1.0);
 
     let sung = (!line.words.is_empty()).then(|| {
         let mut bytes = 0;
@@ -81,10 +131,358 @@ pub fn lyric_at(score: &VisualScore, t: f64) -> (Option<LyricView>, Option<Strin
         .map(|h| (h.start, h.end, h.kind))
         .filter(|&(a, b, _)| a < b && b <= line.text.len())
         .collect();
-    (Some(LyricView { text: line.text.clone(), sung, alpha: fade_in.min(fade_out), rise: 1.0 - fade_in, highlights }), next)
+
+    let (style, motion, lane_y, emphasis) = if kinetic {
+        match score.lyric_cue_for(i) {
+            Some(c) => (c.style, c.motion, c.lane_y, c.emphasis),
+            None => (LyricStyle::Bottom, LyricMotion::Gentle, 0.72, line.intensity),
+        }
+    } else {
+        (LyricStyle::Bottom, LyricMotion::Gentle, 0.70, line.intensity)
+    };
+    let seed = line
+        .text
+        .bytes()
+        .fold(0x811c_9dc5u32 ^ (i as u32), |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+
+    (
+        Some(LyricView {
+            text: line.text.clone(),
+            sung,
+            alpha: fade_in.min(fade_out),
+            rise: 1.0 - fade_in,
+            highlights,
+            style,
+            motion,
+            lane_y,
+            emphasis,
+            age,
+            life,
+            exit: 1.0 - fade_out,
+            seed,
+        }),
+        next,
+    )
 }
 
-type LayoutKey = (Option<(String, Option<usize>)>, Option<String>, Option<String>, Option<String>, u32, u32, [u8; 3], [u8; 3]);
+struct LyricPlacement {
+    box_left: f32,
+    box_width: f32,
+    text_left: f32,
+    text_top: f32,
+    scale: f32,
+    font_size: f32,
+    align: Align,
+    enter: f32,
+    banner_x: f32,
+    banner_y: f32,
+    banner_w: f32,
+    banner_h: f32,
+}
+
+fn ease_out_expo(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    if t >= 0.999 { 1.0 } else { 1.0 - 2.0f32.powf(-10.0 * t) }
+}
+
+fn ease_out_back(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0) - 1.0;
+    let c1 = 1.4;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * t * t * t + c1 * t * t
+}
+
+fn est_text_width(text: &str, font_size: f32) -> f32 {
+    text.chars()
+        .map(|c| if c.is_ascii() { font_size * 0.58 } else { font_size * 1.02 })
+        .sum()
+}
+
+fn compute_placement(l: &LyricView, wf: f32, hf: f32, beat_pulse: f32, beat_phase: f32, time: f32) -> LyricPlacement {
+    let base_size = (hf * 0.052).clamp(22.0, 88.0);
+    let font_size = match l.style {
+        LyricStyle::CenterImpact => base_size * 1.14,
+        LyricStyle::CutInLeft | LyricStyle::CutInRight => base_size * 1.02,
+        LyricStyle::SideLeft | LyricStyle::SideRight => base_size * 0.90,
+        _ => base_size,
+    };
+    let enter_dur = match l.style {
+        LyricStyle::CutInLeft | LyricStyle::CutInRight => 0.28,
+        LyricStyle::CenterImpact => 0.24,
+        _ => 0.34,
+    };
+    let enter = ease_out_expo(l.age / enter_dur);
+    let exit_e = l.exit * l.exit;
+
+    // テキストボックスの幅と整列
+    let (align, box_width, base_left, mut base_top) = match l.style {
+        LyricStyle::CutInLeft => {
+            let bw = (wf * 0.70).min((est_text_width(&l.text, font_size) + 72.0).max(wf * 0.34));
+            let top = hf * l.lane_y.clamp(0.18, 0.76);
+            (Align::Left, bw, wf * 0.055, top)
+        }
+        LyricStyle::CutInRight => {
+            let bw = (wf * 0.70).min((est_text_width(&l.text, font_size) + 72.0).max(wf * 0.34));
+            let top = hf * l.lane_y.clamp(0.18, 0.76);
+            (Align::Right, bw, wf * 0.945 - bw, top)
+        }
+        LyricStyle::CenterImpact => {
+            let bw = wf * 0.88;
+            (Align::Center, bw, wf * 0.06, hf * l.lane_y.clamp(0.38, 0.56))
+        }
+        LyricStyle::SideLeft => {
+            let bw = wf * 0.62;
+            (Align::Left, bw, wf * 0.075, hf * l.lane_y.clamp(0.60, 0.76))
+        }
+        LyricStyle::SideRight => {
+            let bw = wf * 0.62;
+            (Align::Right, bw, wf * 0.925 - bw, hf * l.lane_y.clamp(0.60, 0.76))
+        }
+        LyricStyle::FloatRise => {
+            let bw = wf * 0.88;
+            (Align::Center, bw, wf * 0.06, hf * l.lane_y.clamp(0.56, 0.68))
+        }
+        LyricStyle::Bottom => {
+            let bw = wf * 0.90;
+            (Align::Center, bw, wf * 0.05, hf * 0.69)
+        }
+    };
+
+    // スタイル固有の進入・退場オフセット
+    let mut dx = 0.0f32;
+    let mut dy = 0.0f32;
+    let mut scale = 1.0 + 0.032 * beat_pulse;
+
+    match l.style {
+        LyricStyle::CutInLeft => {
+            dx -= (1.0 - enter) * wf * 0.36;
+            dx += exit_e * wf * 0.10;
+        }
+        LyricStyle::CutInRight => {
+            dx += (1.0 - enter) * wf * 0.36;
+            dx -= exit_e * wf * 0.10;
+        }
+        LyricStyle::CenterImpact => {
+            let slam = 1.0 + 0.32 * (1.0 - enter);
+            scale *= slam;
+            dy -= exit_e * 18.0;
+        }
+        LyricStyle::SideLeft => {
+            dx -= (1.0 - enter) * 44.0;
+            dx -= exit_e * 18.0;
+        }
+        LyricStyle::SideRight => {
+            dx += (1.0 - enter) * 44.0;
+            dx += exit_e * 18.0;
+        }
+        LyricStyle::FloatRise => {
+            dy += (1.0 - enter) * 28.0 - l.life * 22.0;
+        }
+        LyricStyle::Bottom => {
+            dy += 16.0 * l.rise;
+        }
+    }
+
+    // キネティックモーション (動きの語・感情・リズム連動)
+    match l.motion {
+        LyricMotion::Slash => {
+            let dir = if l.style == LyricStyle::CutInRight { -1.0 } else { 1.0 };
+            dx += dir * (l.life * 14.0 - 7.0);
+        }
+        LyricMotion::Bounce => {
+            dy -= 7.5 * (beat_phase * std::f32::consts::PI).sin().abs();
+            dx += 5.5 * (beat_phase * std::f32::consts::TAU).sin();
+        }
+        LyricMotion::GlitchSnap => {
+            // 登場直後の 0.24 秒間だけ鋭く震えてビタ止めする (歌唱中の可読性を損なわない)
+            if l.age < 0.24 {
+                let env = 1.0 - l.age / 0.24;
+                let step = (time * 48.0) as u32 ^ l.seed;
+                let h = ((step.wrapping_mul(0x27d4_eb2d)) >> 16) as f32 / 65535.0;
+                dx += (h - 0.5) * 22.0 * env;
+            }
+        }
+        LyricMotion::Bloom => {
+            let b = ease_out_back((l.age / 0.38).clamp(0.0, 1.0));
+            scale *= 0.88 + 0.12 * b;
+        }
+        LyricMotion::DriftDown => {
+            dy += l.life * 16.0 - 6.0;
+        }
+        LyricMotion::Gentle => {}
+    }
+
+    base_top += dy;
+    let banner_h = font_size * 1.56;
+    let banner_y = base_top - font_size * 0.16;
+
+    // テキストボックスの実座標 (Buffer 幅は box_width - 36.0 なので左右・中央を正確に内接させる)
+    let box_left = base_left + dx;
+    let shape_w = (box_width - 36.0).max(120.0);
+    let pad_x = match l.style {
+        LyricStyle::CutInLeft => 24.0,
+        LyricStyle::CutInRight => 12.0,
+        LyricStyle::SideLeft => 18.0,
+        LyricStyle::SideRight => 18.0,
+        _ => 18.0,
+    };
+    let text_left = box_left + pad_x + shape_w * (1.0 - scale) * 0.5;
+    let text_top = base_top - font_size * 1.3 * (scale - 1.0) * 0.5;
+
+    let (banner_x, banner_w) = match l.style {
+        LyricStyle::CenterImpact => {
+            let bw = wf * (0.42 + 0.52 * enter);
+            ((wf - bw) * 0.5, bw)
+        }
+        _ => (box_left, box_width),
+    };
+
+    LyricPlacement {
+        box_left,
+        box_width,
+        text_left,
+        text_top,
+        scale,
+        font_size,
+        align,
+        enter,
+        banner_x,
+        banner_y,
+        banner_w,
+        banner_h,
+    }
+}
+
+/// 歌詞のカットイン帯・インパクトフラッシュ・サイドアクセントバーを `UiRect` として生成する。
+/// テキスト描画と全く同じ配置計算を共有するため、1 ピクセルのズレもなく同期して動く。
+#[allow(clippy::too_many_arguments)]
+pub fn lyric_cutin_rects(
+    l: &LyricView,
+    wf: f32,
+    hf: f32,
+    main_col: [f32; 3],
+    accent_col: [f32; 3],
+    beat_pulse: f32,
+    beat_phase: f32,
+    time: f32,
+) -> Vec<UiRect> {
+    let mut out = Vec::new();
+    if l.alpha <= 0.02 {
+        return out;
+    }
+    let p = compute_placement(l, wf, hf, beat_pulse, beat_phase, time);
+    let clip = [0.0, 0.0, wf, hf];
+    let to_srgb = |rgb: [f32; 3]| rgb.map(|v| v.clamp(0.0, 1.0).powf(1.0 / 2.2));
+    let m = to_srgb(main_col);
+    let ac = to_srgb(accent_col);
+    let a = l.alpha;
+
+    match l.style {
+        LyricStyle::CutInLeft | LyricStyle::CutInRight => {
+            let is_left = l.style == LyricStyle::CutInLeft;
+            let bar_col = if is_left { ac } else { m };
+            let edge_col = if is_left { m } else { ac };
+            // 1) 斜め面取りの半透明ダークグラス・カットイン帯
+            out.push(UiRect {
+                rect: [p.banner_x, p.banner_y, p.banner_w, p.banner_h],
+                clip,
+                fill: [0.025, 0.04, 0.09, 0.72 * a],
+                border: [edge_col[0], edge_col[1], edge_col[2], 0.85 * a],
+                params: [12.0, 1.4, 0.65, 10.0],
+            });
+            // 2) 進入側の極太ネオンスラッシュ縦バー
+            let sx = if is_left { p.banner_x + 2.0 } else { p.banner_x + p.banner_w - 9.0 };
+            out.push(UiRect {
+                rect: [sx, p.banner_y + 4.0, 7.0, p.banner_h - 8.0],
+                clip,
+                fill: [bar_col[0], bar_col[1], bar_col[2], 0.96 * a],
+                border: [1.0, 1.0, 1.0, 0.55 * a],
+                params: [2.0, 0.8, 0.0, 10.0],
+            });
+            // 3) 進入直後だけ尾を引く高速レーザー線
+            let trail = (1.0 - (l.age / 0.55).clamp(0.0, 1.0)) * a;
+            if trail > 0.02 {
+                let lw = wf * 0.24 * trail;
+                let lx = if is_left { (p.banner_x - lw).max(0.0) } else { p.banner_x + p.banner_w };
+                out.push(UiRect {
+                    rect: [lx, p.banner_y + p.banner_h * 0.5 - 1.5, lw, 3.0],
+                    clip,
+                    fill: [bar_col[0], bar_col[1], bar_col[2], 0.85 * trail],
+                    border: [bar_col[0], bar_col[1], bar_col[2], 0.9 * trail],
+                    params: [0.0, 0.0, 0.0, 8.0],
+                });
+            }
+        }
+        LyricStyle::CenterImpact => {
+            // ワイド展開するインパクト帯 + 上下ネオンレーザー
+            let flash = (1.0 - (l.age / 0.42).clamp(0.0, 1.0)) * a;
+            out.push(UiRect {
+                rect: [p.banner_x, p.banner_y - 4.0, p.banner_w, p.banner_h + 8.0],
+                clip,
+                fill: [0.02 + ac[0] * 0.14 * flash, 0.03 + m[1] * 0.12 * flash, 0.08 + m[2] * 0.16 * flash, (0.62 + 0.18 * flash) * a],
+                border: [ac[0], ac[1], ac[2], (0.78 + 0.20 * flash) * a],
+                params: [14.0, 1.6, 0.75, 14.0],
+            });
+            // 上下の極細シネマティックライン
+            let lw = wf * (0.65 + 0.28 * p.enter);
+            let lx = (wf - lw) * 0.5;
+            out.push(UiRect {
+                rect: [lx, p.banner_y - 9.0, lw, 2.0],
+                clip,
+                fill: [m[0], m[1], m[2], 0.80 * a],
+                border: [m[0], m[1], m[2], 0.85 * a],
+                params: [0.0, 0.0, 0.0, 6.0],
+            });
+            out.push(UiRect {
+                rect: [lx, p.banner_y + p.banner_h + 10.0, lw, 2.0],
+                clip,
+                fill: [ac[0], ac[1], ac[2], 0.80 * a],
+                border: [ac[0], ac[1], ac[2], 0.85 * a],
+                params: [0.0, 0.0, 0.0, 6.0],
+            });
+        }
+        LyricStyle::SideLeft | LyricStyle::SideRight => {
+            let is_left = l.style == LyricStyle::SideLeft;
+            let bar_col = if is_left { m } else { ac };
+            let bx = if is_left { p.box_left } else { p.box_left + p.box_width - 4.0 };
+            // 控えめなエディトリアル縦アクセントライン + 極薄バック
+            out.push(UiRect {
+                rect: [bx, p.banner_y + 4.0, 4.0, p.banner_h - 8.0],
+                clip,
+                fill: [bar_col[0], bar_col[1], bar_col[2], 0.90 * a],
+                border: [bar_col[0], bar_col[1], bar_col[2], 0.9 * a],
+                params: [0.0, 0.0, 0.0, 7.0],
+            });
+        }
+        LyricStyle::Bottom | LyricStyle::FloatRise => {}
+    }
+    out
+}
+
+type LayoutKey = (
+    Option<(String, Option<usize>, LyricStyle)>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    u32,
+    u32,
+    [u8; 3],
+    [u8; 3],
+);
+
+#[derive(Clone, PartialEq, Eq)]
+struct UiShapeKey {
+    text: String,
+    width_q: i32,
+    size_q: i32,
+    bold: bool,
+    align: UiAlign,
+}
+
+struct UiSlot {
+    key: UiShapeKey,
+    buf: Buffer,
+}
 
 pub struct TextLayer {
     font_system: FontSystem,
@@ -99,6 +497,7 @@ pub struct TextLayer {
     next: Buffer,
     hud: Buffer,
     center: Buffer,
+    ui_slots: Vec<UiSlot>,
     key: LayoutKey,
 }
 
@@ -118,16 +517,35 @@ impl TextLayer {
         let renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
         let mut mk = || Buffer::new(&mut font_system, Metrics::new(16.0, 20.0));
         let (lyric, glow, shadow, next, hud, center) = (mk(), mk(), mk(), mk(), mk(), mk());
-        Self { font_system, swash: SwashCache::new(), viewport, atlas, renderer, family, lyric, glow, shadow, next, hud, center, key: Default::default() }
+        Self {
+            font_system,
+            swash: SwashCache::new(),
+            viewport,
+            atlas,
+            renderer,
+            family,
+            lyric,
+            glow,
+            shadow,
+            next,
+            hud,
+            center,
+            ui_slots: Vec::with_capacity(96),
+            key: Default::default(),
+        }
     }
 
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, f: &TextFrame) {
         let (wf, hf) = (w as f32, h as f32);
-        let lyric_size = (hf * 0.054).clamp(22.0, 94.0);
+        let base_lyric_size = (hf * 0.052).clamp(22.0, 88.0);
         let small = (hf * 0.017).clamp(11.5, 20.0);
+        let placement = f
+            .lyric
+            .as_ref()
+            .map(|l| compute_placement(l, wf, hf, f.beat_pulse, f.beat_phase, f.time));
 
         let key = (
-            f.lyric.as_ref().map(|l| (l.text.clone(), l.sung)),
+            f.lyric.as_ref().map(|l| (l.text.clone(), l.sung, l.style)),
             f.next_line.clone(),
             f.hud.clone(),
             f.center.clone(),
@@ -141,10 +559,11 @@ impl TextLayer {
             let bold = base.clone().weight(Weight::BOLD);
             let fs = &mut self.font_system;
 
-            if let Some(l) = &f.lyric {
-                let m = Metrics::new(lyric_size, lyric_size * 1.3);
+            if let (Some(l), Some(p)) = (&f.lyric, &placement) {
+                let m = Metrics::new(p.font_size, p.font_size * 1.28);
+                let shape_w = (p.box_width - 36.0).max(120.0);
                 for b in [&mut self.lyric, &mut self.glow, &mut self.shadow] {
-                    b.set_metrics_and_size(m, Some(wf * 0.9), None);
+                    b.set_metrics_and_size(m, Some(shape_w), None);
                 }
                 let to_u8 = |rgb: [f32; 3]| rgb.map(|v| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).clamp(0.0, 255.0) as u8);
                 let main_u = to_u8(f.main_col);
@@ -156,7 +575,6 @@ impl TextLayer {
                         ((a[2] as u16 * 55 + b[2] as u16 * 45) / 100) as u8,
                     ]
                 };
-                // 全テーマで白飛びせず鮮明に区別できるネオン強調色 (情景=シアン系, 動き=ピンク系, 感情=ゴールド)
                 let motif_rgb = blend_u8([75, 240, 255], main_u);
                 let action_rgb = blend_u8([255, 85, 205], acc_u);
                 let emo_rgb = [255u8, 218u8, 92u8];
@@ -185,9 +603,15 @@ impl TextLayer {
                         (&l.text[c[0]..c[1]], bold.clone().color(col))
                     })
                     .collect();
-                self.lyric.set_rich_text(spans, &bold, Shaping::Advanced, Some(Align::Center));
-                self.glow.set_text(&l.text, &bold.clone().color(Color::rgba(acc_u[0].max(90), acc_u[1].max(90), acc_u[2].max(130), 115)), Shaping::Advanced, Some(Align::Center));
-                self.shadow.set_text(&l.text, &bold.clone().color(Color::rgba(0, 0, 8, 200)), Shaping::Advanced, Some(Align::Center));
+                self.lyric.set_rich_text(spans, &bold, Shaping::Advanced, Some(p.align));
+                self.glow.set_text(
+                    &l.text,
+                    &bold.clone().color(Color::rgba(acc_u[0].max(90), acc_u[1].max(90), acc_u[2].max(130), 120)),
+                    Shaping::Advanced,
+                    Some(p.align),
+                );
+                self.shadow
+                    .set_text(&l.text, &bold.clone().color(Color::rgba(0, 0, 8, 215)), Shaping::Advanced, Some(p.align));
                 self.lyric.shape_until_scroll(fs, false);
                 self.glow.shape_until_scroll(fs, false);
                 self.shadow.shape_until_scroll(fs, false);
@@ -198,7 +622,7 @@ impl TextLayer {
                 b.shape_until_scroll(fs, false);
             };
             if let Some(n) = &f.next_line {
-                simple(&mut self.next, fs, n, lyric_size * 0.52, wf * 0.9, Some(Align::Center), &base);
+                simple(&mut self.next, fs, n, base_lyric_size * 0.48, wf * 0.88, Some(Align::Center), &base);
             }
             if let Some(hud) = &f.hud {
                 simple(&mut self.hud, fs, hud, small, wf * 0.72, None, &base);
@@ -209,30 +633,92 @@ impl TextLayer {
             self.key = key;
         }
 
-        let mut areas: Vec<TextArea> = Vec::new();
+        // UI ラベル群: 各スロットごとにシェイプ結果をキャッシュし、変更された行だけ再シェイプする
+        if self.ui_slots.len() < f.ui_labels.len() {
+            let need = f.ui_labels.len() - self.ui_slots.len();
+            for _ in 0..need {
+                let buf = Buffer::new(&mut self.font_system, Metrics::new(14.0, 18.0));
+                self.ui_slots.push(UiSlot {
+                    key: UiShapeKey { text: String::new(), width_q: 0, size_q: 0, bold: false, align: UiAlign::Left },
+                    buf,
+                });
+            }
+        }
+        let ui_base = attrs(&self.family);
+        let ui_bold = ui_base.clone().weight(Weight::BOLD);
+        for (slot, lbl) in self.ui_slots.iter_mut().zip(f.ui_labels.iter()) {
+            let shape_key = UiShapeKey {
+                text: lbl.text.clone(),
+                width_q: (lbl.width * 2.0).round() as i32,
+                size_q: (lbl.size * 4.0).round() as i32,
+                bold: lbl.bold,
+                align: lbl.align,
+            };
+            if slot.key != shape_key {
+                let sz = lbl.size.max(8.0);
+                let a = if lbl.bold { &ui_bold } else { &ui_base };
+                let align = match lbl.align {
+                    UiAlign::Left => Some(Align::Left),
+                    UiAlign::Center => Some(Align::Center),
+                    UiAlign::Right => Some(Align::Right),
+                };
+                slot.buf.set_metrics_and_size(Metrics::new(sz, sz * 1.28), Some(lbl.width.max(12.0)), None);
+                slot.buf.set_text(&lbl.text, a, Shaping::Advanced, align);
+                slot.buf.shape_until_scroll(&mut self.font_system, false);
+                slot.key = shape_key;
+            }
+        }
+
+        let mut areas: Vec<TextArea> = Vec::with_capacity(6 + f.ui_labels.len());
         let full = TextBounds { left: 0, top: 0, right: w as i32, bottom: h as i32 };
-        let lyric_top = hf * 0.69;
-        if let Some(l) = &f.lyric {
-            let scale = 1.0 + 0.038 * f.beat_pulse;
-            let left = wf * 0.05 + wf * 0.9 * (1.0 - scale) / 2.0;
-            let top = lyric_top + 18.0 * l.rise - lyric_size * 1.3 * (scale - 1.0) / 2.0;
+        if let (Some(l), Some(p)) = (&f.lyric, &placement) {
             let a = (l.alpha * 255.0) as u8;
+            let glow_a = if l.motion == LyricMotion::Bloom || l.style == LyricStyle::CenterImpact {
+                (a as u16 * 3 / 4).min(255) as u8
+            } else {
+                a / 2
+            };
             // 1) 濃黒影 2) ネオン背光 3) 本体テキスト
-            areas.push(TextArea { buffer: &self.shadow, left: left + 2.5, top: top + 3.5, scale, bounds: full, default_color: Color::rgba(0, 0, 8, a), custom_glyphs: &[] });
-            areas.push(TextArea { buffer: &self.glow, left: left - 1.5, top: top - 1.0, scale, bounds: full, default_color: Color::rgba(120, 220, 255, a / 2), custom_glyphs: &[] });
-            areas.push(TextArea { buffer: &self.lyric, left, top, scale, bounds: full, default_color: Color::rgba(255, 255, 255, a), custom_glyphs: &[] });
+            areas.push(TextArea { buffer: &self.shadow, left: p.text_left + 2.5, top: p.text_top + 3.5, scale: p.scale, bounds: full, default_color: Color::rgba(0, 0, 8, a), custom_glyphs: &[] });
+            areas.push(TextArea { buffer: &self.glow, left: p.text_left - 1.5, top: p.text_top - 1.0, scale: p.scale, bounds: full, default_color: Color::rgba(120, 220, 255, glow_a), custom_glyphs: &[] });
+            areas.push(TextArea { buffer: &self.lyric, left: p.text_left, top: p.text_top, scale: p.scale, bounds: full, default_color: Color::rgba(255, 255, 255, a), custom_glyphs: &[] });
         }
         if f.next_line.is_some() {
-            let top = lyric_top + lyric_size * 1.3 * (lines(&self.lyric).max(1) as f32) + lyric_size * 0.30;
+            // 上寄りカットインや中央インパクト中は画面下部定位置に先読みを置いて干渉しないようにする
+            let top = match (&f.lyric, &placement) {
+                (Some(l), Some(_)) if l.style == LyricStyle::CenterImpact || l.lane_y < 0.50 => hf * 0.84,
+                (Some(_), Some(p)) => (p.text_top + p.font_size * 1.28 * (lines(&self.lyric).max(1) as f32) + p.font_size * 0.28).min(hf * 0.86),
+                _ => hf * 0.80,
+            };
             let c = f.main_col.map(|v| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8);
-            areas.push(TextArea { buffer: &self.next, left: wf * 0.05, top, scale: 1.0, bounds: full, default_color: Color::rgba(c[0].max(140), c[1].max(190), c[2].max(210), 155), custom_glyphs: &[] });
+            areas.push(TextArea { buffer: &self.next, left: wf * 0.06, top, scale: 1.0, bounds: full, default_color: Color::rgba(c[0].max(140), c[1].max(190), c[2].max(210), 145), custom_glyphs: &[] });
         }
         if f.hud.is_some() {
-            areas.push(TextArea { buffer: &self.hud, left: 26.0, top: 22.0, scale: 1.0, bounds: full, default_color: Color::rgba(205, 245, 255, 220), custom_glyphs: &[] });
+            let top = if f.hud_top > 0.0 { f.hud_top } else { 22.0 };
+            areas.push(TextArea { buffer: &self.hud, left: 26.0, top, scale: 1.0, bounds: full, default_color: Color::rgba(205, 245, 255, 220), custom_glyphs: &[] });
         }
         if f.center.is_some() {
             let top = hf * 0.48 - lines(&self.center) as f32 * (hf * 0.028).clamp(16.0, 34.0) * 0.7;
             areas.push(TextArea { buffer: &self.center, left: wf * 0.1, top, scale: 1.0, bounds: full, default_color: Color::rgba(220, 248, 255, 235), custom_glyphs: &[] });
+        }
+        for (slot, lbl) in self.ui_slots.iter().zip(f.ui_labels.iter()) {
+            if lbl.color[3] == 0 || lbl.clip[2] <= lbl.clip[0] || lbl.clip[3] <= lbl.clip[1] {
+                continue;
+            }
+            areas.push(TextArea {
+                buffer: &slot.buf,
+                left: lbl.x,
+                top: lbl.y,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: lbl.clip[0].max(0),
+                    top: lbl.clip[1].max(0),
+                    right: lbl.clip[2].min(w as i32),
+                    bottom: lbl.clip[3].min(h as i32),
+                },
+                default_color: Color::rgba(lbl.color[0], lbl.color[1], lbl.color[2], lbl.color[3]),
+                custom_glyphs: &[],
+            });
         }
 
         self.viewport.update(queue, Resolution { width: w, height: h });

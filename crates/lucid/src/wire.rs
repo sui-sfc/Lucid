@@ -47,16 +47,59 @@ struct Style {
 }
 
 fn style(e: Emotion) -> Style {
-    let base = Style { rot_speed: 0.25, jitter: 0.0, tremble: 0.0, droop: 0.0, width: 1.0, tint: [1.0; 3], tint_amt: 0.0, sat: 1.0, pulse: 0.06 };
+    let base = Style { rot_speed: 0.24, jitter: 0.0, tremble: 0.0, droop: 0.0, width: 1.0, tint: [1.0; 3], tint_amt: 0.0, sat: 1.0, pulse: 0.05 };
     match e {
-        Emotion::Joy => Style { rot_speed: 0.4, width: 1.1, pulse: 0.12, ..base },
-        Emotion::Sadness => Style { rot_speed: 0.1, droop: 0.12, width: 0.85, sat: 0.52, tint: [0.35, 0.65, 1.0], tint_amt: 0.3, pulse: 0.03, ..base },
-        Emotion::Anger => Style { rot_speed: 0.75, jitter: 0.035, width: 1.25, tint: [1.0, 0.16, 0.18], tint_amt: 0.45, pulse: 0.11, ..base },
-        Emotion::Fear => Style { rot_speed: 0.2, tremble: 0.015, width: 0.9, tint: [0.65, 0.3, 1.0], tint_amt: 0.35, sat: 0.85, ..base },
-        Emotion::Love => Style { rot_speed: 0.2, width: 1.05, tint: [1.0, 0.28, 0.62], tint_amt: 0.4, pulse: 0.1, ..base },
-        Emotion::Calm => Style { rot_speed: 0.1, width: 0.9, pulse: 0.03, ..base },
-        Emotion::Hope => Style { rot_speed: 0.24, tint: [1.0, 0.82, 0.32], tint_amt: 0.3, ..base },
+        Emotion::Joy => Style { rot_speed: 0.36, width: 1.05, pulse: 0.085, ..base },
+        Emotion::Sadness => Style { rot_speed: 0.10, droop: 0.09, width: 0.88, sat: 0.56, tint: [0.35, 0.65, 1.0], tint_amt: 0.28, pulse: 0.025, ..base },
+        // 怒りは輪郭を壊さず鋭い高周波振動＋クリムゾン発光で表現する
+        Emotion::Anger => Style { rot_speed: 0.52, jitter: 0.009, width: 1.12, tint: [1.0, 0.18, 0.20], tint_amt: 0.42, pulse: 0.08, ..base },
+        Emotion::Fear => Style { rot_speed: 0.18, tremble: 0.008, width: 0.92, tint: [0.65, 0.3, 1.0], tint_amt: 0.34, sat: 0.86, ..base },
+        Emotion::Love => Style { rot_speed: 0.18, width: 1.02, tint: [1.0, 0.28, 0.62], tint_amt: 0.38, pulse: 0.075, ..base },
+        Emotion::Calm => Style { rot_speed: 0.10, width: 0.90, pulse: 0.025, ..base },
+        Emotion::Hope => Style { rot_speed: 0.22, tint: [1.0, 0.82, 0.32], tint_amt: 0.28, ..base },
         Emotion::Neutral => base,
+    }
+}
+
+/// 形の特性に応じたモーションプロファイル。
+/// - `Kinetic`: ドーナツ (Torus)・トンネル・らせん・電脳コアなど、全周高速回転で立体感と快感が増す幾何形状
+/// - `Iconic`: ハート・街並み・花・刃・時計・月・雨など、正面シルエットを保つことで「何を描いているか」が一目で伝わる具象形状
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MotionKind {
+    Kinetic,
+    Iconic,
+}
+
+fn motion_kind(shape: WireShape, sketched: bool) -> MotionKind {
+    if sketched {
+        return MotionKind::Iconic;
+    }
+    match shape {
+        WireShape::Torus
+        | WireShape::Tunnel
+        | WireShape::Helix
+        | WireShape::Knot
+        | WireShape::Cyber
+        | WireShape::Burst
+        | WireShape::Prism
+        | WireShape::Spikes
+        | WireShape::Cage
+        | WireShape::Star
+        | WireShape::Snowflake
+        | WireShape::Sun => MotionKind::Kinetic,
+        WireShape::Heart
+        | WireShape::Flower
+        | WireShape::City
+        | WireShape::Blade
+        | WireShape::Clockwork
+        | WireShape::Moon
+        | WireShape::Tear
+        | WireShape::Flame
+        | WireShape::Constellation
+        | WireShape::Rain
+        | WireShape::Waves
+        | WireShape::Wind
+        | WireShape::Curtain => MotionKind::Iconic,
     }
 }
 
@@ -69,6 +112,12 @@ pub struct Frame<'a> {
     pub spectrum: &'a [f32; 64],
     pub wire_alpha: f32,
     pub show_hud_frame: bool,
+    /// 動きの激しさ倍率 (Calm=0.58 / Balanced=1.0 / Dynamic=1.42)
+    pub motion_scale: f32,
+    /// NDC 座標オフセット ([0.0, 0.0] が画面中央。DECK モードではライブ窓の中心へ移す)
+    pub view_offset: [f32; 2],
+    /// 投影スケール (1.0 が標準。DECK モードでは窓に収まるよう縮小)
+    pub view_scale: f32,
 }
 
 impl WireLayer {
@@ -131,70 +180,107 @@ impl WireLayer {
         let snare = g.pulse[2];
         let kick = g.pulse[3];
         let t = f.vt;
+        let ms = f.motion_scale.clamp(0.35, 1.6);
         let st = style(sc.emotion);
         let has = |a: Action| sc.actions.contains(&a);
         let dur = (sc.end - sc.start).max(0.1);
         let age = (f.song_t - sc.start).max(0.0);
         let life = (age / dur).clamp(0.0, 1.0) as f32;
 
-        let env = ShapeEnv { t, energy, low: g.energy[1], beat: beat_pulse.max(kick), spectrum: f.spectrum };
         let sketched = !sc.sketch.is_empty();
+        let kind = motion_kind(sc.shape, sketched);
+        let is_iconic = kind == MotionKind::Iconic;
+        // 具象形状は内部アニメーションの揺れも穏やかにしてシルエットを明瞭にする
+        let env_t = if is_iconic { t * (0.68 + 0.22 * ms) } else { t * (0.85 + 0.15 * ms) };
+        let env = ShapeEnv { t: env_t, energy, low: g.energy[1], beat: beat_pulse.max(kick), spectrum: f.spectrum };
         let polys = if sketched { compose(&sc.sketch, sc.seed, &env, life) } else { generate(sc.shape, sc.seed, &env) };
 
-        // ── 全体の変形 ──
-        let mut rot_speed = st.rot_speed * if has(Action::Spin) { 3.0 } else { 1.0 } * if has(Action::Run) { 2.0 } else { 1.0 };
-        rot_speed += build * 1.6 + tension * 0.35;
-        let seed_angle = (sc.seed % 628) as f32 / 100.0;
-        let yaw = if sketched { 0.25 * (t * rot_speed * 0.8).sin() + 0.05 * down } else { seed_angle + t * rot_speed + 0.2 * down };
-        let mut pitch_ang = if sketched { 0.08 + 0.04 * (t * 0.37).sin() } else { 0.28 + 0.08 * (t * 0.37).sin() };
-        let mut roll = 0.0;
+        // ── 形状プロファイル別の回転・姿勢制御 ──
+        // Kinetic (ドーナツ・トンネル・らせん・電脳コア等): 音楽の盛り上がりに乗って高速回転する快感を維持
+        // Iconic  (ハート・街・花・刃・時計等): 正面を基準に優雅に見せ、裏返りや乱回転で形が潰れるのを防ぐ
+        let (yaw, mut pitch_ang, mut roll) = match kind {
+            MotionKind::Kinetic => {
+                let mut rot_speed = st.rot_speed
+                    * if has(Action::Spin) { 2.4 } else { 1.0 }
+                    * if has(Action::Run) { 1.55 } else { 1.0 };
+                // ドーナツ (Torus)・トンネル・らせんはサビ/溜めで勢いよく回すと特に映える
+                let torus_boost = if matches!(sc.shape, WireShape::Torus | WireShape::Tunnel | WireShape::Helix) { 1.35 } else { 1.0 };
+                rot_speed = ((rot_speed + build * 1.45 + tension * 0.42 + drop * 0.65) * torus_boost * ms).min(3.8);
+                let seed_angle = (sc.seed % 628) as f32 / 100.0;
+                let y = seed_angle + t * rot_speed + 0.10 * down * ms;
+                let p = 0.26 + 0.08 * (t * 0.37).sin();
+                (y, p, 0.0)
+            }
+            MotionKind::Iconic => {
+                // 正面 ±9° の自然な角度を基準に、ゆっくり左右 ±22° の立体パンで見せる
+                let base_off = ((sc.seed % 200) as f32 / 100.0 - 1.0) * 0.16;
+                let pan_amp = if sketched { 0.20 } else { 0.34 } * (0.75 + 0.25 * ms);
+                let pan_freq = (st.rot_speed * 1.65 + tension * 0.22 + if has(Action::Spin) { 0.35 } else { 0.0 }).min(1.15);
+                let y = base_off + pan_amp * (t * pan_freq).sin() + 0.035 * down * ms;
+                let p = 0.09 + 0.04 * (t * 0.33).sin();
+                // 刃・時計・花など「回る」語がある具象形は裏返さずわずかなロール傾斜でスピード感を出す
+                let r = if has(Action::Spin) && !sketched {
+                    0.18 * (t * 1.6 * ms).sin()
+                } else {
+                    0.0
+                };
+                (y, p, r)
+            }
+        };
+
         // 歌詞 (画面下寄り) と重なりすぎないよう少し上に置き、主旋律ピッチでわずかに浮き沈みさせる
-        let mut offset = v3(0.0, 0.22 + (pitch - 0.5) * 0.08, 0.0);
-        let mut scale = 1.0 + st.pulse * (beat_pulse + 0.4 * kick) * (0.5 + sc.intensity) + 0.35 * drop + 0.25 * mod_pulse - 0.25 * build;
+        let mut offset = v3(0.0, 0.20 + (pitch - 0.5) * 0.055 * ms, 0.0);
+        let beat_bump = st.pulse * (beat_pulse + 0.32 * kick) * (0.45 + 0.55 * sc.intensity) * ms;
+        let cue_bump = if is_iconic {
+            0.16 * drop + 0.12 * mod_pulse - 0.14 * build
+        } else {
+            0.24 * drop + 0.18 * mod_pulse - 0.18 * build
+        };
+        let mut scale = (1.0 + beat_bump + cue_bump).clamp(0.76, 1.32);
         let ease = |x: f32| 1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3);
 
         if has(Action::Bloom) {
-            scale *= 0.3 + 0.7 * ease(reveal);
+            scale *= 0.42 + 0.58 * ease(reveal);
         }
-        let move_k = if sketched { 0.25 } else { 1.0 };
+        let move_k = if sketched { 0.22 } else if is_iconic { 0.58 } else { 0.85 } * ms;
         if has(Action::Rise) {
-            offset.y += move_k * (0.45 * ease(life) - 0.2);
+            offset.y += move_k * (0.36 * ease(life) - 0.16);
         }
         if has(Action::Fall) {
-            offset.y -= move_k * (0.45 * ease(life) - 0.15);
-            pitch_ang += move_k * 0.25 * life;
+            offset.y -= move_k * (0.34 * ease(life) - 0.12);
+            pitch_ang += move_k * 0.14 * life;
         }
         if has(Action::Fly) {
-            offset.y += move_k * 0.12 * (t * 0.9).sin();
-            offset.z += move_k * 0.35 * (t * 0.6).sin();
+            offset.y += move_k * 0.10 * (t * 0.85).sin();
+            offset.z += move_k * 0.24 * (t * 0.55).sin();
         }
         if has(Action::Dance) {
-            offset.y += 0.14 * (beat_phase * std::f32::consts::PI).sin().abs();
-            roll += 0.12 * (beat_phase * std::f32::consts::TAU).sin();
+            offset.y += 0.09 * ms * (beat_phase * std::f32::consts::PI).sin().abs();
+            roll += 0.08 * ms * (beat_phase * std::f32::consts::TAU).sin();
         }
         if has(Action::Sway) {
-            roll += 0.22 * (t * 1.3).sin();
+            roll += 0.14 * ms * (t * 1.15).sin();
         }
         if sc.emotion == Emotion::Hope {
-            offset.y += 0.15 * life;
+            offset.y += 0.11 * life;
         }
         let shout_ev = sc.events.iter().filter(|(et, a)| *a == Action::Shout && f.song_t >= *et).map(|(et, _)| f.song_t - et).fold(f64::MAX, f64::min);
         if has(Action::Shout) {
-            let k = if shout_ev < f64::MAX { (-(shout_ev as f32) * 4.0).exp() } else { down };
-            scale *= 1.0 + 0.35 * k;
+            let k = if shout_ev < f64::MAX { (-(shout_ev as f32) * 4.5).exp() } else { down };
+            scale *= 1.0 + (if is_iconic { 0.16 } else { 0.24 }) * k * ms;
         }
         let break_age = sc.events.iter().find(|(_, a)| *a == Action::Break).map(|(et, _)| (f.song_t - et) as f32).filter(|a| *a >= 0.0);
-        let shine = if has(Action::Shine) { 0.65 + 0.4 * (t * 9.0).sin().abs() } else { 0.0 };
-        let fade = if has(Action::Fade) { 1.0 - 0.75 * life } else { 1.0 };
+        let shine = if has(Action::Shine) { 0.42 + 0.28 * (t * 7.0).sin().abs() } else { 0.0 };
+        let fade = if has(Action::Fade) { 1.0 - 0.65 * life } else { 1.0 };
 
         let copies: Vec<(V3, f32)> = match sc.person {
             _ if sketched => vec![(v3(0.0, 0.0, 0.0), 1.0)],
-            Some(Person::Me) => vec![(v3(0.0, 0.0, 0.0), 0.82)],
-            Some(Person::You) => vec![(v3(0.5, 0.05, -0.9), 0.85)],
+            Some(Person::Me) => vec![(v3(0.0, 0.0, 0.0), 0.84)],
+            Some(Person::You) => vec![(v3(0.42, 0.04, -0.75), 0.86)],
             Some(Person::Us) => {
-                let a = t * 0.5;
-                let d = 0.62 + 0.08 * (t * 0.8).sin();
-                vec![(v3(-d, 0.08 * a.sin(), 0.3 * a.sin()), 0.58), (v3(d, -0.08 * a.sin(), -0.3 * a.sin()), 0.58)]
+                let a = t * 0.42;
+                let d = 0.58 + 0.06 * (t * 0.7).sin();
+                vec![(v3(-d, 0.06 * a.sin(), 0.22 * a.sin()), 0.60), (v3(d, -0.06 * a.sin(), -0.22 * a.sin()), 0.60)]
             }
             None => vec![(v3(0.0, 0.0, 0.0), 1.0)],
         };
@@ -202,16 +288,22 @@ impl WireLayer {
         let total_pts: usize = polys.iter().map(|p| p.pts.len().saturating_sub(1)).sum::<usize>().max(1);
         let reveal_segs = reveal * total_pts as f32;
         let alpha_base = (1.0 - dissolve).powf(1.5) * fade * f.wire_alpha;
-        let width_base = 1.65 * st.width * (1.0 + 0.55 * sc.intensity) * (1.0 + 0.45 * energy + 0.25 * vocal);
-        let glow = 0.65 + 0.65 * energy + shine + 0.7 * drop + 0.4 * vocal;
-        let bright = (0.62 + 0.78 * energy + 0.42 * sc.intensity + 0.35 * high + 0.3 * vocal) * (1.0 + shine * 0.5);
+        // 輪郭が白飛びで潰れないよう、細くシャープなレーザー芯＋上限クランプ
+        let width_base = (1.28 * st.width * (1.0 + 0.35 * sc.intensity) * (1.0 + 0.30 * energy + 0.18 * vocal)).clamp(0.85, 2.55);
+        let glow = (0.52 + 0.45 * energy + shine * 0.75 + 0.45 * drop + 0.25 * vocal).clamp(0.35, 1.60);
+        let bright = ((0.66 + 0.58 * energy + 0.32 * sc.intensity + 0.25 * high + 0.22 * vocal) * (1.0 + shine * 0.32)).clamp(0.55, 1.85);
         let main = tint(&st, rgb(g.col_main));
         let accent = tint(&st, rgb(g.col_accent));
-        let mut jrng = Rng::new((t * 30.0) as u32 ^ sc.seed);
+        let mut jrng = Rng::new((t * 24.0) as u32 ^ sc.seed);
 
-        // ホログラム残像オフセット (拍・スネア・ドロップで一瞬ズレるサイバー演出)
-        let ghost_amp = (0.004 + 0.011 * beat_pulse + 0.018 * snare + 0.022 * drop + 0.024 * mod_pulse) * g.fx[1].min(1.5);
-        let emit_ghost = ghost_amp > 0.008 && dissolve < 0.01;
+        // ホログラム残像: 通常時はオフで輪郭を鮮明に保ち、強いスネア/ドロップ/転調の一瞬だけキレよく走らせる
+        let ghost_trig = (snare * 0.85).max(drop * 1.1).max(mod_pulse * 1.2);
+        let ghost_amp = if ghost_trig > 0.32 {
+            (ghost_trig - 0.32) * (if is_iconic { 0.015 } else { 0.024 }) * g.fx[1].min(1.4) * ms
+        } else {
+            0.0
+        };
+        let emit_ghost = ghost_amp > 0.004 && dissolve < 0.01;
 
         let transform = |p: V3, poly_i: usize, poly_c: V3, copy: (V3, f32), jrng: &mut Rng| -> Option<(f32, f32, f32)> {
             let mut p = p;
@@ -219,20 +311,24 @@ impl WireLayer {
                 p.y -= st.droop * (p.x * p.x + p.z * p.z);
             }
             if st.jitter > 0.0 {
-                let j = st.jitter * (1.0 + energy);
-                p = p.add(v3(jrng.range(-j, j), jrng.range(-j, j), jrng.range(-j, j)));
+                // 全頂点をランダム破壊せず、ポリライン単位の鋭い振動 + 微細ジッターで輪郭を守る
+                let j = st.jitter * (0.7 + 0.6 * energy) * ms;
+                let wave = (t * 36.0 + poly_i as f32 * 2.3).sin();
+                p.x += wave * j + jrng.range(-j * 0.35, j * 0.35);
+                p.y += (t * 41.0 + poly_i as f32 * 1.7).cos() * j * 0.8;
             }
             if st.tremble > 0.0 {
-                p.x += st.tremble * (t * 47.0 + p.y * 9.0).sin();
-                p.y += st.tremble * (t * 53.0 + p.x * 7.0).sin();
+                let tr = st.tremble * ms;
+                p.x += tr * (t * 38.0 + p.y * 6.0).sin();
+                p.y += tr * (t * 43.0 + p.x * 5.0).sin();
             }
             if let Some(ba) = break_age {
                 let dir = poly_c.norm();
-                let spin = (poly_i as f32 * 1.7).sin() * ba * 2.0;
-                p = v3(p.x - poly_c.x, p.y - poly_c.y, p.z - poly_c.z).rot_z(spin).add(poly_c).add(dir.scale(ba * 0.9)).add(v3(0.0, -0.4 * ba * ba, 0.0));
+                let spin = (poly_i as f32 * 1.7).sin() * ba * 1.5;
+                p = v3(p.x - poly_c.x, p.y - poly_c.y, p.z - poly_c.z).rot_z(spin).add(poly_c).add(dir.scale(ba * 0.65)).add(v3(0.0, -0.32 * ba * ba, 0.0));
             }
             if dissolve > 0.0 {
-                p = p.add(p.norm().scale(dissolve * 0.7));
+                p = p.add(p.norm().scale(dissolve * 0.55));
             }
             let p = p.scale(scale * copy.1).rot_z(roll).rot_y(yaw).rot_x(pitch_ang).add(offset).add(copy.0);
             let z = p.z + 3.2;
@@ -240,7 +336,11 @@ impl WireLayer {
                 return None;
             }
             let fl = 2.3;
-            Some((p.x * fl / z / f.aspect, p.y * fl / z, z))
+            Some((
+                p.x * fl / z / f.aspect * f.view_scale + f.view_offset[0],
+                p.y * fl / z * f.view_scale + f.view_offset[1],
+                z,
+            ))
         };
 
         let break_alpha = break_age.map(|a| 0.16 + 0.84 * (-a * 0.7).exp()).unwrap_or(1.0);

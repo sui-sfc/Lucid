@@ -45,16 +45,16 @@ fn vs_main(@builtin(vertex_index) vi: u32, s: Seg) -> VsOut {
     var pa = (s.a * 0.5 + 0.5) * res;
     var pb = (s.b * 0.5 + 0.5) * res;
 
-    // サイバーグリッチ: スネア / 転調 / 高ノイズ時に一部スライスの線分を鋭く横ずれさせる (HUD 要素は除外)
+    // サイバーグリッチ: ドロップ/転調/強いスネアの瞬間だけ鋭く横ずれさせ、通常時の輪郭を崩さない
     let is_hud = s.params.z;
     let glitch_lvl = g.fx.y;
     if (is_hud < 0.5 && glitch_lvl > 0.1) {
-        let trigger = max(g.pulse.z * 0.9, max(g.pulse.y, max(0.0, g.cyber.x - 0.55) * 1.4));
-        if (trigger > 0.25) {
-            let slice = floor(pa.y / 28.0) + floor(g.res_time.z * 18.0) * 13.0;
+        let trigger = max(g.feel.w * 1.1, max(g.pulse.y * 1.2, max(g.pulse.z * 0.75, max(0.0, g.cyber.x - 0.70) * 1.5)));
+        if (trigger > 0.56) {
+            let slice = floor(pa.y / 32.0) + floor(g.res_time.z * 16.0) * 13.0;
             let rnd = hash1(slice);
-            if (rnd > 0.84 - 0.12 * trigger * glitch_lvl) {
-                let shift = (hash1(slice + 5.7) - 0.5) * 32.0 * trigger * glitch_lvl;
+            if (rnd > 0.88 - 0.08 * min(trigger, 1.4) * glitch_lvl) {
+                let shift = (hash1(slice + 5.7) - 0.5) * 15.0 * (trigger - 0.45) * glitch_lvl;
                 pa.x = pa.x + shift;
                 pb.x = pb.x + shift;
             }
@@ -91,20 +91,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let is_hud = in.shape.w;
     let dx = max(max(-in.local.x, in.local.x - len), 0.0);
     let dist = length(vec2<f32>(dx, in.local.y));
-    let core = 1.0 - smoothstep(w * 0.45 - 0.4, w * 0.5 + 0.75, dist);
-    let fall = w * 1.25 + 1.6;
-    let edge = 1.0 - smoothstep(fall * 2.6, fall * 4.0, dist);
-    let glow = exp(-dist / fall) * in.shape.z * 0.52 * edge;
+    let core = 1.0 - smoothstep(w * 0.45 - 0.4, w * 0.5 + 0.65, dist);
+    let fall = w * 1.15 + 1.45;
+    let edge = 1.0 - smoothstep(fall * 2.5, fall * 3.8, dist);
+    let glow = exp(-dist / fall) * in.shape.z * 0.45 * edge;
 
     // 歌詞の表示帯 (画面の上から 68〜88%) では線を薄くして文字を読みやすくする (HUD 要素はそのまま)
     let y = in.clip.y / g.res_time.y;
     let band = smoothstep(0.62, 0.70, y) * (1.0 - smoothstep(0.86, 0.94, y));
-    let readable = select(1.0 - 0.62 * g.misc.z * band, 1.0, is_hud > 0.5);
+    let readable = select(1.0 - 0.58 * g.misc.z * band, 1.0, is_hud > 0.5);
 
-    // レーザー管のような白熱コア + 鮮やかなネオン光彩 (HDR 出力でブルームさせる)
+    // レーザー管のような鮮明なネオン芯 + 抑えた光彩 (線同士が白飛びで潰れないバランス)
     let base_col = in.color.rgb;
-    let hot_core = mix(base_col, vec3<f32>(1.0), 0.55) * core * 1.45;
-    let neon_halo = base_col * glow * 1.15;
+    let hot_core = mix(base_col, vec3<f32>(1.0), 0.40) * core * 1.32;
+    let neon_halo = base_col * glow * 1.05;
     let final_rgb = (hot_core + neon_halo) * in.color.a * readable;
     return vec4<f32>(final_rgb, 0.0);
 }

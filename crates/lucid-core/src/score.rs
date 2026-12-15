@@ -10,7 +10,7 @@ use crate::sketch::WirePrim;
 use serde::{Deserialize, Serialize};
 
 /// 形式を変えたら上げる。古いキャッシュは読み捨てて再解析する。
-pub const SCORE_VERSION: u32 = 4;
+pub const SCORE_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualScore {
@@ -261,6 +261,59 @@ pub struct Direction {
     pub chord_hue: Vec<f32>,
     /// ワイヤーアニメーションの場面 (時刻順・隙間なし)
     pub wire: Vec<WireScene>,
+    /// 歌詞 1 行ごとのカットイン・配置・動きの演出指示 (曲解析連動)
+    #[serde(default)]
+    pub lyric_cues: Vec<LyricCue>,
+}
+
+/// 歌詞 1 行の登場・配置スタイル (曲構造・ドロップ・転調・テンション・人称から先読み決定)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LyricStyle {
+    /// 標準: 下部中央からスッと浮き上がるシネマティック字幕
+    #[default]
+    Bottom,
+    /// 左端から高速スライドするサイバーカットイン帯 (サビ・高テンション・疾走フレーズ)
+    CutInLeft,
+    /// 右端から高速スライドするサイバーカットイン帯 (サビ交互・対比フレーズ)
+    CutInRight,
+    /// 中央スラムインパクト (ドロップ・転調・叫び/破壊の決め台詞)
+    CenterImpact,
+    /// 左サイド・エディトリアル字幕 (ブレイク・一人称モノローグ)
+    SideLeft,
+    /// 右サイド・エディトリアル字幕 (ブレイク・二人称への呼びかけ)
+    SideRight,
+    /// 静かに浮上するフローティング字幕 (BuildUp・希望・昇る/飛ぶ)
+    FloatRise,
+}
+
+/// 歌詞行に付加するキネティックモーション (動きの語・感情・リズム連動)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LyricMotion {
+    #[default]
+    Gentle,
+    /// 高速スラッシュ進入 + わずかな水平ドリフト
+    Slash,
+    /// 拍に合わせた軽やかなバウンス・揺れ
+    Bounce,
+    /// 登場直後のみ鋭く震えてビタ止めするマイクログリッチ
+    GlitchSnap,
+    /// 光がふわっと広がる開花スケール
+    Bloom,
+    /// しっとり沈み込む・落ちる動き
+    DriftDown,
+}
+
+/// 歌詞 1 行ごとの先読み演出キュー。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LyricCue {
+    /// 対応する `lyrics.lines` のインデックス
+    pub line: usize,
+    pub style: LyricStyle,
+    pub motion: LyricMotion,
+    /// 縦方向の配置帯 (0.0=上寄り .. 1.0=下寄り)
+    pub lane_y: f32,
+    /// 演出の強さ (0..1)
+    pub emphasis: f32,
 }
 
 /// ワイヤーで描く形。歌詞のモチーフ・感情、または曲の区間から選ばれる。
@@ -376,5 +429,13 @@ impl VisualScore {
         let i = index_at(&self.music.chords, t, |c| c.start)?;
         let c = &self.music.chords[i];
         (t < c.end).then_some((i, c))
+    }
+
+    pub fn lyric_cue_for(&self, line_idx: usize) -> Option<&LyricCue> {
+        self.direction
+            .lyric_cues
+            .get(line_idx)
+            .filter(|c| c.line == line_idx)
+            .or_else(|| self.direction.lyric_cues.iter().find(|c| c.line == line_idx))
     }
 }
