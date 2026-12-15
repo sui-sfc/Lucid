@@ -4,6 +4,12 @@
 
 再生前に曲全体を解析し、テンポ・キー・コード・曲構造 (サビの位置) と歌詞のムードから「演出の台本 (Visual Score)」を作ります。そのうえで、サビの手前で光を溜め、サビの頭で弾けさせるといった先読みの演出をします。歌詞が無い曲でも、音だけから演出を組み立てます。
 
+### デモ動画
+
+[![Lucid デモ動画 (YouTube)](https://img.youtube.com/vi/WdiJ_4d7Z2I/hqdefault.jpg)](https://youtu.be/WdiJ_4d7Z2I)
+
+▶ [YouTube で見る](https://youtu.be/WdiJ_4d7Z2I) (使用楽曲: 魔王魂「シャイニングスター」)
+
 **[⬇ Windows 版をダウンロード (最新リリース)](https://github.com/sui-sfc/Lucid/releases/latest/download/lucid-windows-x64.zip)** ・ [リリース一覧](https://github.com/sui-sfc/Lucid/releases)
 
 - 設計と技術選定の解説: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
