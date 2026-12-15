@@ -4,7 +4,7 @@
 //! 点の数は数百〜千程度なので、毎フレーム作っても負荷は小さい。
 
 use lucid_core::score::WireShape;
-use lucid_core::sketch::{Motion, Prim, WirePrim};
+use lucid_core::sketch::{CustomGeom, Motion, Prim, Symmetry, WirePrim};
 use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -21,6 +21,9 @@ pub const fn v3(x: f32, y: f32, z: f32) -> V3 {
 impl V3 {
     pub fn add(self, o: V3) -> V3 {
         v3(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+    pub fn sub(self, o: V3) -> V3 {
+        v3(self.x - o.x, self.y - o.y, self.z - o.z)
     }
     pub fn scale(self, k: f32) -> V3 {
         v3(self.x * k, self.y * k, self.z * k)
@@ -643,10 +646,32 @@ pub fn compose(sketch: &[WirePrim], seed: u32, env: &ShapeEnv, life: f32) -> Vec
             if grounded && n > 1 {
                 scale *= rng.range(0.7, 1.15); // 高さを不揃いにして街並みらしく
             }
-            let mut spin = if grounded { v3(0.12, 0.35 + 0.3 * ph, 0.0) } else { v3(0.15, ph * TAU, 0.0) }; // (x, y, z) 回転
+            let custom_sym = (p.shape == Prim::Custom).then(|| p.custom.as_ref().map(|c| c.symmetry)).flatten();
+            let mut spin = if grounded {
+                v3(0.12, 0.35 + 0.3 * ph, 0.0)
+            } else {
+                match custom_sym {
+                    Some(Symmetry::None | Symmetry::MirrorX | Symmetry::Extrude) => {
+                        // 正面シルエットが命の自由図形 (翼・傘・鍵・鳥居等) は正面基準で見やすく配置
+                        v3(0.06, 0.14 * (ph - 0.5), 0.0)
+                    }
+                    Some(Symmetry::Radial) => {
+                        // 魔法陣・観覧車などの放射図形は正面に向けて Z 軸回転させる (真横になって潰れないように)
+                        v3(0.10, 0.14 * (ph - 0.5), 0.0)
+                    }
+                    Some(Symmetry::Lathe) => v3(0.24, ph * TAU, 0.08),
+                    None => v3(0.15, ph * TAU, 0.0),
+                }
+            }; // (x, y, z) 回転
             match p.motion {
                 Motion::None => {}
-                Motion::Rotate => spin.y += t * 0.7,
+                Motion::Rotate => {
+                    if custom_sym == Some(Symmetry::Radial) {
+                        spin.z += t * 0.65;
+                    } else {
+                        spin.y += t * 0.7;
+                    }
+                }
                 Motion::Pulse => scale *= 1.0 + 0.18 * env.beat + 0.05 * (t * 2.0 + ph * TAU).sin(),
                 Motion::Fall | Motion::Rise => {
                     let dir = if p.motion == Motion::Fall { -1.0 } else { 1.0 };
@@ -659,7 +684,7 @@ pub fn compose(sketch: &[WirePrim], seed: u32, env: &ShapeEnv, life: f32) -> Vec
                     pos.x += 0.35 * (t * 0.3 + ph * TAU).sin();
                     pos.y += 0.12 * (t * 0.45 + ph * 4.0).sin();
                 }
-                Motion::Sway => spin.z += 0.3 * (t * 1.2 + ph * TAU).sin(),
+                Motion::Sway => spin.z += 0.24 * (t * 1.2 + ph * TAU).sin(),
                 Motion::Orbit => {
                     let a = TAU * k as f32 / n as f32 + t * 0.6;
                     let r = if n == 1 { 0.5 * p.size } else { spread * 0.7 };
@@ -679,7 +704,11 @@ pub fn compose(sketch: &[WirePrim], seed: u32, env: &ShapeEnv, life: f32) -> Vec
             let at = pos.add(center);
             let at = v3(at.x, at.y.max(floor), at.z);
             let place = |q: V3| q.scale(scale).rot_x(spin.x).rot_y(spin.y).rot_z(spin.z).add(at);
-            for poly in prim(p.shape, &mut rng, env, ph) {
+            let polys = match (p.shape, &p.custom) {
+                (Prim::Custom, Some(geom)) => build_custom(geom, env),
+                _ => prim(p.shape, &mut rng, env, ph),
+            };
+            for poly in polys {
                 out.push(poly.into_iter().map(place).collect());
             }
         }
@@ -940,6 +969,213 @@ fn prim(shape: Prim, rng: &mut Rng, env: &ShapeEnv, ph: f32) -> Vec<Vec<V3>> {
             }
             out.push(ring);
         }
+        Prim::Custom => {
+            // CustomGeom が欠落した場合の安全なフォールバック
+            out.push(circle(o, 0.75, 24, 0));
+        }
     }
+    out
+}
+
+/// LLM が生成した自由図形 (`CustomGeom`) を、自動正規化 + スプライン補間 + 3D 立体化モディファイアで
+/// 破綻のない美しい 3D ワイヤーフレームへ変換する。
+fn build_custom(geom: &CustomGeom, env: &ShapeEnv) -> Vec<Vec<V3>> {
+    if geom.paths.is_empty() {
+        return Vec::new();
+    }
+
+    // 1) バウンディングボックスから自動正規化 (対称軸を崩さずに半径 ~0.94 へフィット)
+    let mut min_x = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut min_y = f32::MAX;
+    let mut max_y = f32::MIN;
+    let mut min_z = f32::MAX;
+    let mut max_z = f32::MIN;
+    let mut has_z = false;
+    for path in &geom.paths {
+        for p in path {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+            min_z = min_z.min(p[2]);
+            max_z = max_z.max(p[2]);
+            if p[2].abs() > 1e-3 {
+                has_z = true;
+            }
+        }
+    }
+    let (cx, cy, cz, radius) = match geom.symmetry {
+        Symmetry::MirrorX | Symmetry::Lathe => {
+            let mx = min_x.abs().max(max_x.abs());
+            let cy = 0.5 * (min_y + max_y);
+            let hy = 0.5 * (max_y - min_y);
+            let cz = 0.5 * (min_z + max_z);
+            let hz = 0.5 * (max_z - min_z);
+            (0.0, cy, cz, mx.max(hy).max(hz).max(0.15))
+        }
+        Symmetry::Radial => {
+            let mut r = 0.15f32;
+            for path in &geom.paths {
+                for p in path {
+                    r = r.max((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt());
+                }
+            }
+            (0.0, 0.0, 0.0, r)
+        }
+        Symmetry::None | Symmetry::Extrude => {
+            let cx = 0.5 * (min_x + max_x);
+            let cy = 0.5 * (min_y + max_y);
+            let cz = 0.5 * (min_z + max_z);
+            let r = (0.5 * (max_x - min_x)).max(0.5 * (max_y - min_y)).max(0.5 * (max_z - min_z)).max(0.15);
+            (cx, cy, cz, r)
+        }
+    };
+    let norm_scale = 0.94 / radius;
+
+    let base_paths: Vec<Vec<V3>> = geom
+        .paths
+        .iter()
+        .filter_map(|path| {
+            let pts: Vec<V3> = path
+                .iter()
+                .map(|p| v3((p[0] - cx) * norm_scale, (p[1] - cy) * norm_scale, (p[2] - cz) * norm_scale))
+                .collect();
+            if pts.len() < 2 {
+                return None;
+            }
+            Some(if geom.smooth && pts.len() >= 3 { smooth_catmull_rom(&pts, 6) } else { pts })
+        })
+        .collect();
+
+    // 2) 立体化・対称化モディファイア適用
+    let mut out: Vec<Vec<V3>> = Vec::new();
+    match geom.symmetry {
+        Symmetry::None => {
+            for pts in base_paths {
+                if has_z {
+                    out.push(pts);
+                } else {
+                    out.push(pts.into_iter().map(|p| v3(p.x, p.y, 0.08 * (p.x * 1.8).sin())).collect());
+                }
+            }
+        }
+        Symmetry::MirrorX => {
+            // 左右対称ミラー + 2D 入力時は外端が少し後ろへ反る優美な翼カーブ (拍でわずかに羽ばたく)
+            let flap = 0.08 * env.beat + 0.04 * (env.t * 2.2).sin();
+            for pts in base_paths {
+                let curved: Vec<V3> = pts
+                    .into_iter()
+                    .map(|p| {
+                        let z = if has_z { p.z } else { -(0.14 + flap) * p.x * p.x };
+                        v3(p.x, p.y, z)
+                    })
+                    .collect();
+                let mirrored: Vec<V3> = curved.iter().map(|p| v3(-p.x, p.y, p.z)).collect();
+                out.push(curved);
+                out.push(mirrored);
+            }
+        }
+        Symmetry::Lathe => {
+            // Y 軸回転体 3D メッシュ: 6 本の子午線 + 代表高さの水平円リング
+            const SPOKES: usize = 6;
+            for pts in &base_paths {
+                for s in 0..SPOKES {
+                    let a = TAU * s as f32 / SPOKES as f32;
+                    let (ca, sa) = (a.cos(), a.sin());
+                    out.push(
+                        pts.iter()
+                            .map(|p| {
+                                let r = (p.x * p.x + p.z * p.z).sqrt();
+                                v3(r * ca, p.y, r * sa)
+                            })
+                            .collect(),
+                    );
+                }
+                // 水平リングを最大 4 箇所に添えて回転体の立体感を強調
+                let n = pts.len();
+                let ring_indices: Vec<usize> = if n <= 4 {
+                    (0..n).collect()
+                } else {
+                    vec![0, n / 3, (2 * n) / 3, n - 1]
+                };
+                for idx in ring_indices {
+                    let p = pts[idx];
+                    let r = (p.x * p.x + p.z * p.z).sqrt();
+                    if r > 0.06 {
+                        out.push(circle(v3(0.0, p.y, 0.0), r, 24, 1));
+                    }
+                }
+            }
+        }
+        Symmetry::Radial => {
+            // Z 軸 6 回放射対称 (魔法陣・観覧車・花火・結晶)
+            const ARMS: usize = 6;
+            for pts in &base_paths {
+                for k in 0..ARMS {
+                    let a = TAU * k as f32 / ARMS as f32;
+                    let z_off = 0.04 * (k as f32 * 1.1).sin();
+                    out.push(pts.iter().map(|p| p.rot_z(a).add(v3(0.0, 0.0, z_off))).collect());
+                }
+            }
+        }
+        Symmetry::Extrude => {
+            // 前面・背面の 2 層 + 頂点を結ぶ厚み辺でネオンサインのような 3D 造形に
+            let dz = 0.14;
+            for pts in base_paths {
+                let front: Vec<V3> = pts.iter().map(|p| v3(p.x, p.y, p.z + dz)).collect();
+                let back: Vec<V3> = pts.iter().map(|p| v3(p.x, p.y, p.z - dz)).collect();
+                let step = (pts.len() / 5).max(1);
+                for i in (0..pts.len()).step_by(step) {
+                    out.push(line(front[i], back[i]));
+                }
+                if let (Some(&f_last), Some(&b_last)) = (front.last(), back.last()) {
+                    out.push(line(f_last, b_last));
+                }
+                out.push(front);
+                out.push(back);
+            }
+        }
+    }
+    out
+}
+
+/// Catmull-Rom スプライン補間: LLM の少ない制御点から滑らかな曲線を生成する。
+fn smooth_catmull_rom(pts: &[V3], subdiv: usize) -> Vec<V3> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    let closed = pts[0].sub(pts[n - 1]).len() < 0.08;
+    let get = |i: isize| -> V3 {
+        if closed {
+            let m = (n - 1).max(1) as isize;
+            pts[i.rem_euclid(m) as usize]
+        } else {
+            pts[i.clamp(0, (n - 1) as isize) as usize]
+        }
+    };
+    let segs = n - 1;
+    let mut out = Vec::with_capacity(segs * subdiv + 1);
+    for i in 0..segs {
+        let p0 = get(i as isize - 1);
+        let p1 = get(i as isize);
+        let p2 = get(i as isize + 1);
+        let p3 = get(i as isize + 2);
+        for s in 0..subdiv {
+            let t = s as f32 / subdiv as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let eval = |a: f32, b: f32, c: f32, d: f32| {
+                0.5 * ((2.0 * b) + (-a + c) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (-a + 3.0 * b - 3.0 * c + d) * t3)
+            };
+            out.push(v3(
+                eval(p0.x, p1.x, p2.x, p3.x),
+                eval(p0.y, p1.y, p2.y, p3.y),
+                eval(p0.z, p1.z, p2.z, p3.z),
+            ));
+        }
+    }
+    out.push(*pts.last().unwrap());
     out
 }

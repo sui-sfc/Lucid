@@ -6,7 +6,7 @@ mod mock;
 use lucid_core::lyrics::lexicon::{Action, Emotion, Person};
 use lucid_core::lyrics::llm::{LlmClient, LlmConfig};
 use lucid_core::lyrics::{self, LyricsSource, lrc};
-use lucid_core::sketch::{Motion, Prim};
+use lucid_core::sketch::{Motion, Prim, Symmetry};
 use serde_json::json;
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -24,7 +24,9 @@ fn enrich_with_mock_server() {
                          "wire": [{ "shape": "heart", "x": 0, "y": 0.1, "size": 0.6, "count": 1, "motion": "scatter" },
                                   { "shape": "moon", "x": 0.7, "y": 0.6, "size": 0.25, "count": 1, "motion": "none" }] },
             "君と二人": { "emotion": "love", "intensity": 0.6, "person": "us", "actions": ["connect"], "imagery": [],
-                         "wire": [{ "shape": "sphere", "x": -0.4, "y": 0, "size": 0.3, "count": 1, "motion": "orbit" }] }
+                         "wire": [{ "shape": "custom", "label": "wings", "symmetry": "mirror_x", "smooth": true,
+                                    "paths": [[[0.1, 0.0], [0.5, 0.6], [0.9, 0.8], [0.5, -0.2]]],
+                                    "x": 0, "y": 0.1, "size": 0.7, "count": 1, "motion": "sway" }] }
         }));
         for s in listener.incoming().flatten() {
             if c2.fetch_add(1, Ordering::SeqCst) > 100 {
@@ -63,7 +65,11 @@ fn enrich_with_mock_server() {
     // 「硝子」は辞書で強調済みでなくても、LLM の情景の語として強調される
     assert!(l1.highlights.iter().any(|h| &l1.text[h.start..h.end] == "硝子"), "{:?}", l1.highlights);
 
+    // 自由図形 (wings / mirror_x / smooth) がそのまま絵コンテに載る
     assert_eq!(an.lines[0].person, Some(Person::Us));
+    assert_eq!(an.lines[0].sketch[0].shape, Prim::Custom);
+    assert_eq!(an.lines[0].sketch[0].display_name(), "wings");
+    assert_eq!(an.lines[0].sketch[0].custom.as_ref().unwrap().symmetry, Symmetry::MirrorX);
     assert_eq!(an.lines[2].sketch, an.lines[0].sketch, "繰り返しの行は同じ絵コンテ");
     assert_eq!(an.lines[3].sketch[0].shape, Prim::Sphere, "表に無い行は偽サーバーの既定の答え");
 

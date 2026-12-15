@@ -855,7 +855,11 @@ fn hud(
                 let shape = if w.sketch.is_empty() {
                     format!("{:?}", w.shape)
                 } else {
-                    let parts: Vec<String> = w.sketch.iter().map(|p| if p.count > 1 { format!("{}×{}", p.shape.name(), p.count) } else { p.shape.name().into() }).collect();
+                    let parts: Vec<String> = w
+                        .sketch
+                        .iter()
+                        .map(|p| if p.count > 1 { format!("{}×{}", p.display_name(), p.count) } else { p.display_name().into() })
+                        .collect();
                     format!("SKETCH[{}]", parts.join("+"))
                 };
                 format!("\nWIRE // {shape} · {}{acts}{person}", w.emotion.label_ja())

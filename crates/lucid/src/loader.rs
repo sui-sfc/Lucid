@@ -68,7 +68,7 @@ fn refine(path: &Path, mut score: VisualScore, cfg: &LlmConfig, generation: &Ato
         Err(_) if cfg.endpoint.is_none() => return status("LLM サーバーなし: 辞書で解析しています".into()),
         Err(e) => return status(e),
     };
-    let used = client.enrich(&mut an, cfg.batch, |done, total| {
+    let used = client.enrich_with_music(&mut an, Some(&score.music), cfg.batch, |done, total| {
         status(format!("LLM ({}) で歌詞を解析中… {done}/{total} 行", client.model));
         generation.load(Ordering::SeqCst) == my_gen
     });

@@ -66,7 +66,7 @@ pub fn build(
         && !an.lines.is_empty() {
             match lyrics::llm::LlmClient::connect(cfg) {
                 Ok(client) => {
-                    client.enrich(an, cfg.batch, |done, total| {
+                    client.enrich_with_music(an, Some(&features), cfg.batch, |done, total| {
                         progress(Progress::Llm(done, total));
                         true
                     });

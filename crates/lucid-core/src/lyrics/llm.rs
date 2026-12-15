@@ -13,7 +13,8 @@
 
 use super::lexicon::{self, Action, Emotion, Person, Tag};
 use super::{EventKind, Highlight, HighlightKind, LineEvent, LyricsAnalysis, word_time};
-use crate::sketch::{Motion, Prim, WirePrim};
+use crate::score::{MusicFeatures, SectionKind};
+use crate::sketch::{CustomGeom, Motion, Prim, Symmetry, WirePrim};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -166,7 +167,18 @@ impl LlmClient {
 
     /// 行のテキストをまとめて解析する。`progress(済, 全体)` が false を返したら途中でやめる。
     /// 戻り値は `lines` と同じ並びで、解析できなかった行は None。
-    pub fn analyze_lines(&self, lines: &[String], batch: usize, mut progress: impl FnMut(usize, usize) -> bool) -> Vec<Option<LlmLine>> {
+    pub fn analyze_lines(&self, lines: &[String], batch: usize, progress: impl FnMut(usize, usize) -> bool) -> Vec<Option<LlmLine>> {
+        self.analyze_lines_with_context(lines, None, batch, progress)
+    }
+
+    /// 音楽解析コンテキスト付きで行のテキストをまとめて解析する。
+    pub fn analyze_lines_with_context(
+        &self,
+        lines: &[String],
+        music_ctx: Option<&MusicContext>,
+        batch: usize,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Vec<Option<LlmLine>> {
         // 同じ歌詞 (サビの繰り返し) は 1 回だけ聞く
         let mut uniq: Vec<usize> = Vec::new();
         let mut first: HashMap<String, usize> = HashMap::new();
@@ -180,7 +192,7 @@ impl LlmClient {
                 })
             })
             .collect();
-        let system = system_prompt(lines);
+        let system = system_prompt(lines, music_ctx);
         let schema = schema();
         let mut got: Vec<Option<LlmLine>> = vec![None; uniq.len()];
         let batch = batch.clamp(1, 24);
@@ -190,7 +202,7 @@ impl LlmClient {
             if !progress(bi * batch, total) {
                 break;
             }
-            let user = user_prompt(chunk, lines);
+            let user = user_prompt(chunk, lines, music_ctx);
             // 失敗したら 1 回だけやり直す。2 回続けて失敗したら、その行は辞書の結果のまま
             let mut parsed = None;
             for _ in 0..2 {
@@ -226,14 +238,85 @@ impl LlmClient {
     }
 }
 
+/// LLM プロンプトへ渡す音楽解析の要約コンテキスト。
+#[derive(Debug, Clone, Default)]
+pub struct MusicContext {
+    pub summary: String,
+    pub line_hints: Vec<String>,
+}
+
+impl MusicContext {
+    /// `MusicFeatures` と歌詞行の開始時刻から、LLM 向けの簡潔な音楽コンテキストを組み立てる。
+    pub fn from_analysis(music: &MusicFeatures, an: &LyricsAnalysis) -> Self {
+        let mut parts = vec![format!("{:.0} BPM ({}/4)", music.bpm, music.beats_per_bar.max(1)), music.key.name()];
+        if !music.summary.progressions.is_empty() {
+            parts.push(format!("進行: {}", music.summary.progressions.join("/")));
+        }
+        parts.push(format!(
+            "打撃感 {:.2} · ダイナミクス {:.2} · 歪み感 {:.2}",
+            music.summary.percussiveness, music.summary.dynamic_range, music.summary.noisiness
+        ));
+        if !music.modulations.is_empty() {
+            parts.push(format!("転調 {}回", music.modulations.len()));
+        }
+        let summary = parts.join(" / ");
+
+        let line_hints = an
+            .lines
+            .iter()
+            .map(|l| {
+                let t = l.start;
+                let sec = music.sections.iter().find(|s| t >= s.start && t < s.end).or_else(|| music.sections.last());
+                let sec_name = sec.map(|s| match s.kind {
+                    SectionKind::Intro => "Intro",
+                    SectionKind::Verse => "Verse",
+                    SectionKind::Build => "BuildUp",
+                    SectionKind::Climax => "Chorus",
+                    SectionKind::Break => "Break",
+                    SectionKind::Outro => "Outro",
+                });
+                let energy = music.envelope.sample(&music.envelope.energy, t);
+                let chord = music.chords.iter().find(|c| t >= c.start && t < c.end).map(|c| c.name());
+                let modulated = music.modulations.iter().any(|m| (m.t - t).abs() <= 4.0);
+                let mut tags = Vec::new();
+                if let Some(sn) = sec_name {
+                    tags.push(sn.to_string());
+                }
+                tags.push(format!("E={energy:.2}"));
+                if let Some(ch) = chord {
+                    tags.push(ch);
+                }
+                if modulated {
+                    tags.push("転調!".into());
+                }
+                tags.join(" ")
+            })
+            .collect();
+
+        Self { summary, line_hints }
+    }
+}
+
 impl LlmClient {
     /// 解析済みの歌詞に LLM の結果を重ねる。戻り値は LLM の結果を使えた行の数。
     pub fn enrich(&self, an: &mut LyricsAnalysis, batch: usize, progress: impl FnMut(usize, usize) -> bool) -> usize {
+        self.enrich_with_music(an, None, batch, progress)
+    }
+
+    /// 音楽解析結果 (`MusicFeatures`) も LLM に共有したうえで、歌詞と自由図形絵コンテを生成する。
+    pub fn enrich_with_music(
+        &self,
+        an: &mut LyricsAnalysis,
+        music: Option<&MusicFeatures>,
+        batch: usize,
+        progress: impl FnMut(usize, usize) -> bool,
+    ) -> usize {
         if an.lines.is_empty() {
             return 0;
         }
         let texts: Vec<String> = an.lines.iter().map(|l| l.text.clone()).collect();
-        let results = self.analyze_lines(&texts, batch, progress);
+        let ctx = music.map(|m| MusicContext::from_analysis(m, an));
+        let results = self.analyze_lines_with_context(&texts, ctx.as_ref(), batch, progress);
         merge(an, &results, &self.id())
     }
 }
@@ -296,20 +379,36 @@ const ACTIONS: [(&str, Action); 13] = [
 ];
 const PERSONS: [&str; 4] = ["none", "me", "you", "us"];
 
-fn system_prompt(lines: &[String]) -> String {
-    let numbered: Vec<String> = lines.iter().enumerate().map(|(i, l)| format!("[{i}] {l}")).collect();
+fn format_line_with_hint(i: usize, line: &str, music_ctx: Option<&MusicContext>) -> String {
+    match music_ctx.and_then(|c| c.line_hints.get(i)).filter(|h| !h.is_empty()) {
+        Some(hint) => format!("[{i}] ({hint}) {line}"),
+        None => format!("[{i}] {line}"),
+    }
+}
+
+fn system_prompt(lines: &[String], music_ctx: Option<&MusicContext>) -> String {
+    let numbered: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format_line_with_hint(i, l, music_ctx))
+        .collect();
+    let music_block = match music_ctx {
+        Some(c) if !c.summary.is_empty() => format!("\n音楽解析結果: {}\n", c.summary),
+        _ => String::new(),
+    };
     let names = |v: &[&str]| v.join("|");
     let prims: Vec<&str> = Prim::ALL.iter().map(|p| p.name()).collect();
     let motions: Vec<&str> = Motion::ALL.iter().map(|m| m.name()).collect();
+    let syms: Vec<&str> = Symmetry::ALL.iter().map(|s| s.name()).collect();
     let emotions: Vec<&str> = EMOTIONS.iter().map(|e| e.0).collect();
     let actions: Vec<&str> = ACTIONS.iter().map(|e| e.0).collect();
     format!(
-        r#"あなたは歌詞を読み、ミュージックビデオ用のシンプルな線画 (ワイヤーフレーム) の絵コンテを作るアシスタントです。
-比喩・否定・文脈も考えて、各行の気持ちと情景を読み取ってください。出力は JSON だけにします。
+        r#"あなたは歌詞と音楽解析結果 (テンポ・キー・区間・エネルギー・コード・転調) を読み、ミュージックビデオ用の洗練された 3D ワイヤーフレームの絵コンテを作るアシスタントです。
+比喩・否定・文脈・曲の盛り上がりも考えて、各行の気持ちと情景を読み取ってください。出力は JSON だけにします。
 
 各行について次を決めます:
 - emotion: {emotions} のどれか
-- intensity: 0〜1 (その行の激しさ・高まり)
+- intensity: 0〜1 (その行の激しさ・高まり。Chorus / 転調 / 高エネルギー区間では高めに)
 - person: {persons} (行の主語や相手。「僕」= me、「君」= you、「僕ら」や二人 = us)
 - actions: {actions} から 0〜3 個 (歌詞に表れている動きだけ)
 - imagery: 行に出てくる情景の語を、歌詞の文字列からそのまま抜き出す (0〜3 個)
@@ -317,13 +416,29 @@ fn system_prompt(lines: &[String]) -> String {
   - shape: {prims}
   - x, y: 画面上の位置 (-1〜1。y は上が正。歌詞の文字が画面下に出るので y は -0.5 以上にする)
   - size: 0.1〜1
-  - count: 1〜12 (雨粒・星・花びらのように同じ部品を散らすとき)
+  - count: 1〜12 (雨粒・星・花びらのように同じ部品を散らすとき。custom では通常 1)
   - motion: {motions}
-  主役の部品を先に、背景の部品を後に並べる。情景が無い行は気持ちを形にする (例: 孤独 = 小さな sphere を 1 つ、怒り = rays)。
+  - ★自由図形 (`shape: "custom"`): 既製部品に無い具体的なモチーフ (傘・翼・蝶・砂時計・鍵・鳥居・王冠・音符・十字架・魔法陣・ギター・電車・ヘッドホン・紙飛行機など) や、曲の雰囲気・サビ・転調に合わせた独自の象徴図形を描きたいときは、積極的に `shape: "custom"` にして次を追加する:
+    - label: 描いたモチーフの短い英名 (例: "umbrella", "wings", "hourglass")
+    - symmetry: {syms}
+      - mirror_x: 片側だけ書けば左右対称に展開 (翼・蝶・鳥居・王冠・仮面・ヘッドホンに最適)
+      - lathe: 輪郭の片側だけ書けば Y 軸回転体の 3D 立体になる (砂時計・杯・ランタン・タワー・ロケットに最適)
+      - radial: 1 パーツだけ書けば 6 回放射対称に展開 (魔法陣・観覧車・花火・結晶に最適)
+      - extrude: 2D の輪郭に前後の奥行き厚みを自動追加 (傘・鍵・十字架・ギター・音符・電車・紙飛行機に最適)
+      - none: 折れ線をそのまま描く
+    - smooth: true で滑らかな曲線補間、false で直線ポリゴン
+    - paths: ストローク配列 `[[[x,y], [x,y], ...], ...]` (座標は -1〜1、3D なら `[x,y,z]` も可。1〜6 本・各 3〜10 点程度でシンプルに輪郭を描く)
+  主役の部品を先に、背景の部品を後に並べる。既製部品と custom は自由に混ぜてよい。
 
-例: 「夜空に星が降る 君の手を握る」 →
-{{"i":0,"emotion":"love","intensity":0.6,"person":"us","actions":["fall","connect"],"imagery":["夜空","星"],"wire":[{{"shape":"sparkles","x":0,"y":0.5,"size":0.9,"count":10,"motion":"fall"}},{{"shape":"heart","x":0,"y":0,"size":0.45,"count":1,"motion":"pulse"}},{{"shape":"mountain","x":0,"y":-0.4,"size":1,"count":1,"motion":"none"}}]}}
+例1 (既製部品): 「夜空に星が降る 君の手を握る」 →
+{{"i":0,"emotion":"love","intensity":0.6,"person":"us","actions":["fall","connect"],"imagery":["夜空","星"],"wire":[{{"shape":"sparkles","x":0,"y":0.5,"size":0.9,"count":10,"motion":"fall"}},{{"shape":"heart","x":0,"y":0,"size":0.45,"count":1,"motion":"pulse"}}]}}
 
+例2 (自由図形 custom + 既製部品): 「赤い傘をさして雨の中を歩く」 →
+{{"i":1,"emotion":"sadness","intensity":0.5,"person":"me","actions":["fall"],"imagery":["傘","雨"],"wire":[{{"shape":"custom","label":"umbrella","symmetry":"extrude","smooth":true,"paths":[[[-0.85,0.1],[-0.55,0.65],[0,0.85],[0.55,0.65],[0.85,0.1]],[[0,0.85],[0,-0.75],[0.16,-0.9],[0.3,-0.75]]],"x":0,"y":0.05,"size":0.65,"count":1,"motion":"sway"}},{{"shape":"rain","x":0,"y":0.4,"size":0.9,"count":8,"motion":"fall"}}]}}
+
+例3 (自由図形 mirror_x): 「天使の翼で夜空へ飛び立つ」 →
+{{"i":2,"emotion":"hope","intensity":0.8,"person":"me","actions":["fly","rise"],"imagery":["翼","夜空"],"wire":[{{"shape":"custom","label":"wings","symmetry":"mirror_x","smooth":true,"paths":[[[0.08,0.0],[0.38,0.55],[0.92,0.82],[0.78,0.22],[0.52,-0.15],[0.12,-0.22]],[[0.15,0.1],[0.55,0.42],[0.80,0.52]]],"x":0,"y":0.12,"size":0.78,"count":1,"motion":"sway"}},{{"shape":"sparkles","x":0,"y":0.35,"size":0.9,"count":8,"motion":"rise"}}]}}
+{music_block}
 歌詞全体:
 {lyrics}"#,
         emotions = names(&emotions),
@@ -331,12 +446,14 @@ fn system_prompt(lines: &[String]) -> String {
         actions = names(&actions),
         prims = names(&prims),
         motions = names(&motions),
+        syms = names(&syms),
+        music_block = music_block,
         lyrics = numbered.join("\n"),
     )
 }
 
-fn user_prompt(chunk: &[usize], lines: &[String]) -> String {
-    let list: Vec<String> = chunk.iter().map(|&i| format!("[{i}] {}", lines[i])).collect();
+fn user_prompt(chunk: &[usize], lines: &[String], music_ctx: Option<&MusicContext>) -> String {
+    let list: Vec<String> = chunk.iter().map(|&i| format_line_with_hint(i, &lines[i], music_ctx)).collect();
     format!("次の {} 行を解析して {{\"lines\":[{{\"i\":行番号, ...}}, ...]}} の形で返してください。\n{}", chunk.len(), list.join("\n"))
 }
 
@@ -346,6 +463,7 @@ fn schema() -> Value {
     let a: Vec<&str> = ACTIONS.iter().map(|e| e.0).collect();
     let p: Vec<&str> = Prim::ALL.iter().map(|p| p.name()).collect();
     let m: Vec<&str> = Motion::ALL.iter().map(|m| m.name()).collect();
+    let s: Vec<&str> = Symmetry::ALL.iter().map(|s| s.name()).collect();
     json!({
         "type": "object",
         "properties": {
@@ -370,7 +488,20 @@ fn schema() -> Value {
                                     "y": { "type": "number" },
                                     "size": { "type": "number" },
                                     "count": { "type": "integer" },
-                                    "motion": { "type": "string", "enum": m }
+                                    "motion": { "type": "string", "enum": m },
+                                    "label": { "type": "string" },
+                                    "symmetry": { "type": "string", "enum": s },
+                                    "smooth": { "type": "boolean" },
+                                    "paths": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "array",
+                                                "items": { "type": "number" }
+                                            }
+                                        }
+                                    }
                                 },
                                 "required": ["shape", "x", "y", "size", "count", "motion"]
                             }
@@ -427,6 +558,55 @@ fn num(v: &Value) -> Option<f32> {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).map(|x| x as f32)
 }
 
+fn parse_point(v: &Value) -> Option<[f32; 3]> {
+    if let Some(a) = v.as_array() {
+        let x = num(a.first()?)?;
+        let y = num(a.get(1)?)?;
+        let z = a.get(2).and_then(num).unwrap_or(0.0);
+        return Some([x, y, z]);
+    }
+    if v.is_object() {
+        let x = num(&v["x"])?;
+        let y = num(&v["y"])?;
+        let z = num(&v["z"]).unwrap_or(0.0);
+        return Some([x, y, z]);
+    }
+    None
+}
+
+fn parse_custom_geom(p: &Value, fallback_label: &str) -> Option<CustomGeom> {
+    let raw_paths = p["paths"].as_array().or_else(|| p["points"].as_array())?;
+    let mut paths: Vec<Vec<[f32; 3]>> = Vec::new();
+    // paths が `[[x,y], ...]` (単一ストローク) か `[[[x,y], ...], ...]` (複数ストローク) の両方を受け付ける
+    if raw_paths.first().and_then(parse_point).is_some() {
+        let pts: Vec<[f32; 3]> = raw_paths.iter().filter_map(parse_point).collect();
+        if pts.len() >= 2 {
+            paths.push(pts);
+        }
+    } else {
+        for st in raw_paths {
+            if let Some(arr) = st.as_array() {
+                let pts: Vec<[f32; 3]> = arr.iter().filter_map(parse_point).collect();
+                if pts.len() >= 2 {
+                    paths.push(pts);
+                }
+            }
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    let label = p["label"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_label)
+        .to_string();
+    let symmetry = p["symmetry"].as_str().and_then(Symmetry::parse).unwrap_or_default();
+    let smooth = p["smooth"].as_bool().unwrap_or(false);
+    CustomGeom { label, symmetry, smooth, paths }.sanitized()
+}
+
 fn parse_line(v: &Value) -> Option<LlmLine> {
     if !v.is_object() {
         return None;
@@ -458,7 +638,20 @@ fn parse_line(v: &Value) -> Option<LlmLine> {
         .map(|a| {
             a.iter()
                 .filter_map(|p| {
-                    let shape = Prim::parse(p["shape"].as_str()?)?;
+                    let raw_shape = p["shape"].as_str()?;
+                    let parsed = Prim::parse(raw_shape);
+                    let (shape, custom) = match parsed {
+                        Some(Prim::Custom) => {
+                            let cg = parse_custom_geom(p, "custom")?;
+                            (Prim::Custom, Some(cg))
+                        }
+                        Some(known) => (known, None),
+                        // 既製名に無い単語でも `paths` が添えられていれば自由図形として救済する
+                        None => {
+                            let cg = parse_custom_geom(p, raw_shape)?;
+                            (Prim::Custom, Some(cg))
+                        }
+                    };
                     Some(
                         WirePrim {
                             shape,
@@ -467,6 +660,7 @@ fn parse_line(v: &Value) -> Option<LlmLine> {
                             size: num(&p["size"]).unwrap_or(0.5),
                             count: num(&p["count"]).map(|c| c.round().clamp(1.0, 12.0) as u8).unwrap_or(1),
                             motion: p["motion"].as_str().and_then(Motion::parse).unwrap_or_default(),
+                            custom,
                         }
                         .clamped(),
                     )
@@ -569,11 +763,43 @@ mod tests {
         assert_eq!(l.intensity, Some(1.0));
         assert_eq!(l.actions, vec![Action::Dance]);
         assert_eq!(l.wire.len(), 1);
-        let w = l.wire[0];
+        let w = &l.wire[0];
         assert_eq!((w.shape, w.x, w.size, w.count, w.motion), (Prim::Ring, 1.0, 1.0, 12, Motion::Rotate));
         assert!(r[1].is_none(), "中身の無い行は None");
 
         assert!(parse_response("ごめんなさい、分かりません", &[0]).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn parses_custom_freeform_shapes_and_salvages_unknown_with_paths() {
+        let resp = r#"{"lines":[
+            {"i":0,"emotion":"hope","intensity":0.8,"person":"me","actions":["fly"],"imagery":["翼"],
+             "wire":[
+               {"shape":"custom","label":"wings","symmetry":"mirror_x","smooth":true,
+                "paths":[[[0.1,0.0],[0.5,0.6],[0.9,0.8],[0.6,-0.2]]],
+                "x":0,"y":0.1,"size":0.75,"count":1,"motion":"sway"},
+               {"shape":"umbrella","symmetry":"extrude","smooth":true,
+                "paths":[[[-0.8,0.1],[0.0,0.8],[0.8,0.1]],[[0.0,0.8],[0.0,-0.8]]],
+                "x":0.2,"y":0.0,"size":0.5,"count":1,"motion":"none"},
+               {"shape":"custom","label":"empty","paths":[],"x":0,"y":0,"size":0.5,"count":1,"motion":"none"}
+             ]}
+        ]}"#;
+        let r = parse_response(resp, &[0]);
+        let l = r[0].as_ref().unwrap();
+        // 空の custom は安全に除外され、有効な 2 つ (wings と umbrella 救済) が残る
+        assert_eq!(l.wire.len(), 2);
+        assert_eq!(l.wire[0].shape, Prim::Custom);
+        assert_eq!(l.wire[0].display_name(), "wings");
+        let cg0 = l.wire[0].custom.as_ref().unwrap();
+        assert_eq!(cg0.symmetry, Symmetry::MirrorX);
+        assert!(cg0.smooth);
+        assert_eq!(cg0.paths[0].len(), 4);
+
+        // 未知の shape 名 "umbrella" でも paths があれば Custom として救済される
+        assert_eq!(l.wire[1].shape, Prim::Custom);
+        assert_eq!(l.wire[1].display_name(), "umbrella");
+        assert_eq!(l.wire[1].custom.as_ref().unwrap().symmetry, Symmetry::Extrude);
+        assert_eq!(l.wire[1].custom.as_ref().unwrap().paths.len(), 2);
     }
 
     #[test]
@@ -582,5 +808,19 @@ mod tests {
         assert_eq!(pick_model(&ms(&["nomic-embed-text", "llama3.2:3b", "qwen2.5:7b"])).as_deref(), Some("qwen2.5:7b"));
         assert_eq!(pick_model(&ms(&["nomic-embed-text"])), None);
         assert_eq!(pick_model(&ms(&["my-model"])).as_deref(), Some("my-model"));
+    }
+
+    #[test]
+    fn music_context_embeds_analysis_into_prompts() {
+        let lines = vec!["赤い傘をさして雨の中".to_string(), "天使の翼で飛び立つ".to_string()];
+        let ctx = MusicContext {
+            summary: "156 BPM (4/4) / A minor / 進行: 王道進行".into(),
+            line_hints: vec!["Verse E=0.35 Dm7".into(), "Chorus E=0.92 Am7 転調!".into()],
+        };
+        let sys = system_prompt(&lines, Some(&ctx));
+        assert!(sys.contains("音楽解析結果: 156 BPM (4/4) / A minor / 進行: 王道進行"));
+        assert!(sys.contains("[1] (Chorus E=0.92 Am7 転調!) 天使の翼で飛び立つ"));
+        let usr = user_prompt(&[1], &lines, Some(&ctx));
+        assert!(usr.contains("[1] (Chorus E=0.92 Am7 転調!) 天使の翼で飛び立つ"));
     }
 }
