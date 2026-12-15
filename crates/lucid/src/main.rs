@@ -61,6 +61,8 @@ struct App {
     offline: bool,
     llm_enabled: bool,
     llm_override: LlmConfig,
+    /// 画面で書き換えた LLM の設定欄 (保存するのはここに印の付いた欄だけ)
+    llm_changed: config::LlmChanged,
     /// 開いた曲の番号 (裏の LLM 解析を古い曲のまま続けないため)
     generation: Arc<AtomicU64>,
     /// フォルダスキャンの世代番号
@@ -520,9 +522,18 @@ impl App {
         let trimmed = raw.trim().to_string();
         let val = (!trimmed.is_empty()).then_some(trimmed);
         match field {
-            LlmField::Endpoint => self.llm_override.endpoint = val,
-            LlmField::Model => self.llm_override.model = val,
-            LlmField::ApiKey => self.llm_override.api_key = val,
+            LlmField::Endpoint => {
+                self.llm_override.endpoint = val;
+                self.llm_changed.endpoint = true;
+            }
+            LlmField::Model => {
+                self.llm_override.model = val;
+                self.llm_changed.model = true;
+            }
+            LlmField::ApiKey => {
+                self.llm_override.api_key = val;
+                self.llm_changed.api_key = true;
+            }
         }
     }
 
@@ -537,7 +548,7 @@ impl App {
     fn persist_llm_settings(&mut self) {
         self.llm_override.enabled = self.llm_enabled;
         self.cfg.llm = self.llm_override.clone();
-        config::save_llm(&self.llm_override);
+        config::save_llm(&self.llm_override, self.llm_changed);
     }
 
     fn paste_into_llm_field(&mut self, field: LlmField) {
@@ -1344,6 +1355,7 @@ fn main() -> anyhow::Result<()> {
         offline,
         llm_enabled,
         llm_override,
+        llm_changed: config::LlmChanged::default(),
         generation: Arc::new(AtomicU64::new(0)),
         scan_gen: Arc::new(AtomicU64::new(0)),
         llm_status: None,

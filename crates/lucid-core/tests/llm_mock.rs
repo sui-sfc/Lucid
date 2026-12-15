@@ -193,3 +193,11 @@ fn openai_compat_bearer_auth_and_qwen3_think_tags() {
     let client2 = LlmClient::connect(&direct_cfg).expect("/models が 404 でもモデル指定なら直接接続できるはず");
     assert_eq!(client2.model, "qwen3-32b");
 }
+
+#[test]
+fn api_key_is_never_sent_over_plain_http_to_remote_hosts() {
+    let cfg = LlmConfig { endpoint: Some("http://example.com:8000/v1".into()), api_key: Some("sk-secret".into()), ..Default::default() };
+    let err = LlmClient::connect(&cfg).err().expect("http の外部ホストにキーは送らない");
+    assert!(err.contains("https://"), "{err}");
+    assert!(!err.contains("sk-secret"), "エラー文にキーを含めない: {err}");
+}

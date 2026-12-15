@@ -277,6 +277,10 @@ impl LlmClient {
             Some(e) => {
                 let (base, apis) = parse_endpoint(e, api_key.is_some());
                 let local = is_local_url(&base);
+                // 暗号化されない http:// で外部のサーバーに API キーを送ると、途中の経路で盗み見られる
+                if api_key.is_some() && !local && base.to_ascii_lowercase().starts_with("http://") {
+                    return Err(format!("API キーを暗号化されない http:// で送ることはできません。https:// の URL を使ってください ({base})"));
+                }
                 vec![(base, apis, local)]
             }
             None => DEFAULT_ENDPOINTS.iter().map(|(u, a)| (u.to_string(), vec![*a], true)).collect(),
