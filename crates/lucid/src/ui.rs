@@ -24,6 +24,13 @@ pub enum ViewMode {
     Config,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmField {
+    Endpoint,
+    Model,
+    ApiKey,
+}
+
 #[derive(Debug, Clone)]
 pub enum UiAction {
     SwitchView(ViewMode),
@@ -50,6 +57,10 @@ pub enum UiAction {
     ToggleShuffle,
     ToggleAutoNext,
     ToggleLlm,
+    FocusLlmField(Option<LlmField>),
+    PasteLlmField(LlmField),
+    ClearLlmField(LlmField),
+    TestLlmConnection,
     ToggleOffline,
     Reanalyze,
     FocusSearch(bool),
@@ -96,8 +107,10 @@ pub struct UiContext<'a> {
     pub shuffle: bool,
     pub auto_next: bool,
     pub llm_enabled: bool,
-    pub llm_model_label: &'a str,
-    pub llm_endpoint_label: &'a str,
+    pub llm_endpoint_raw: &'a str,
+    pub llm_model_raw: &'a str,
+    pub llm_api_key_display: &'a str,
+    pub llm_test_status: Option<&'a str>,
     pub llm_status: Option<&'a str>,
     pub offline: bool,
     pub library_folder: Option<&'a Path>,
@@ -207,6 +220,7 @@ pub struct UiState {
     pub mouse_down: bool,
     pub search: String,
     pub search_focused: bool,
+    pub llm_focus: Option<LlmField>,
     pub scroll: f32,
     pub target_scroll: f32,
     max_scroll: f32,
@@ -235,6 +249,7 @@ impl UiState {
             mouse_down: false,
             search: String::new(),
             search_focused: false,
+            llm_focus: None,
             scroll: 0.0,
             target_scroll: 0.0,
             max_scroll: 0.0,
@@ -261,6 +276,9 @@ impl UiState {
         self.view = v;
         if v != ViewMode::Deck {
             self.search_focused = false;
+        }
+        if v != ViewMode::Config {
+            self.llm_focus = None;
         }
         if v == ViewMode::Stage {
             self.last_mouse_move = Instant::now();
@@ -311,12 +329,16 @@ impl UiState {
         let (mx, my) = self.cursor;
         // 後から積んだ要素 (前面) を優先してヒットテスト
         let mut matched_search = false;
+        let mut matched_llm_field = false;
         for h in self.hits.iter().rev() {
             if pt_in(mx, my, h.rect) && pt_in_bounds(mx, my, h.clip) {
                 match &h.kind {
                     HitKind::Action(a) => {
                         if matches!(a, UiAction::FocusSearch(true)) {
                             matched_search = true;
+                        }
+                        if matches!(a, UiAction::FocusLlmField(Some(_))) {
+                            matched_llm_field = true;
                         }
                         actions.push(a.clone());
                     }
@@ -347,6 +369,9 @@ impl UiState {
         }
         if !matched_search && self.search_focused {
             self.search_focused = false;
+        }
+        if !matched_llm_field && self.llm_focus.is_some() {
+            actions.push(UiAction::FocusLlmField(None));
         }
         actions
     }
@@ -1934,22 +1959,21 @@ impl UiState {
             });
         }
 
-        // === 04 // ANALYSIS & LOCAL LLM ===
-        self.draw_config_card(c4, "04 // ANALYSIS & LOCAL LLM", pal, clip, clip_i, rects, labels);
-        let mut y = c4[1] + 44.0;
+        // === 04 // ANALYSIS & AI / LLM ===
+        self.draw_config_card(c4, "04 // ANALYSIS & AI / LLM", pal, clip, clip_i, rects, labels);
+        let mut y = c4[1] + 40.0;
         let x0 = c4[0] + 18.0;
         let cw = c4[2] - 36.0;
 
-        self.config_row_label("LYRICS & AI ENRICHMENT", x0, y, cw, pal, clip_i, labels);
         let hw = (cw - 10.0) * 0.5;
-        let r_llm = [x0, y + 18.0, hw, 32.0];
-        let r_net = [x0 + hw + 10.0, y + 18.0, hw, 32.0];
+        let r_llm = [x0, y, hw, 28.0];
+        let r_net = [x0 + hw + 10.0, y, hw, 28.0];
         self.push_button(
             r_llm,
             clip,
             clip_i,
-            if ctx.llm_enabled { "LOCAL LLM: ENABLED" } else { "LOCAL LLM: OFF" },
-            11.5,
+            if ctx.llm_enabled { "AI / LLM: ENABLED" } else { "AI / LLM: OFF" },
+            11.0,
             ctx.llm_enabled,
             self.hovered(r_llm, clip),
             1.0,
@@ -1964,7 +1988,7 @@ impl UiState {
             clip,
             clip_i,
             if ctx.offline { "LRCLIB NET: OFFLINE" } else { "LRCLIB NET: ONLINE" },
-            11.5,
+            11.0,
             !ctx.offline,
             self.hovered(r_net, clip),
             1.0,
@@ -1974,43 +1998,150 @@ impl UiState {
             rects,
             labels,
         );
-        y += 62.0;
+        y += 35.0;
 
-        let info_box = [x0, y, cw, 54.0];
-        rects.push(UiRect {
-            rect: info_box,
+        // 編集可能な URL / MODEL / API KEY 入力行 (クリックで編集、PASTE / Ctrl+V で貼付、× でクリア)
+        let blink = (ctx.time * 2.4).sin() > 0.0;
+        let fields: [(&str, LlmField, &str, &str); 3] = [
+            ("URL", LlmField::Endpoint, ctx.llm_endpoint_raw, "AUTO (Local) / https://.../v1"),
+            ("MODEL", LlmField::Model, ctx.llm_model_raw, "AUTO (qwen / gemma / llama)"),
+            ("KEY", LlmField::ApiKey, ctx.llm_api_key_display, "(NONE / Bearer or ENV)"),
+        ];
+        let lbl_w = 48.0;
+        let paste_w = 50.0;
+        let clr_w = 24.0;
+        let input_x = x0 + lbl_w + 4.0;
+        let input_w = (cw - lbl_w - 4.0 - paste_w - clr_w - 10.0).max(120.0);
+
+        for (tag, field, val, placeholder) in fields {
+            let focused = self.llm_focus == Some(field);
+            labels.push(UiLabel {
+                text: tag.into(),
+                x: x0,
+                y: y + 7.0,
+                width: lbl_w,
+                size: 10.5,
+                color: if focused { pal.primary_u8(255) } else { pal.text_dim },
+                bold: true,
+                align: UiAlign::Left,
+                clip: clip_i,
+            });
+            let box_r = [input_x, y, input_w, 26.0];
+            let hov = self.hovered(box_r, clip);
+            rects.push(UiRect {
+                rect: box_r,
+                clip,
+                fill: if focused {
+                    [0.04, 0.11, 0.20, 0.94]
+                } else if hov {
+                    [0.03, 0.07, 0.14, 0.86]
+                } else {
+                    [0.02, 0.04, 0.09, 0.80]
+                },
+                border: if focused {
+                    [pal.primary[0], pal.primary[1], pal.primary[2], 0.92]
+                } else {
+                    [pal.primary[0], pal.primary[1], pal.primary[2], if hov { 0.48 } else { 0.24 }]
+                },
+                params: [5.0, if focused { 1.4 } else { 1.0 }, if focused { 0.5 } else { 0.15 }, 0.0],
+            });
+            self.hits.push(HitBox {
+                rect: box_r,
+                clip,
+                kind: HitKind::Action(UiAction::FocusLlmField(Some(field))),
+            });
+
+            let is_empty = val.is_empty() || (field == LlmField::ApiKey && val == "(NONE)");
+            let disp = if focused {
+                let shown = if field == LlmField::ApiKey && val == "(NONE)" { "" } else { val };
+                let tail = truncate_head(shown, 34);
+                if blink { format!("{tail}|") } else { tail }
+            } else if is_empty {
+                placeholder.to_string()
+            } else {
+                truncate_px(val, (box_r[2] - 14.0).max(40.0), 11.0)
+            };
+            labels.push(UiLabel {
+                text: disp,
+                x: box_r[0] + 8.0,
+                y: box_r[1] + 6.0,
+                width: (box_r[2] - 14.0).max(40.0),
+                size: 11.0,
+                color: if focused || !is_empty { pal.text_hi } else { pal.text_dim },
+                bold: false,
+                align: UiAlign::Left,
+                clip: [
+                    box_r[0] as i32,
+                    box_r[1] as i32,
+                    (box_r[0] + box_r[2]) as i32,
+                    (box_r[1] + box_r[3]) as i32,
+                ],
+            });
+
+            let r_paste = [input_x + input_w + 5.0, y, paste_w, 26.0];
+            self.push_button(
+                r_paste,
+                clip,
+                clip_i,
+                "PASTE",
+                10.0,
+                false,
+                self.hovered(r_paste, clip),
+                1.0,
+                pal.primary,
+                pal,
+                UiAction::PasteLlmField(field),
+                rects,
+                labels,
+            );
+            let r_clr = [r_paste[0] + paste_w + 5.0, y, clr_w, 26.0];
+            self.push_button(
+                r_clr,
+                clip,
+                clip_i,
+                "×",
+                11.0,
+                false,
+                self.hovered(r_clr, clip),
+                0.9,
+                pal.secondary,
+                pal,
+                UiAction::ClearLlmField(field),
+                rects,
+                labels,
+            );
+            y += 32.0;
+        }
+
+        y += 4.0;
+        let test_w = (cw * 0.34).clamp(110.0, 170.0);
+        let r_test = [x0, y, test_w, 28.0];
+        let r_re = [x0 + test_w + 8.0, y, cw - test_w - 8.0, 28.0];
+        self.push_button(
+            r_test,
             clip,
-            fill: [0.02, 0.04, 0.09, 0.78],
-            border: [pal.primary[0], pal.primary[1], pal.primary[2], 0.25],
-            params: [6.0, 1.0, 0.2, 0.0],
-        });
-        labels.push(UiLabel {
-            text: format!(
-                "LLM ENDPOINT : {}\nLLM MODEL    : {}",
-                ctx.llm_endpoint_label, ctx.llm_model_label
-            ),
-            x: info_box[0] + 10.0,
-            y: info_box[1] + 9.0,
-            width: cw - 20.0,
-            size: 11.5,
-            color: pal.text_mid,
-            bold: false,
-            align: UiAlign::Left,
-            clip: clip_i,
-        });
-        y += 66.0;
-
-        let r_re = [x0, y, cw, 32.0];
+            clip_i,
+            "TEST API",
+            11.0,
+            false,
+            self.hovered(r_test, clip),
+            if ctx.llm_enabled { 1.0 } else { 0.45 },
+            pal.primary,
+            pal,
+            UiAction::TestLlmConnection,
+            rects,
+            labels,
+        );
         self.push_button(
             r_re,
             clip,
             clip_i,
             if ctx.current_path.is_some() {
-                "FORCE REANALYZE CURRENT TRACK (CLEAR CACHE)"
+                "FORCE REANALYZE CURRENT TRACK"
             } else {
-                "FORCE REANALYZE (NO TRACK LOADED)"
+                "FORCE REANALYZE (NO TRACK)"
             },
-            11.5,
+            11.0,
             false,
             ctx.current_path.is_some() && self.hovered(r_re, clip),
             if ctx.current_path.is_some() { 1.0 } else { 0.45 },
@@ -2020,6 +2151,29 @@ impl UiState {
             rects,
             labels,
         );
+        y += 34.0;
+
+        let status_line = ctx
+            .llm_test_status
+            .or(ctx.llm_status)
+            .unwrap_or("URL / MODEL / KEY はクリック編集 または PASTE / Ctrl+V で貼付・自動保存");
+        labels.push(UiLabel {
+            text: truncate_px(status_line, cw, 10.5),
+            x: x0,
+            y,
+            width: cw,
+            size: 10.5,
+            color: if ctx.llm_test_status.is_some_and(|s| s.starts_with("OK")) {
+                pal.primary_u8(245)
+            } else if ctx.llm_test_status.is_some_and(|s| s.starts_with("ERR")) {
+                pal.secondary_u8(245)
+            } else {
+                pal.text_dim
+            },
+            bold: ctx.llm_test_status.is_some(),
+            align: UiAlign::Left,
+            clip: clip_i,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2237,6 +2391,16 @@ fn truncate_px(s: &str, max_px: f32, font_size: f32) -> String {
         out.push(ch);
     }
     out
+}
+
+fn truncate_head(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let tail: String = chars[chars.len() - keep..].iter().collect();
+    format!("…{tail}")
 }
 
 fn mmss(t: f64) -> String {

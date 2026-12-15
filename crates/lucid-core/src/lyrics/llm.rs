@@ -21,15 +21,20 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 /// LLM の設定。アプリでは `%APPDATA%\Lucid\config.json` の `"llm"` に書く。
+/// ローカルサーバー (Ollama / LM Studio / llama.cpp) だけでなく、外部の OpenAI 互換 API
+/// (友人の Qwen サーバー・OpenAI・Gemini・OpenRouter・DashScope・Groq 等) や Anthropic API にも対応。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
     /// false なら LLM を使わない
     pub enabled: bool,
-    /// サーバーの URL (例 "http://localhost:11434")。空なら既定のポートを順に探す
+    /// サーバーまたは API の URL (例 "http://localhost:11434", "https://api.openai.com/v1")。空ならローカル既定ポートを順に探す
     pub endpoint: Option<String>,
-    /// モデル名 (例 "qwen2.5:7b")。空ならサーバーにあるモデルから選ぶ
+    /// モデル名 (例 "qwen2.5:7b", "qwen3:32b", "gpt-4o-mini")。空ならサーバーにあるモデルから選ぶ
     pub model: Option<String>,
+    /// 認証が必要な API 用のキー (Bearer / x-api-key)。空なら環境変数 (`LUCID_LLM_API_KEY` 等) も参照
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     /// 1 回の問い合わせの制限時間 (秒)
     pub timeout_secs: u64,
     /// 1 回の問い合わせで解析する行数
@@ -38,7 +43,69 @@ pub struct LlmConfig {
 
 impl Default for LlmConfig {
     fn default() -> Self {
-        Self { enabled: true, endpoint: None, model: None, timeout_secs: 180, batch: 8 }
+        Self { enabled: true, endpoint: None, model: None, api_key: None, timeout_secs: 180, batch: 8 }
+    }
+}
+
+impl LlmConfig {
+    /// 設定値または環境変数から有効な API キーを解決する。
+    pub fn resolved_api_key(&self) -> Option<String> {
+        if let Some(k) = self.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(k.to_string());
+        }
+        if let Ok(k) = std::env::var("LUCID_LLM_API_KEY") {
+            let k = k.trim();
+            if !k.is_empty() {
+                return Some(k.to_string());
+            }
+        }
+        let ep = self.endpoint.as_deref().unwrap_or("").to_ascii_lowercase();
+        let env_name = if ep.contains("openai.com") {
+            Some("OPENAI_API_KEY")
+        } else if ep.contains("googleapis.com") {
+            Some("GEMINI_API_KEY")
+        } else if ep.contains("anthropic.com") {
+            Some("ANTHROPIC_API_KEY")
+        } else if ep.contains("openrouter.ai") {
+            Some("OPENROUTER_API_KEY")
+        } else if ep.contains("dashscope") {
+            Some("DASHSCOPE_API_KEY")
+        } else if ep.contains("groq.com") {
+            Some("GROQ_API_KEY")
+        } else if ep.contains("deepseek.com") {
+            Some("DEEPSEEK_API_KEY")
+        } else {
+            None
+        };
+        env_name
+            .and_then(|n| std::env::var(n).ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// UI 表示用に API キーをマスクした文字列を返す (生のキーを画面に晒さない)。
+    pub fn masked_api_key(&self) -> String {
+        if let Some(k) = self.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return mask_secret(k);
+        }
+        if self.resolved_api_key().is_some() {
+            return "(ENV KEY)".into();
+        }
+        "(NONE)".into()
+    }
+}
+
+pub fn mask_secret(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() >= 10 {
+        let head: String = chars[..3].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}••••{tail}")
+    } else if chars.len() >= 4 {
+        let tail: String = chars[chars.len() - 2..].iter().collect();
+        format!("••••{tail}")
+    } else {
+        "••••".into()
     }
 }
 
@@ -46,15 +113,28 @@ impl Default for LlmConfig {
 pub enum Api {
     /// Ollama のネイティブ API (JSON スキーマで出力を縛れる)
     Ollama,
-    /// OpenAI 互換 API (LM Studio・llama.cpp server など)
+    /// OpenAI 互換 API (LM Studio・llama.cpp・vLLM・OpenAI・Gemini・OpenRouter・DashScope 等)
     OpenAi,
+    /// Anthropic Messages API (`x-api-key` + `/v1/messages`)
+    Anthropic,
 }
 
-/// 接続できた LLM サーバー。
+impl Api {
+    pub fn label(self) -> &'static str {
+        match self {
+            Api::Ollama => "Ollama",
+            Api::OpenAi => "OpenAI互換",
+            Api::Anthropic => "Anthropic",
+        }
+    }
+}
+
+/// 接続できた LLM サーバー / API クライアント。
 pub struct LlmClient {
     pub api: Api,
     pub base: String,
     pub model: String,
+    api_key: Option<String>,
     agent: ureq::Agent,
 }
 
@@ -73,38 +153,154 @@ pub struct LlmLine {
 const DEFAULT_ENDPOINTS: [(&str, Api); 3] =
     [("http://localhost:11434", Api::Ollama), ("http://localhost:1234", Api::OpenAi), ("http://localhost:8080", Api::OpenAi)];
 
-fn agent(connect: Duration, global: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
+fn is_local_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(b) = host_port.strip_prefix('[') {
+        b.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+}
+
+/// ユーザーが入力した URL (フルパス貼付も含む) を正規化し、試すべき API 候補を返す。
+pub fn parse_endpoint(raw: &str, has_key: bool) -> (String, Vec<Api>) {
+    let mut u = raw.trim().trim_end_matches('/').to_string();
+    let lower = u.to_ascii_lowercase();
+    if let Some(prefix) = lower.strip_suffix("/chat/completions") {
+        let base = u[..prefix.len()].trim_end_matches('/').to_string();
+        return (base, vec![Api::OpenAi]);
+    }
+    if let Some(prefix) = lower.strip_suffix("/api/chat") {
+        let base = u[..prefix.len()].trim_end_matches('/').to_string();
+        return (base, vec![Api::Ollama]);
+    }
+    if let Some(prefix) = lower.strip_suffix("/api/tags") {
+        let base = u[..prefix.len()].trim_end_matches('/').to_string();
+        return (base, vec![Api::Ollama]);
+    }
+    if let Some(prefix) = lower.strip_suffix("/messages") {
+        let base = u[..prefix.len()].trim_end_matches('/').to_string();
+        return (base, vec![Api::Anthropic]);
+    }
+    if lower.contains("anthropic.com") {
+        return (u, vec![Api::Anthropic]);
+    }
+    if lower.contains(":11434") {
+        return (u, vec![Api::Ollama, Api::OpenAi]);
+    }
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        u = format!("https://{u}");
+    }
+    let l2 = u.to_ascii_lowercase();
+    let looks_openai = has_key
+        || l2.ends_with("/v1")
+        || l2.ends_with("/openai")
+        || l2.contains("/v1beta")
+        || l2.contains("openai.com")
+        || l2.contains("openrouter.ai")
+        || l2.contains("googleapis.com")
+        || l2.contains("dashscope")
+        || l2.contains("groq.com")
+        || l2.contains("deepseek.com");
+    if looks_openai {
+        (u, vec![Api::OpenAi, Api::Ollama])
+    } else {
+        (u, vec![Api::Ollama, Api::OpenAi])
+    }
+}
+
+/// OpenAI 互換 API のベース URL に `chat/completions` や `models` を結合する。
+/// `/v1` や `/v1beta/openai` のようなバージョン付きパスは重複させずにそのまま活かす。
+pub fn openai_url(base: &str, leaf: &str) -> String {
+    let b = base.trim_end_matches('/');
+    let after_scheme = b
+        .strip_prefix("https://")
+        .or_else(|| b.strip_prefix("http://"))
+        .unwrap_or(b);
+    let path = after_scheme.split_once('/').map(|(_, p)| p).unwrap_or("");
+    let last_seg = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let has_version_or_compat = matches!(last_seg.as_str(), "v1" | "v2" | "v3" | "v4" | "v1beta" | "openai");
+    if has_version_or_compat {
+        format!("{b}/{leaf}")
+    } else {
+        format!("{b}/v1/{leaf}")
+    }
+}
+
+fn anthropic_url(base: &str, leaf: &str) -> String {
+    let b = base.trim_end_matches('/');
+    if b.to_ascii_lowercase().ends_with("/v1") {
+        format!("{b}/{leaf}")
+    } else {
+        format!("{b}/v1/{leaf}")
+    }
+}
+
+fn agent(connect: Duration, global: Duration, local: bool) -> ureq::Agent {
+    let mut b = ureq::Agent::config_builder()
         .timeout_connect(Some(connect))
         .timeout_global(Some(global))
+        .http_status_as_error(true);
+    if local {
         // ローカルのサーバーなので、環境変数のプロキシ設定は使わない
-        .proxy(None)
-        .http_status_as_error(true)
-        .build()
-        .into()
+        b = b.proxy(None);
+    }
+    b.build().into()
+}
+
+fn is_auth_error(err: &str) -> bool {
+    err.contains("401") || err.to_ascii_lowercase().contains("unauthorized")
+}
+
+fn is_network_error(err: &str) -> bool {
+    let l = err.to_ascii_lowercase();
+    l.contains("connect") || l.contains("dns") || l.contains("timed out") || l.contains("timeout") || l.contains("refused")
 }
 
 impl LlmClient {
-    /// 設定に従って LLM サーバーを探す。見つからなければ None (理由は Err で返す)。
+    /// 設定に従って LLM サーバーまたは外部 API に接続する。
     pub fn connect(cfg: &LlmConfig) -> Result<LlmClient, String> {
         if !cfg.enabled {
             return Err("LLM は設定で無効になっています".into());
         }
-        let probe = agent(Duration::from_millis(400), Duration::from_secs(3));
-        let candidates: Vec<(String, Option<Api>)> = match &cfg.endpoint {
-            Some(e) if !e.trim().is_empty() => vec![(e.trim().trim_end_matches('/').trim_end_matches("/v1").to_string(), None)],
-            _ => DEFAULT_ENDPOINTS.iter().map(|(u, a)| (u.to_string(), Some(*a))).collect(),
+        let api_key = cfg.resolved_api_key();
+        let explicit_endpoint = cfg.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let explicit_model = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        let candidates: Vec<(String, Vec<Api>, bool)> = match explicit_endpoint {
+            Some(e) => {
+                let (base, apis) = parse_endpoint(e, api_key.is_some());
+                let local = is_local_url(&base);
+                vec![(base, apis, local)]
+            }
+            None => DEFAULT_ENDPOINTS.iter().map(|(u, a)| (u.to_string(), vec![*a], true)).collect(),
         };
+
         let mut why = Vec::new();
-        for (base, hint) in candidates {
-            // API の種類が分からないときは両方試す
-            let apis: Vec<Api> = hint.map(|a| vec![a]).unwrap_or_else(|| vec![Api::Ollama, Api::OpenAi]);
-            for api in apis {
-                match list_models(&probe, &base, api) {
+        for (base, apis, local) in candidates {
+            let probe = if local {
+                agent(Duration::from_millis(500), Duration::from_secs(3), true)
+            } else {
+                agent(Duration::from_secs(5), Duration::from_secs(10), false)
+            };
+            let timeout = Duration::from_secs(cfg.timeout_secs.max(5));
+            let chat_connect = if local { Duration::from_secs(3) } else { Duration::from_secs(10) };
+
+            let mut auth_failed = false;
+            let mut network_failed = false;
+
+            for &api in &apis {
+                match list_models(&probe, &base, api, api_key.as_deref()) {
                     Ok(models) => {
-                        let model = match &cfg.model {
-                            Some(m) if !m.trim().is_empty() => m.trim().to_string(),
-                            _ => match pick_model(&models) {
+                        let model = match explicit_model {
+                            Some(m) => m.to_string(),
+                            None => match pick_model(&models) {
                                 Some(m) => m,
                                 None => {
                                     why.push(format!("{base}: モデルがありません"));
@@ -112,14 +308,52 @@ impl LlmClient {
                                 }
                             },
                         };
-                        let timeout = Duration::from_secs(cfg.timeout_secs.max(5));
-                        return Ok(LlmClient { api, base, model, agent: agent(Duration::from_secs(2), timeout) });
+                        return Ok(LlmClient {
+                            api,
+                            base,
+                            model,
+                            api_key,
+                            agent: agent(chat_connect, timeout, local),
+                        });
                     }
-                    Err(e) => why.push(format!("{base}: {e}")),
+                    Err(e) => {
+                        if is_auth_error(&e) {
+                            auth_failed = true;
+                        }
+                        if is_network_error(&e) {
+                            network_failed = true;
+                        }
+                        why.push(format!("{base} ({}): {e}", api.label()));
+                    }
                 }
             }
+
+            // 外部 API やリバースプロキシ等で `/models` が無効/404/405/403 でも、
+            // URL とモデル名が明示されていれば直接チャットエンドポイントへ接続する
+            if explicit_endpoint.is_some()
+                && !auth_failed
+                && !network_failed
+                && let Some(m) = explicit_model
+            {
+                let api = apis[0];
+                return Ok(LlmClient {
+                    api,
+                    base,
+                    model: m.to_string(),
+                    api_key,
+                    agent: agent(chat_connect, timeout, local),
+                });
+            }
+            if auth_failed {
+                return Err(format!("認証エラー (401): API キーを確認してください ({base})"));
+            }
         }
-        Err(format!("LLM サーバーが見つかりません ({})", why.join(" / ")))
+        Err(format!("LLM API に接続できません ({})", why.join(" / ")))
+    }
+
+    /// 接続テスト用の要約メッセージ。
+    pub fn summary_label(&self) -> String {
+        format!("{} // {}", self.api.label(), self.model)
     }
 
     /// Visual Score に記録する解析器の名前。
@@ -139,11 +373,12 @@ impl LlmClient {
                     "format": schema,
                     "options": { "temperature": 0.2, "num_ctx": 8192 },
                 });
-                let v: Value = post(&self.agent, &format!("{}/api/chat", self.base), &body)?;
+                let url = format!("{}/api/chat", self.base);
+                let v: Value = post(&self.agent, &url, &body, self.api, self.api_key.as_deref())?;
                 v["message"]["content"].as_str().map(str::to_string).ok_or_else(|| "応答に本文がありません".into())
             }
             Api::OpenAi => {
-                let url = format!("{}/v1/chat/completions", self.base);
+                let url = openai_url(&self.base, "chat/completions");
                 let mut body = json!({
                     "model": self.model,
                     "messages": messages,
@@ -151,16 +386,32 @@ impl LlmClient {
                     "stream": false,
                     "response_format": { "type": "json_schema", "json_schema": { "name": "lyrics", "schema": schema } },
                 });
-                // JSON スキーマ指定に対応していないサーバーもあるので、断られたら外して送り直す
-                let v: Value = match post(&self.agent, &url, &body) {
+                // JSON スキーマ指定に対応していないサーバー (vLLM / DashScope / 一部プロキシ等) もあるので、断られたら外して送り直す
+                let v: Value = match post(&self.agent, &url, &body, self.api, self.api_key.as_deref()) {
                     Ok(v) => v,
-                    Err(e) if e.contains("400") || e.contains("422") => {
+                    Err(e) if e.contains("400") || e.contains("422") || e.contains("500") || e.contains("501") => {
                         body.as_object_mut().unwrap().remove("response_format");
-                        post(&self.agent, &url, &body)?
+                        post(&self.agent, &url, &body, self.api, self.api_key.as_deref())?
                     }
                     Err(e) => return Err(e),
                 };
-                v["choices"][0]["message"]["content"].as_str().map(str::to_string).ok_or_else(|| "応答に本文がありません".into())
+                extract_openai_content(&v).ok_or_else(|| "応答に本文がありません".into())
+            }
+            Api::Anthropic => {
+                let url = anthropic_url(&self.base, "messages");
+                let body = json!({
+                    "model": self.model,
+                    "max_tokens": 4096,
+                    "temperature": 0.2,
+                    "system": system,
+                    "messages": [{ "role": "user", "content": user }],
+                });
+                let v: Value = post(&self.agent, &url, &body, self.api, self.api_key.as_deref())?;
+                v["content"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten()))
+                    .map(str::to_string)
+                    .ok_or_else(|| "応答に本文がありません".into())
             }
         }
     }
@@ -321,17 +572,64 @@ impl LlmClient {
     }
 }
 
-fn post(agent: &ureq::Agent, url: &str, body: &Value) -> Result<Value, String> {
-    let mut res = agent.post(url).send_json(body).map_err(|e| e.to_string())?;
+fn extract_openai_content(v: &Value) -> Option<String> {
+    let content = &v["choices"][0]["message"]["content"];
+    if let Some(s) = content.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = content.as_array() {
+        let joined: String = arr
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.is_empty() {
+            return Some(joined);
+        }
+    }
+    None
+}
+
+fn post(agent: &ureq::Agent, url: &str, body: &Value, api: Api, api_key: Option<&str>) -> Result<Value, String> {
+    let mut req = agent.post(url);
+    match api {
+        Api::Anthropic => {
+            req = req.header("anthropic-version", "2023-06-01");
+            if let Some(k) = api_key {
+                req = req.header("x-api-key", k);
+            }
+        }
+        Api::Ollama | Api::OpenAi => {
+            if let Some(k) = api_key {
+                req = req.header("Authorization", &format!("Bearer {k}"));
+            }
+        }
+    }
+    let mut res = req.send_json(body).map_err(|e| e.to_string())?;
     res.body_mut().with_config().limit(16 * 1024 * 1024).read_json::<Value>().map_err(|e| e.to_string())
 }
 
-fn list_models(agent: &ureq::Agent, base: &str, api: Api) -> Result<Vec<String>, String> {
-    let (path, list, key) = match api {
-        Api::Ollama => ("/api/tags", "models", "name"),
-        Api::OpenAi => ("/v1/models", "data", "id"),
+fn list_models(agent: &ureq::Agent, base: &str, api: Api, api_key: Option<&str>) -> Result<Vec<String>, String> {
+    let (url, list, key) = match api {
+        Api::Ollama => (format!("{base}/api/tags"), "models", "name"),
+        Api::OpenAi => (openai_url(base, "models"), "data", "id"),
+        Api::Anthropic => (anthropic_url(base, "models"), "data", "id"),
     };
-    let mut res = agent.get(format!("{base}{path}")).call().map_err(|e| e.to_string())?;
+    let mut req = agent.get(&url);
+    match api {
+        Api::Anthropic => {
+            req = req.header("anthropic-version", "2023-06-01");
+            if let Some(k) = api_key {
+                req = req.header("x-api-key", k);
+            }
+        }
+        Api::Ollama | Api::OpenAi => {
+            if let Some(k) = api_key {
+                req = req.header("Authorization", &format!("Bearer {k}"));
+            }
+        }
+    }
+    let mut res = req.call().map_err(|e| e.to_string())?;
     let v: Value = res.body_mut().read_json().map_err(|e| e.to_string())?;
     let arr = v[list].as_array().ok_or("モデル一覧の形式が違います")?;
     Ok(arr.iter().filter_map(|m| m[key].as_str().map(str::to_string)).collect())
@@ -515,10 +813,29 @@ fn schema() -> Value {
     })
 }
 
-/// LLM の応答を読む。コードブロックや前置きが付いていても、最初の `{` から最後の `}` までを JSON として読む。
+/// Qwen3 / QwQ / DeepSeek-R1 などの思考タグ (`<think>...</think>`) を除去してから JSON を読む。
+fn strip_think_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        if let Some(end) = after.find("</think>") {
+            rest = &after[end + "</think>".len()..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// LLM の応答を読む。思考タグやコードブロック・前置きが付いていても、最初の `{` から最後の `}` までを JSON として読む。
 /// 返り値は `chunk` と同じ並び。
 pub fn parse_response(text: &str, chunk: &[usize]) -> Vec<Option<LlmLine>> {
     let mut out = vec![None; chunk.len()];
+    let cleaned = strip_think_tags(text);
+    let text = cleaned.as_str();
     let v: Value = match serde_json::from_str(text.trim()) {
         Ok(v) => v,
         Err(_) => {
@@ -822,5 +1139,39 @@ mod tests {
         assert!(sys.contains("[1] (Chorus E=0.92 Am7 転調!) 天使の翼で飛び立つ"));
         let usr = user_prompt(&[1], &lines, Some(&ctx));
         assert!(usr.contains("[1] (Chorus E=0.92 Am7 転調!) 天使の翼で飛び立つ"));
+    }
+
+    #[test]
+    fn parses_remote_endpoints_and_builds_openai_urls() {
+        let (b, apis) = parse_endpoint("https://friend.example.com/v1/chat/completions", true);
+        assert_eq!(b, "https://friend.example.com/v1");
+        assert_eq!(apis, vec![Api::OpenAi]);
+        assert_eq!(openai_url(&b, "chat/completions"), "https://friend.example.com/v1/chat/completions");
+
+        let (b2, apis2) = parse_endpoint("https://generativelanguage.googleapis.com/v1beta/openai/", true);
+        assert_eq!(apis2[0], Api::OpenAi);
+        assert_eq!(openai_url(&b2, "chat/completions"), "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+
+        let (b3, apis3) = parse_endpoint("https://dashscope.aliyuncs.com/compatible-mode/v1", true);
+        assert_eq!(apis3[0], Api::OpenAi);
+        assert_eq!(openai_url(&b3, "models"), "https://dashscope.aliyuncs.com/compatible-mode/v1/models");
+
+        let (b4, apis4) = parse_endpoint("http://192.168.1.50:11434/api/chat", false);
+        assert_eq!(b4, "http://192.168.1.50:11434");
+        assert_eq!(apis4, vec![Api::Ollama]);
+
+        let (b5, apis5) = parse_endpoint("https://api.anthropic.com", true);
+        assert_eq!(apis5, vec![Api::Anthropic]);
+        assert_eq!(anthropic_url(&b5, "messages"), "https://api.anthropic.com/v1/messages");
+    }
+
+    #[test]
+    fn strips_qwen3_think_tags_before_json_parse() {
+        let qwen3 = "<think>考え中... {\"draft\": true} にしようかな</think>\n{\"lines\":[{\"i\":0,\"emotion\":\"hope\",\"intensity\":0.8,\"person\":\"me\",\"actions\":[\"fly\"],\"imagery\":[\"翼\"],\"wire\":[{\"shape\":\"star\",\"x\":0,\"y\":0.2,\"size\":0.6,\"count\":1,\"motion\":\"pulse\"}]}]}";
+        let r = parse_response(qwen3, &[0]);
+        let l = r[0].as_ref().expect("Qwen3 <think> 付き応答を正しく読めるはず");
+        assert_eq!(l.emotion, Some(Emotion::Hope));
+        assert_eq!(l.wire[0].shape, Prim::Star);
+        assert_eq!(mask_secret("sk-1234567890abcd"), "sk-••••abcd");
     }
 }

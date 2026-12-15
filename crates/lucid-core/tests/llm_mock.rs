@@ -88,3 +88,108 @@ fn no_server_is_a_clean_error() {
     assert!(t.elapsed().as_secs_f32() < 3.0, "見つからないときはすぐ諦める");
     assert!(LlmClient::connect(&LlmConfig { enabled: false, ..Default::default() }).is_err());
 }
+
+#[test]
+fn openai_compat_bearer_auth_and_qwen3_think_tags() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    fn serve_once(stream: TcpStream, require_token: &str, disable_models: bool) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut first = String::new();
+        if reader.read_line(&mut first).is_err() {
+            return;
+        }
+        let mut len = 0usize;
+        let mut auth = String::new();
+        loop {
+            let mut h = String::new();
+            if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                break;
+            }
+            let lower = h.to_ascii_lowercase();
+            if let Some(v) = lower.strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap_or(0);
+            } else if lower.starts_with("authorization:") {
+                auth = h.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+            }
+        }
+        let mut body = vec![0u8; len];
+        let _ = reader.read_exact(&mut body);
+        if auth != format!("Bearer {require_token}") {
+            let _ = write!(&stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        let path = first.split_whitespace().nth(1).unwrap_or("");
+        let (status, payload) = match path {
+            "/v1/models" if !disable_models => ("200 OK", json!({ "data": [{ "id": "qwen3-32b" }] }).to_string()),
+            "/v1/models" => ("404 Not Found", "{}".to_string()),
+            "/v1/chat/completions" => {
+                let content = "<think>draft {\"ignored\": 1}</think>\n{\"lines\":[{\"i\":0,\"emotion\":\"joy\",\"intensity\":0.85,\"person\":\"us\",\"actions\":[\"shine\"],\"imagery\":[\"星\"],\"wire\":[{\"shape\":\"star\",\"x\":0,\"y\":0.2,\"size\":0.6,\"count\":1,\"motion\":\"pulse\"}]}]}";
+                ("200 OK", json!({ "choices": [{ "message": { "content": content } }] }).to_string())
+            }
+            _ => ("404 Not Found", "{}".to_string()),
+        };
+        let _ = write!(
+            &stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+    }
+
+    // 1) Bearer 認証あり OpenAI 互換 API (キーなしは 401、キーありで接続＆Qwen3 <think> 付き応答を解析)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for (idx, s) in listener.incoming().flatten().enumerate() {
+            if idx > 8 {
+                break;
+            }
+            serve_once(s, "friend-qwen-secret", false);
+        }
+    });
+
+    let bad_cfg = LlmConfig {
+        endpoint: Some(format!("http://127.0.0.1:{port}/v1")),
+        api_key: Some("wrong-key".into()),
+        ..Default::default()
+    };
+    let err = LlmClient::connect(&bad_cfg).err().expect("誤った API キーはエラー");
+    assert!(err.contains("401"), "401 認証エラーを返すはず: {err}");
+
+    let good_cfg = LlmConfig {
+        endpoint: Some(format!("http://127.0.0.1:{port}/v1")),
+        api_key: Some("friend-qwen-secret".into()),
+        ..Default::default()
+    };
+    let client = LlmClient::connect(&good_cfg).expect("正しい Bearer キーで接続できるはず");
+    assert_eq!(client.model, "qwen3-32b");
+    let mut an = lyrics::analyze(
+        LyricsSource::Synced { lines: lrc::parse("[00:01.00]星が光る夜\n[00:05.00]").unwrap(), origin: "t".into() },
+        8.0,
+    );
+    let used = client.enrich(&mut an, 4, |_, _| true);
+    assert_eq!(used, 1);
+    assert_eq!(an.lines[0].emotion, Emotion::Joy);
+    assert_eq!(an.lines[0].sketch[0].shape, Prim::Star);
+
+    // 2) `/v1/models` が 404 でも、モデル名が明示されていれば直接チャットエンドポイントで動く
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for (idx, s) in listener2.incoming().flatten().enumerate() {
+            if idx > 6 {
+                break;
+            }
+            serve_once(s, "direct-key", true);
+        }
+    });
+    let direct_cfg = LlmConfig {
+        endpoint: Some(format!("http://127.0.0.1:{port2}/v1/chat/completions")),
+        model: Some("qwen3-32b".into()),
+        api_key: Some("direct-key".into()),
+        ..Default::default()
+    };
+    let client2 = LlmClient::connect(&direct_cfg).expect("/models が 404 でもモデル指定なら直接接続できるはず");
+    assert_eq!(client2.model, "qwen3-32b");
+}

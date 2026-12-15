@@ -249,6 +249,19 @@ pub fn save_llm_enabled(enabled: bool) {
     update(|c| c.llm.enabled = enabled);
 }
 
+pub fn save_llm(llm: &LlmConfig) {
+    let enabled = llm.enabled;
+    let endpoint = llm.endpoint.clone();
+    let model = llm.model.clone();
+    let api_key = llm.api_key.clone();
+    update(|c| {
+        c.llm.enabled = enabled;
+        c.llm.endpoint = endpoint;
+        c.llm.model = model;
+        c.llm.api_key = api_key;
+    });
+}
+
 pub fn save_offline(offline: bool) {
     update(|c| c.analysis.offline = offline);
 }
