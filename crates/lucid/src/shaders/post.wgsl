@@ -69,16 +69,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var uv = in.uv;
 
-    // 1. 音連動のサイバーグリッチ帯 (ドロップ・転調・スネア・高ノイズ時のみ鋭く発動)
-    let glitch_trig = max(drop * 1.1, max(mod_pulse * 1.2, max(snare * 0.75, max(0.0, noisiness - 0.62) * 1.3)));
+    // 1. 音連動のサイバーグリッチ帯 (ドロップ・転調・極高ノイズの一撃のみ鋭く発動)
+    let glitch_trig = max(drop * 1.05, max(mod_pulse * 1.15, max(snare * 0.55, max(0.0, noisiness - 0.72) * 1.3)));
     let glitch_amt = glitch_trig * fx_level;
     var band_shift = 0.0;
-    if (glitch_amt > 0.18) {
-        let t_quant = floor(t * 22.0);
+    if (glitch_amt > 0.38) {
+        let t_quant = floor(t * 20.0);
         let row = floor(uv.y * 26.0);
         let r_row = hash1(row + t_quant * 17.3);
-        if (r_row > 0.89 - 0.12 * min(glitch_amt, 1.5)) {
-            band_shift = (hash1(row * 3.1 + t_quant) - 0.5) * 0.042 * min(glitch_amt, 1.6);
+        if (r_row > 0.91 - 0.09 * min(glitch_amt, 1.4)) {
+            band_shift = (hash1(row * 3.1 + t_quant) - 0.5) * 0.022 * min(glitch_amt - 0.25, 1.3);
             uv.x = clamp(uv.x + band_shift, 0.0, 1.0);
         }
     }
@@ -86,8 +86,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 2. 放射状 + グリッチ連動の色収差 (通常時は極薄でシャープに、キック/ドロップ/転調で鋭く分離)
     let from_c = uv - vec2<f32>(0.5, 0.5);
     let dist_c = length(from_c);
-    let ca_base = (0.00045 + 0.0014 * dist_c * dist_c) * fx_level;
-    let ca_dyn = (0.0032 * kick + 0.0075 * drop + 0.0095 * mod_pulse + 0.0042 * snare + abs(band_shift) * 0.4) * fx_level;
+    let ca_base = (0.00035 + 0.0011 * dist_c * dist_c) * fx_level;
+    let ca_dyn = (0.0022 * kick + 0.0055 * drop + 0.0075 * mod_pulse + 0.0028 * snare + abs(band_shift) * 0.35) * fx_level;
     let ca = (ca_base + ca_dyn) * (from_c / max(dist_c, 0.001));
 
     let uv_r = clamp(uv + ca, vec2<f32>(0.0), vec2<f32>(1.0));

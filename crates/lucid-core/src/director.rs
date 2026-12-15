@@ -62,12 +62,13 @@ pub fn direct(meta: &TrackMeta, music: MusicFeatures, lyrics: Option<LyricsAnaly
 
     let cues = make_cues(&music);
     let wire = wire_scenes(&music, lyrics.as_ref());
+    let lyric_cues = make_lyric_cues(&music, &cues, lyrics.as_ref());
     VisualScore {
         version: SCORE_VERSION,
         meta: meta.clone(),
         music,
         lyrics,
-        direction: Direction { mood, palettes, cues, chord_hue, wire },
+        direction: Direction { mood, palettes, cues, chord_hue, wire, lyric_cues },
     }
 }
 
@@ -369,4 +370,165 @@ fn wire_scenes(m: &MusicFeatures, lyrics: Option<&LyricsAnalysis>) -> Vec<WireSc
         });
     }
     out
+}
+
+/// 曲解析 (セクション・ドロップ・転調・テンション・新規性) と歌詞解析 (感情・動き・人称・繰り返し) を統合し、
+/// 歌詞 1 行ごとのカットイン・配置・キネティックモーションを先読み決定する。
+fn make_lyric_cues(m: &MusicFeatures, cues: &[Cue], lyrics: Option<&LyricsAnalysis>) -> Vec<LyricCue> {
+    use crate::lyrics::lexicon::Person;
+
+    let Some(lyr) = lyrics else { return Vec::new() };
+    let section_at = |t: f64| m.sections.iter().find(|s| t >= s.start && t < s.end).or(m.sections.last());
+    let near_cue = |t: f64, kind: CueKind, window: f64| -> bool {
+        cues.iter().any(|c| c.kind == kind && t >= c.start - 0.35 && t <= c.start + window)
+    };
+    let in_cue = |t: f64, kind: CueKind| -> bool {
+        cues.iter().any(|c| c.kind == kind && t >= c.start && t <= c.end)
+    };
+
+    let mut cut_side = 0usize;
+    let mut out = Vec::with_capacity(lyr.lines.len());
+
+    for (idx, line) in lyr.lines.iter().enumerate() {
+        let t = line.start;
+        let sec = section_at(t);
+        let sec_kind = sec.map(|s| s.kind).unwrap_or(SectionKind::Verse);
+        let sec_energy = sec.map(|s| s.energy).unwrap_or(0.5);
+        let env_e = m.envelope.sample(&m.envelope.energy, t);
+        let tension = m.envelope.sample(&m.envelope.tension, t);
+        let noisiness = m.envelope.sample(&m.envelope.noisiness, t);
+        let novelty = m.envelope.sample(&m.envelope.novelty, t);
+        let has = |a: Action| line.actions.contains(&a);
+        let has_motif = |mt: Motif| line.motifs.contains(&mt);
+
+        let is_drop = near_cue(t, CueKind::Drop, 1.35);
+        let is_mod = near_cue(t, CueKind::Modulation, 1.45);
+        let is_buildup = in_cue(t, CueKind::BuildUp) || sec_kind == SectionKind::Build;
+        let is_climax = sec_kind == SectionKind::Climax;
+        let is_break = sec_kind == SectionKind::Break || in_cue(t, CueKind::Breakdown);
+        let emphasis = (0.42 * line.intensity
+            + 0.28 * env_e.max(sec_energy)
+            + 0.16 * tension
+            + if is_climax { 0.16 } else { 0.0 }
+            + if is_drop || is_mod { 0.22 } else { 0.0 })
+        .clamp(0.0, 1.0);
+
+        // 1) 配置・カットインスタイルを曲の構造と意味の緩急で決定
+        let (style, lane_y) = if is_drop
+            || is_mod
+            || (is_climax && (has(Action::Shout) || has(Action::Break) || emphasis >= 0.86) && cut_side.is_multiple_of(3))
+        {
+            cut_side += 1;
+            // ドロップ・転調・極高強度の一撃は中央インパクト！
+            (LyricStyle::CenterImpact, 0.46)
+        } else if is_climax
+            || line.repeat >= 2
+            || (emphasis >= 0.68 && (tension >= 0.52 || novelty >= 0.58 || has(Action::Run) || has_motif(Motif::Blade) || has_motif(Motif::Cyber)))
+        {
+            // サビ・フック・高テンション帯: 左右交互サイバーカットイン！
+            // 中央の 3D ワイヤーを塞がない上寄り (0.20..0.28) と下寄り (0.72..0.78) を使い分ける
+            let left = cut_side.is_multiple_of(2);
+            let upper = (cut_side / 2).is_multiple_of(2) && !is_break;
+            cut_side += 1;
+            let lane = if upper { 0.22 } else { 0.74 };
+            (if left { LyricStyle::CutInLeft } else { LyricStyle::CutInRight }, lane)
+        } else if is_buildup || has(Action::Rise) || has(Action::Fly) {
+            // 溜め・昇る/飛ぶ: じわっと浮上するフローティング字幕
+            (LyricStyle::FloatRise, 0.64)
+        } else if is_break || matches!(line.person, Some(Person::Me | Person::You)) && sec_kind == SectionKind::Verse {
+            // ブレイクや A/B メロの「僕」「君」対話フレーズ: 左右サイド・エディトリアル
+            match line.person {
+                Some(Person::You) => (LyricStyle::SideRight, 0.72),
+                Some(Person::Me) => (LyricStyle::SideLeft, 0.72),
+                _ => {
+                    let s = if idx.is_multiple_of(2) { LyricStyle::SideLeft } else { LyricStyle::SideRight };
+                    (s, 0.70)
+                }
+            }
+        } else {
+            // 穏やかな Intro / Outro / 通常 Verse は読みやすい下部中央
+            (LyricStyle::Bottom, 0.72)
+        };
+
+        // 2) キネティックモーションを動きの語・感情・音の特徴から決定
+        let motion = if has(Action::Run) || has_motif(Motif::Blade) || is_drop || is_mod {
+            LyricMotion::Slash
+        } else if has(Action::Break) || matches!(line.emotion, Emotion::Anger | Emotion::Fear) || noisiness > 0.62 {
+            LyricMotion::GlitchSnap
+        } else if has(Action::Dance) || has(Action::Sway) || (line.emotion == Emotion::Joy && env_e > 0.45) {
+            LyricMotion::Bounce
+        } else if has(Action::Bloom) || has(Action::Shine) || matches!(line.emotion, Emotion::Hope | Emotion::Love) {
+            LyricMotion::Bloom
+        } else if has(Action::Fall) || line.emotion == Emotion::Sadness || has_motif(Motif::Rain) || has_motif(Motif::Tears) {
+            LyricMotion::DriftDown
+        } else {
+            LyricMotion::Gentle
+        };
+
+        out.push(LyricCue { line: idx, style, motion, lane_y, emphasis });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lyrics::{self, LyricsSource, lrc};
+
+    #[test]
+    fn lyric_cues_adapt_to_sections_drops_and_person() {
+        let m = MusicFeatures {
+            duration: 30.0,
+            bpm: 160.0,
+            tempo_confidence: 0.9,
+            beats_per_bar: 4,
+            beats: vec![],
+            onsets: vec![],
+            key: Key { tonic: 9, mode: Mode::Minor, confidence: 0.9 },
+            modulations: vec![],
+            chords: vec![],
+            sections: vec![
+                Section { start: 0.0, end: 8.0, label: "A".into(), kind: SectionKind::Verse, energy: 0.3 },
+                Section { start: 8.0, end: 14.0, label: "B".into(), kind: SectionKind::Build, energy: 0.6 },
+                Section { start: 14.0, end: 26.0, label: "C".into(), kind: SectionKind::Climax, energy: 0.95 },
+                Section { start: 26.0, end: 30.0, label: "D".into(), kind: SectionKind::Break, energy: 0.25 },
+            ],
+            envelope: Envelope {
+                fps: 1.0,
+                energy: vec![80; 30],
+                low: vec![60; 30],
+                mid: vec![60; 30],
+                high: vec![60; 30],
+                brightness: vec![100; 30],
+                onset: vec![50; 30],
+                sub_bass: vec![40; 30],
+                percussive: vec![70; 30],
+                vocal: vec![120; 30],
+                noisiness: vec![40; 30],
+                tension: vec![140; 30],
+                pitch: vec![128; 30],
+                snare: vec![40; 30],
+                novelty: vec![50; 30],
+            },
+            summary: MusicSummary::default(),
+        };
+        let raw = "[00:02.00]静かな街で僕は歩く\n[00:05.00]君の声が聴こえた\n[00:10.00]空へ昇る光\n[00:14.20]闇を切り裂く刃よ\n[00:18.00]電脳ノイズが響く世界\n[00:21.00]運命の歯車が回り出す\n[00:27.00]雨上がりの夜に";
+        let lyr = lyrics::analyze(LyricsSource::Synced { lines: lrc::parse(raw).unwrap(), origin: "test.lrc".into() }, 30.0);
+        let score = direct(&TrackMeta::default(), m, Some(lyr));
+        assert_eq!(score.direction.lyric_cues.len(), 7);
+        // Aメロの僕/君 → 左右サイド
+        assert_eq!(score.lyric_cue_for(0).unwrap().style, LyricStyle::SideLeft);
+        assert_eq!(score.lyric_cue_for(1).unwrap().style, LyricStyle::SideRight);
+        // Bメロ Build + 昇る → FloatRise
+        assert_eq!(score.lyric_cue_for(2).unwrap().style, LyricStyle::FloatRise);
+        // サビ頭 Drop 直後 → CenterImpact
+        assert_eq!(score.lyric_cue_for(3).unwrap().style, LyricStyle::CenterImpact);
+        assert_eq!(score.lyric_cue_for(3).unwrap().motion, LyricMotion::Slash);
+        // サビ中 → CutInLeft / CutInRight が交互に出る
+        let s4 = score.lyric_cue_for(4).unwrap().style;
+        let s5 = score.lyric_cue_for(5).unwrap().style;
+        assert!(matches!(s4, LyricStyle::CutInLeft | LyricStyle::CutInRight));
+        assert!(matches!(s5, LyricStyle::CutInLeft | LyricStyle::CutInRight));
+        assert_ne!(s4, s5);
+    }
 }

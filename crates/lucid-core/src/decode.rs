@@ -45,19 +45,7 @@ impl DecodedAudio {
     }
 }
 
-pub fn decode_file(path: &Path) -> Result<DecodedAudio> {
-    let file = File::open(path).with_context(|| format!("ファイルを開けません: {}", path.display()))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-
-    let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .context("対応していない音声形式です")?;
-
+fn read_meta(format: &mut Box<dyn symphonia::core::formats::FormatReader>, path: &Path) -> TrackMeta {
     let mut meta = TrackMeta::default();
     {
         let mut md = format.metadata();
@@ -83,6 +71,49 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio> {
             None => meta.title = Some(stem.to_string()),
         }
     }
+    meta
+}
+
+/// 音声ファイルを全デコードせずに、タグ情報と推定再生時間 (秒) だけ高速に読み取る。
+/// ライブラリの一覧スキャン用。
+pub fn probe_meta(path: &Path) -> Result<(TrackMeta, Option<f64>)> {
+    let file = File::open(path).with_context(|| format!("ファイルを開けません: {}", path.display()))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .context("対応していない音声形式です")?;
+
+    let meta = read_meta(&mut format, path);
+    let duration = format
+        .default_track(TrackType::Audio)
+        .and_then(|track| {
+            let n_frames = track.num_frames?;
+            let rate = track.codec_params.as_ref()?.audio()?.sample_rate?;
+            (rate > 0).then(|| n_frames as f64 / rate as f64)
+        });
+    Ok((meta, duration))
+}
+
+pub fn decode_file(path: &Path) -> Result<DecodedAudio> {
+    let file = File::open(path).with_context(|| format!("ファイルを開けません: {}", path.display()))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .context("対応していない音声形式です")?;
+
+    let meta = read_meta(&mut format, path);
 
     let track = format
         .default_track(TrackType::Audio)
