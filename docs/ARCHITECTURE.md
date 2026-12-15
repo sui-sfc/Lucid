@@ -141,18 +141,21 @@
 
 弱点 (客観的な評価): 比喩・皮肉・文脈 (「雨のように降り注ぐ愛」が愛なのか雨なのか) は分かりません。辞書に無い語は無視されます。曲全体の流れの中で行の意味をとらえるには LLM が必要です (5.1 節)。
 
-### 5.1 ローカル LLM による解析と絵コンテ
+### 5.1 外部 API・ローカル LLM による解析と絵コンテ
 
-**なぜアプリに LLM を組み込まないか**: llama.cpp を Rust から直接呼ぶ (llama-cpp-2 などのバインディング) こともできますが、C++ のビルドと GPU バックエンド (CUDA / Vulkan) の切り替えで exe が重く複雑になり、モデルファイル (数 GB) の配布も別に必要です。一方 Ollama・LM Studio・llama.cpp server は、GPU の選択やモデルの管理を済ませた状態で HTTP API を出してくれます。そこで Lucid は **HTTP でつなぐだけ**にしました。exe には ureq (既に LRCLIB 用に入っている小さな HTTP クライアント) しか増えません。
+**なぜアプリに LLM を組み込まないか**: llama.cpp を Rust から直接呼ぶ (llama-cpp-2 などのバインディング) こともできますが、C++ のビルドと GPU バックエンド (CUDA / Vulkan) の切り替えで exe が重く複雑になり、モデルファイル (数 GB) の配布も別に必要です。一方 Ollama・LM Studio・vLLM・外部クラウド API は HTTP/HTTPS API を提供してくれます。そこで Lucid は **HTTP/HTTPS でつなぐだけ**にしました。exe には ureq (既に LRCLIB 用に入っている小さな HTTP クライアント) しか増えません。
 
-**接続** (`LlmClient::connect`): 設定のサーバー、無ければ次の順に探します。各 0.4 秒で諦めるので、LLM を入れていない PC では待ち時間はほぼありません。
-| サーバー | 既定の URL | API | モデル一覧 |
+**接続と認証** (`LlmClient::connect`): `endpoint` が指定されていれば外部/リモート API (接続タイムアウト 5〜10 秒、プロキシ有効) として扱い、空ならローカルの既定ポート (接続タイムアウト 0.5 秒、プロキシ無効) を順に探します。
+| 種別 | 例 / 既定 URL | API | 認証ヘッダ |
 |---|---|---|---|
-| Ollama | http://localhost:11434 | `/api/chat` (ネイティブ) | `/api/tags` |
-| LM Studio | http://localhost:1234 | `/v1/chat/completions` (OpenAI 互換) | `/v1/models` |
-| llama.cpp server | http://localhost:8080 | `/v1/chat/completions` (OpenAI 互換) | `/v1/models` |
+| OpenAI 互換 API (自前 Qwen / vLLM / OpenAI / Gemini / OpenRouter / DashScope / LM Studio / llama.cpp) | `https://.../v1` 等 | `chat/completions` (`/v1`・`/v1beta/openai` を自動判別) | `Authorization: Bearer <key>` (任意) |
+| Ollama (ローカル / リモート) | `http://localhost:11434` 等 | `/api/chat` | `Authorization: Bearer <key>` (任意) |
+| Anthropic API | `https://api.anthropic.com` | `/v1/messages` | `x-api-key: <key>` + `anthropic-version` |
 
-**出力を JSON スキーマで縛る**: 小さいモデルは自由に書かせると形式が崩れやすいので、出力の JSON スキーマ (列挙値を含む) を渡します。Ollama は `format` にスキーマを渡すと出力をそれに沿わせる「構造化出力」に対応しています (未検証。確認先: https://ollama.com/blog/structured-outputs と https://github.com/ollama/ollama/blob/main/docs/api.md)。OpenAI 互換サーバーには `response_format: json_schema` を送り、断られたら外して送り直します。どちらの場合も、返ってきた値は 1 つずつ検証し、範囲外の数値は丸め、知らない値 (存在しない部品名など) は捨てます。コードブロックや前置きが付いていても、`{` 〜 `}` を探して読みます。
+- API キーは `config.json` / GUI `[03 CONFIG]` (`PASTE`・`Ctrl+V`・マスク表示・`TEST API` 対応) / `--llm-api-key` / 環境変数 (`LUCID_LLM_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `DASHSCOPE_API_KEY` 等) から読み込みます
+- `/models` 一覧取得が無効 (403/404/405) な外部 API やリバースプロキシでも、`endpoint` と `model` が両方指定されていればそのままチャットエンドポイントへ直接接続します
+
+**出力の頑健な読み取り**: Ollama には `format` スキーマ、OpenAI 互換 API には `response_format: json_schema` を送り、非対応サーバー (400/422/500/501) では `response_format` を外して自動リトライします。さらに Qwen3 / QwQ / DeepSeek-R1 などの思考タグ (`<think>...</think>`) を除去したうえでコードブロックや前置きを飛ばし、`{` 〜 `}` を JSON として検証します。
 
 **問い合わせ方**:
 - システムメッセージに**歌詞全体**と指示・1 行分の例を入れ、ユーザーメッセージで「[3]〜[10] 行を解析して」と頼みます。毎回システムメッセージが同じなので、サーバー側で前半の計算 (KV キャッシュ) が使い回されやすくなります

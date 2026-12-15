@@ -12,19 +12,23 @@ use std::path::PathBuf;
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
-    let takes_value = ["--json", "--llm-model", "--llm-endpoint"];
+    let takes_value = ["--json", "--llm-model", "--llm-endpoint", "--llm-api-key"];
     let path = args
         .iter()
         .enumerate()
         .find(|(i, a)| !a.starts_with("--") && (*i == 0 || !takes_value.contains(&args[i - 1].as_str())))
         .map(|(_, a)| PathBuf::from(a));
     let Some(path) = path else {
-        eprintln!("使い方: lucid-analyze <音声ファイル> [--json out.json] [--offline] [--no-llm] [--llm-model 名前] [--llm-endpoint URL]");
+        eprintln!("使い方: lucid-analyze <音声ファイル> [--json out.json] [--offline] [--no-llm] [--llm-model 名前] [--llm-endpoint URL] [--llm-api-key KEY]");
         std::process::exit(2);
     };
     let json_out = value("--json").map(PathBuf::from);
-    let llm = (!args.iter().any(|a| a == "--no-llm"))
-        .then(|| lucid_core::lyrics::llm::LlmConfig { model: value("--llm-model"), endpoint: value("--llm-endpoint"), ..Default::default() });
+    let llm = (!args.iter().any(|a| a == "--no-llm")).then(|| lucid_core::lyrics::llm::LlmConfig {
+        model: value("--llm-model"),
+        endpoint: value("--llm-endpoint"),
+        api_key: value("--llm-api-key"),
+        ..Default::default()
+    });
     let opts = BuildOptions { offline: args.iter().any(|a| a == "--offline"), llm };
 
     let t0 = std::time::Instant::now();
