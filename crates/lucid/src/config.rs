@@ -249,6 +249,36 @@ pub fn save_llm_enabled(enabled: bool) {
     update(|c| c.llm.enabled = enabled);
 }
 
+/// LLM の設定のうち、`changed` で指定した欄 (画面で書き換えた欄) だけを書き戻す。
+/// 起動オプション (`--llm-model` / `--llm-endpoint` / `--llm-api-key`) で一時的に渡した値は、
+/// 画面で書き換えない限り保存しない (特に API キーを平文のファイルに残さないため)。
+pub fn save_llm(llm: &LlmConfig, changed: LlmChanged) {
+    let enabled = llm.enabled;
+    let endpoint = llm.endpoint.clone();
+    let model = llm.model.clone();
+    let api_key = llm.api_key.clone();
+    update(|c| {
+        c.llm.enabled = enabled;
+        if changed.endpoint {
+            c.llm.endpoint = endpoint;
+        }
+        if changed.model {
+            c.llm.model = model;
+        }
+        if changed.api_key {
+            c.llm.api_key = api_key;
+        }
+    });
+}
+
+/// 画面で書き換えた LLM の設定欄。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LlmChanged {
+    pub endpoint: bool,
+    pub model: bool,
+    pub api_key: bool,
+}
+
 pub fn save_offline(offline: bool) {
     update(|c| c.analysis.offline = offline);
 }

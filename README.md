@@ -100,34 +100,35 @@
 | H | テレメトリ HUD・先読みタイムラインの表示切替 |
 | R | 解析をやり直す |
 
-コマンドライン: `lucid.exe [音声ファイルまたはフォルダ] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-model 名前] [--llm-endpoint URL] [--mode wire|grid|aurora] [--theme cyberpunk|tokyo|matrix|original] [--fx normal|overdrive|minimal]`
-- `--offline`: 歌詞のネット検索をしない (手元の LLM サーバーは使う)
+コマンドライン: `lucid.exe [音声ファイルまたはフォルダ] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-endpoint URL] [--llm-model 名前] [--llm-api-key KEY] [--mode wire|grid|aurora] [--theme cyberpunk|tokyo|matrix|original] [--fx normal|overdrive|minimal]`
+- `--offline`: 歌詞のネット検索をしない (設定した LLM / API は使う)
 - `--reanalyze`: 解析キャッシュを使わない
 - `--start 秒`: 指定した位置から再生する
-- `--no-llm`: ローカル LLM を使わない
-- `--llm-model 名前` / `--llm-endpoint URL`: 使うモデルとサーバーを指定する (設定ファイルより優先)
+- `--no-llm`: AI / LLM 解析を使わない
+- `--llm-endpoint URL` / `--llm-model 名前` / `--llm-api-key KEY`: 使う API の URL・モデル名・認証キーを指定する (設定ファイルより優先)
 - `--mode` / `--theme` / `--fx`: 起動時の表示モード・カラーテーマ・ポストエフェクト強度を指定する (`V` / `T` / `G` キーや GUI での変更は設定ファイルへ自動保存)
 
-### ローカル LLM で歌詞を解析する (任意)
+### AI / LLM で歌詞解析＆自由図形生成する (任意: 外部 API / ローカル両対応)
 
-無くても動きます (辞書ベースの解析になります)。使う場合:
+無くても動きます (辞書ベースの解析になります)。外部の OpenAI 互換 API (自前ホストの Qwen / vLLM / Ollama リモート / OpenAI / Gemini / OpenRouter / DashScope / Groq 等)・Anthropic API・ローカル Ollama のいずれにも対応しています。
 
-1. [Ollama](https://ollama.com) をインストールする (無料・アカウント不要でローカル実行できます)
-2. コマンドプロンプトでモデルを取得する。日本語の歌詞なら Qwen 2.5 系がおすすめです
-   ```
-   ollama pull qwen2.5:7b
-   ```
-   GPU のメモリが 6 GB 未満なら `qwen2.5:3b` などの小さいモデルにしてください (精度は下がります)
-3. Lucid で曲を開く。Ollama (localhost:11434) を自動で見つけて使います
+#### 外部 API (友人の Qwen サーバー・クラウド API 等) を指定して使う場合
+1. アプリの `[03 CONFIG]` タブ (`,` キー) → `04 // ANALYSIS & AI / LLM` を開く
+2. `URL`・`MODEL`・`KEY` の各入力欄をクリックして入力するか、`[PASTE]` ボタン (または `Ctrl+V`) で貼り付ける (自動で `config.json` に保存されます。`KEY` は画面上でマスク表示)
+   - OpenAI 互換サーバー (`https://.../v1` や `https://.../v1/chat/completions`)、リモート Ollama (`http://ホスト:11434`)、Gemini (`https://generativelanguage.googleapis.com/v1beta/openai`)、Anthropic (`https://api.anthropic.com`) のいずれも自動判別します
+   - Qwen3 / QwQ などの `<think>...</think>` 思考タグ付き応答も自動で除去して JSON を読み取ります
+   - API キーは環境変数 (`LUCID_LLM_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `DASHSCOPE_API_KEY` 等) からも自動読み込みできます
+3. `[TEST API]` ボタンで疎通確認し、`OK: OpenAI互換 // qwen...` と出れば準備完了です
 
-LM Studio (localhost:1234) や llama.cpp の `llama-server` (localhost:8080) も、OpenAI 互換 API として自動で探します。
+#### ローカル LLM (Ollama 等) を使う場合
+1. [Ollama](https://ollama.com) をインストールし、モデルを取得する (`ollama pull qwen2.5:7b` など)
+2. `URL` と `MODEL` を空 (`AUTO`) のまま Lucid で曲を開くと、Ollama (`localhost:11434`) / LM Studio (`localhost:1234`) / llama.cpp (`localhost:8080`) を自動で見つけて使います
 
-- **再生はすぐ始まります**: まず辞書の解析で再生を始め、裏で LLM が歌詞を解析し終えたら絵コンテに差し替えます。進み具合は情報表示 (H) やデッキ画面に出ます。解析結果はキャッシュされるので、2 回目からは待ちません
-- **時間の目安**: 7B モデルで 1 曲 (同じ行の繰り返しを除いて 30 行程度) あたり、GPU で数十秒〜1 分程度、CPU だけだと数分以上かかる見込みです (実機では未計測)
+- **再生はすぐ始まります**: まず辞書の解析で再生を始め、裏で AI が音楽解析結果と歌詞から自由図形を含む絵コンテを生成し終えたら差し替えます。結果はキャッシュされるので 2 回目からは待ちません
 - **設定ファイル**: `%APPDATA%\Lucid\config.json` (初回起動時に作られます。GUI 設定画面 `[03 CONFIG]` からも編集可能)
   ```json
   {
-    "llm": { "enabled": true, "endpoint": null, "model": null, "timeout_secs": 180, "batch": 8 },
+    "llm": { "enabled": true, "endpoint": null, "model": null, "api_key": null, "timeout_secs": 180, "batch": 8 },
     "visual": { "mode": "cyberwire", "theme": "cyberpunk", "fx": "normal", "motion": "balanced", "lyric_kinetic": true, "show_hud": true, "show_lyrics": true },
     "audio": { "volume": 0.85, "repeat": "all", "shuffle": false, "auto_next": true },
     "library": { "folder": null, "lyrics_only": true, "recursive": true },
@@ -135,7 +136,7 @@ LM Studio (localhost:1234) や llama.cpp の `llama-server` (localhost:8080) も
   }
   ```
   `model` が空なら、サーバーにあるモデルから Qwen → Gemma → Llama → Mistral → Phi の順に選びます (埋め込み専用モデルは除外)
-- LLM を入れたあと、前に辞書で解析した曲は自動で LLM 解析し直されます。モデルを替えたときは R キーまたは設定画面の `FORCE REANALYZE` で解析し直してください
+- 前に辞書で解析した曲は、LLM 有効化後に自動で再解析されます。モデルや API を切り替えたときは R キーまたは設定画面の `FORCE REANALYZE` で解析し直してください
 
 ## ビルド
 

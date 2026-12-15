@@ -20,7 +20,7 @@ use config::{Config, MotionLevel, RepeatMode};
 use library::{AUDIO_EXTS, LibraryTrack, ScanResult};
 use loader::{LoadEvent, LoadOptions, Loaded};
 use lucid_core::VisualScore;
-use lucid_core::lyrics::llm::LlmConfig;
+use lucid_core::lyrics::llm::{LlmClient, LlmConfig};
 use lucid_core::spectrum::{BANDS, RealtimeSpectrum};
 use player::Player;
 use render::Renderer;
@@ -29,18 +29,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use ui::{UiAction, UiContext, UiState, ViewMode};
+use ui::{LlmField, UiAction, UiContext, UiState, ViewMode};
 use visual::{FxLevel, Theme, VisualMode, VisualState};
 use wire::WireLayer;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 enum AppEvent {
     Load(LoadEvent),
     Library(ScanResult),
+    LlmTestDone(Result<String, String>),
 }
 
 struct Song {
@@ -60,12 +61,18 @@ struct App {
     offline: bool,
     llm_enabled: bool,
     llm_override: LlmConfig,
+    /// 画面で書き換えた LLM の設定欄 (保存するのはここに印の付いた欄だけ)
+    llm_changed: config::LlmChanged,
     /// 開いた曲の番号 (裏の LLM 解析を古い曲のまま続けないため)
     generation: Arc<AtomicU64>,
     /// フォルダスキャンの世代番号
     scan_gen: Arc<AtomicU64>,
     /// 裏で動いている LLM 解析の状況
     llm_status: Option<String>,
+    /// CONFIG の TEST API 実行結果
+    llm_test_status: Option<String>,
+    /// Ctrl+V 等の修飾キー状態
+    modifiers: ModifiersState,
     initial: Option<(PathBuf, bool)>,
     /// 最初の曲を再生し始める位置 (秒)
     start_at: f64,
@@ -451,9 +458,38 @@ impl App {
                 }
                 UiAction::ToggleLlm => {
                     self.llm_enabled = !self.llm_enabled;
+                    self.llm_override.enabled = self.llm_enabled;
                     self.cfg.llm.enabled = self.llm_enabled;
                     config::save_llm_enabled(self.llm_enabled);
-                    self.ui.notify(if self.llm_enabled { "LOCAL LLM: ENABLED" } else { "LOCAL LLM: OFF" });
+                    self.ui.notify(if self.llm_enabled { "AI / LLM: ENABLED" } else { "AI / LLM: OFF" });
+                }
+                UiAction::FocusLlmField(field) => {
+                    let prev = self.ui.llm_focus;
+                    self.ui.llm_focus = field;
+                    if field.is_some() {
+                        self.ui.search_focused = false;
+                    }
+                    if prev.is_some() && prev != field {
+                        self.persist_llm_settings();
+                    }
+                }
+                UiAction::PasteLlmField(field) => {
+                    self.paste_into_llm_field(field);
+                }
+                UiAction::ClearLlmField(field) => {
+                    self.set_llm_field_value(field, String::new());
+                    self.persist_llm_settings();
+                    self.llm_test_status = None;
+                    let label = match field {
+                        LlmField::Endpoint => "LLM URL: AUTO",
+                        LlmField::Model => "LLM MODEL: AUTO",
+                        LlmField::ApiKey => "LLM API KEY: CLEARED",
+                    };
+                    self.ui.notify(label);
+                }
+                UiAction::TestLlmConnection => {
+                    self.persist_llm_settings();
+                    self.spawn_llm_test();
                 }
                 UiAction::ToggleOffline => {
                     self.offline = !self.offline;
@@ -469,6 +505,9 @@ impl App {
                 }
                 UiAction::FocusSearch(on) => {
                     self.ui.search_focused = on;
+                    if on {
+                        self.ui.llm_focus = None;
+                    }
                 }
                 UiAction::ClearSearch => {
                     self.ui.search.clear();
@@ -477,6 +516,73 @@ impl App {
                 }
             }
         }
+    }
+
+    fn set_llm_field_value(&mut self, field: LlmField, raw: String) {
+        let trimmed = raw.trim().to_string();
+        let val = (!trimmed.is_empty()).then_some(trimmed);
+        match field {
+            LlmField::Endpoint => {
+                self.llm_override.endpoint = val;
+                self.llm_changed.endpoint = true;
+            }
+            LlmField::Model => {
+                self.llm_override.model = val;
+                self.llm_changed.model = true;
+            }
+            LlmField::ApiKey => {
+                self.llm_override.api_key = val;
+                self.llm_changed.api_key = true;
+            }
+        }
+    }
+
+    fn llm_field_string(&self, field: LlmField) -> String {
+        match field {
+            LlmField::Endpoint => self.llm_override.endpoint.clone().unwrap_or_default(),
+            LlmField::Model => self.llm_override.model.clone().unwrap_or_default(),
+            LlmField::ApiKey => self.llm_override.api_key.clone().unwrap_or_default(),
+        }
+    }
+
+    fn persist_llm_settings(&mut self) {
+        self.llm_override.enabled = self.llm_enabled;
+        self.cfg.llm = self.llm_override.clone();
+        config::save_llm(&self.llm_override, self.llm_changed);
+    }
+
+    fn paste_into_llm_field(&mut self, field: LlmField) {
+        let Some(clip) = read_clipboard_text() else {
+            self.ui.notify("CLIPBOARD EMPTY");
+            return;
+        };
+        let clean: String = clip.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = clean.trim().to_string();
+        if trimmed.is_empty() {
+            self.ui.notify("CLIPBOARD EMPTY");
+            return;
+        }
+        self.set_llm_field_value(field, trimmed);
+        self.persist_llm_settings();
+        self.llm_test_status = None;
+        let msg = match field {
+            LlmField::Endpoint => "URL PASTED & SAVED",
+            LlmField::Model => "MODEL PASTED & SAVED",
+            LlmField::ApiKey => "API KEY PASTED & SAVED",
+        };
+        self.ui.notify(msg);
+    }
+
+    fn spawn_llm_test(&mut self) {
+        let mut cfg = self.llm_override.clone();
+        cfg.enabled = true;
+        self.llm_test_status = Some("TESTING API CONNECTION...".into());
+        self.ui.notify("TESTING AI / LLM API...");
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let res = LlmClient::connect(&cfg).map(|c| c.summary_label());
+            let _ = proxy.send_event(AppEvent::LlmTestDone(res));
+        });
     }
 
     fn title(&self) -> String {
@@ -495,9 +601,64 @@ impl App {
 
     fn on_key(&mut self, key: &Key, text: Option<&str>, el: &ActiveEventLoop) {
         self.last_input = Instant::now();
+        let ctrl_or_cmd = self.modifiers.control_key() || self.modifiers.super_key();
+
+        // CONFIG 画面の LLM API 入力欄にフォーカス中なら文字入力・貼付を優先処理
+        if let Some(field) = self.ui.llm_focus {
+            if ctrl_or_cmd && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) {
+                self.paste_into_llm_field(field);
+                return;
+            }
+            match key {
+                Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Enter) => {
+                    self.ui.llm_focus = None;
+                    self.persist_llm_settings();
+                    self.ui.notify("LLM CONFIG SAVED");
+                }
+                Key::Named(NamedKey::Tab) => {
+                    self.persist_llm_settings();
+                    self.ui.llm_focus = Some(match field {
+                        LlmField::Endpoint => LlmField::Model,
+                        LlmField::Model => LlmField::ApiKey,
+                        LlmField::ApiKey => LlmField::Endpoint,
+                    });
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    let mut cur = self.llm_field_string(field);
+                    cur.pop();
+                    self.set_llm_field_value(field, cur);
+                    self.llm_test_status = None;
+                }
+                _ => {
+                    if !ctrl_or_cmd
+                        && let Some(s) = text
+                    {
+                        let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            let mut cur = self.llm_field_string(field);
+                            cur.push_str(&clean);
+                            self.set_llm_field_value(field, cur);
+                            self.llm_test_status = None;
+                        }
+                    }
+                }
+            }
+            return;
+        }
 
         // 検索ボックスにフォーカス中なら文字入力を優先処理
         if self.ui.search_focused {
+            if ctrl_or_cmd && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) {
+                if let Some(clip) = read_clipboard_text() {
+                    let clean: String = clip.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.ui.search.push_str(&clean);
+                        self.ui.scroll = 0.0;
+                        self.ui.target_scroll = 0.0;
+                    }
+                }
+                return;
+            }
             match key {
                 Key::Named(NamedKey::Escape) => {
                     if !self.ui.search.is_empty() {
@@ -520,7 +681,9 @@ impl App {
                     }
                 }
                 _ => {
-                    if let Some(s) = text {
+                    if !ctrl_or_cmd
+                        && let Some(s) = text
+                    {
                         let clean: String = s.chars().filter(|c| !c.is_control()).collect();
                         if !clean.is_empty() {
                             self.ui.search.push_str(&clean);
@@ -706,8 +869,9 @@ impl App {
         text.accent = [ac[0], ac[1], ac[2]];
 
         // UI レイアウト構築 (Deck / Config / Stage ドック)
-        let llm_model_label = self.llm_override.model.as_deref().unwrap_or("AUTO (Qwen / Gemma / Llama)");
-        let llm_endpoint_label = self.llm_override.endpoint.as_deref().unwrap_or("AUTO (Ollama / LM Studio / llama.cpp)");
+        let llm_endpoint_raw = self.llm_override.endpoint.as_deref().unwrap_or("");
+        let llm_model_raw = self.llm_override.model.as_deref().unwrap_or("");
+        let llm_api_key_display = self.llm_override.masked_api_key();
         let current_path = self.song.as_ref().map(|s| s.path.as_path()).or(self.pending_path.as_deref());
         let ui_ctx = UiContext {
             width: size.0,
@@ -727,8 +891,10 @@ impl App {
             shuffle: self.shuffle,
             auto_next: self.auto_next,
             llm_enabled: self.llm_enabled,
-            llm_model_label,
-            llm_endpoint_label,
+            llm_endpoint_raw,
+            llm_model_raw,
+            llm_api_key_display: &llm_api_key_display,
+            llm_test_status: self.llm_test_status.as_deref(),
             llm_status: self.llm_status.as_deref(),
             offline: self.offline,
             library_folder: self.library_folder.as_deref(),
@@ -980,6 +1146,16 @@ impl ApplicationHandler<AppEvent> for App {
                 };
                 self.ui.notify(note);
             }
+            AppEvent::LlmTestDone(res) => match res {
+                Ok(info) => {
+                    self.llm_test_status = Some(format!("OK: {info}"));
+                    self.ui.notify(format!("API OK // {info}"));
+                }
+                Err(e) => {
+                    self.llm_test_status = Some(format!("ERR: {e}"));
+                    self.ui.notify("API CONNECTION FAILED");
+                }
+            },
         }
     }
 
@@ -1002,6 +1178,9 @@ impl ApplicationHandler<AppEvent> for App {
                 } else {
                     self.open(p, false);
                 }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.on_key(&event.logical_key, event.text.as_deref(), el);
@@ -1043,13 +1222,74 @@ impl ApplicationHandler<AppEvent> for App {
     }
 }
 
+/// クリップボードからテキストを読み取る (追加クレートなし)。
+#[cfg(windows)]
+fn read_clipboard_text() -> Option<String> {
+    use std::ffi::c_void;
+    const CF_UNICODETEXT: u32 = 13;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(hmem: *mut c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+    }
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let text = if !handle.is_null() {
+            let ptr = GlobalLock(handle);
+            let s = if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 8192 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                Some(String::from_utf16_lossy(slice))
+            } else {
+                None
+            };
+            let _ = GlobalUnlock(handle);
+            s
+        } else {
+            None
+        };
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+#[cfg(not(windows))]
+fn read_clipboard_text() -> Option<String> {
+    for (cmd, args) in [
+        ("pbpaste", &[][..]),
+        ("wl-paste", &["-n"][..]),
+        ("xclip", &["-o", "-selection", "clipboard"][..]),
+        ("xsel", &["-ob"][..]),
+    ] {
+        if let Ok(out) = std::process::Command::new(cmd).args(args).output()
+            && out.status.success()
+            && let Ok(s) = String::from_utf8(out.stdout)
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli_offline = args.iter().any(|a| a == "--offline");
     let force = args.iter().any(|a| a == "--reanalyze");
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let start_at = value("--start").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    let takes_value = ["--start", "--llm-model", "--llm-endpoint", "--mode", "--theme", "--fx"];
+    let takes_value = ["--start", "--llm-model", "--llm-endpoint", "--llm-api-key", "--mode", "--theme", "--fx"];
 
     let cfg = config::load();
     let mut llm_override = cfg.llm.clone();
@@ -1058,6 +1298,9 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(e) = value("--llm-endpoint") {
         llm_override.endpoint = Some(e);
+    }
+    if let Some(k) = value("--llm-api-key") {
+        llm_override.api_key = Some(k);
     }
     let llm_enabled = cfg.llm.enabled && !args.iter().any(|a| a == "--no-llm");
     let offline = cli_offline || cfg.analysis.offline;
@@ -1112,9 +1355,12 @@ fn main() -> anyhow::Result<()> {
         offline,
         llm_enabled,
         llm_override,
+        llm_changed: config::LlmChanged::default(),
         generation: Arc::new(AtomicU64::new(0)),
         scan_gen: Arc::new(AtomicU64::new(0)),
         llm_status: None,
+        llm_test_status: None,
+        modifiers: ModifiersState::empty(),
         initial,
         start_at,
         window: None,
