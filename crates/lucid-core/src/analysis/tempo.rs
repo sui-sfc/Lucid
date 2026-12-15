@@ -27,12 +27,27 @@ pub fn estimate_tempo(env: &[f32], frame_rate: f32) -> (f32, f32) {
     let mut scores = Vec::new();
     for lag in min_lag..=max_lag {
         let bpm = 60.0 * frame_rate / lag as f32;
-        let w = (-0.5 * ((bpm / 120.0).log2() / 0.9).powi(2)).exp();
+        // アニソン・ロック・EDM の高速帯 (150..195 BPM) も自然に捉えられるよう中心を 132 BPM に置く
+        let w = (-0.5 * ((bpm / 132.0).log2() / 0.95).powi(2)).exp();
         // 倍の周期にも山があるほど拍として確からしい
         let s = w * (ac(lag) + 0.5 * ac(lag * 2)) / ac0;
         scores.push(s);
         if s > best.1 {
             best = (lag, s);
+        }
+    }
+    // オクターブ半分誤認の補正: 70..105 BPM が選ばれた場合でも、半分のラグ (140..210 BPM) に
+    // 十分強い自己相関ピークがあれば (1・3拍キック / 2・4拍スネア型の高速アニソン等)、倍テンポを採用する
+    let best_bpm = 60.0 * frame_rate / best.0 as f32;
+    if (68.0..=105.0).contains(&best_bpm) {
+        let half_center = best.0 / 2;
+        if half_center >= min_lag {
+            let lo = half_center.saturating_sub(2).max(min_lag);
+            let hi = (half_center + 2).min(max_lag);
+            let half_best = (lo..=hi).max_by(|&a, &b| ac(a).total_cmp(&ac(b))).unwrap_or(half_center);
+            if ac(half_best) >= 0.58 * ac(best.0) {
+                best = (half_best, scores[half_best - min_lag]);
+            }
         }
     }
     // 放物線補間で周期を小数精度にする
@@ -100,6 +115,47 @@ pub fn track_beats(env: &[f32], frame_rate: f32, bpm: f32) -> Vec<usize> {
     let first = beats.iter().position(|&b| env[b] > thr).unwrap_or(0);
     let last = beats.iter().rposition(|&b| env[b] > thr).unwrap_or(beats.len() - 1);
     beats[first..=last].to_vec()
+}
+
+/// 拍子 (3/4 または 4/4) と小節頭 (ダウンビート) の位相を同時に推定する。
+/// 低音＋オンセット強度の周期的なアクセント差を比較し、明確に 3 拍周期が際立つ場合のみ 3/4 と判定する。
+pub fn estimate_meter_and_phase(beat_frames: &[usize], low: &[f32], env: &[f32]) -> (u8, usize) {
+    if beat_frames.len() < 12 {
+        return (4, downbeat_phase(beat_frames, low, env));
+    }
+    let accents: Vec<f32> = beat_frames
+        .iter()
+        .map(|&b| low.get(b).copied().unwrap_or(0.0) + 1.2 * env.get(b).copied().unwrap_or(0.0))
+        .collect();
+
+    let eval = |m: usize| -> (usize, f32) {
+        let mut sums = vec![0.0f32; m];
+        let mut cnts = vec![0usize; m];
+        for (i, &a) in accents.iter().enumerate() {
+            sums[i % m] += a;
+            cnts[i % m] += 1;
+        }
+        let means: Vec<f32> = sums.iter().zip(&cnts).map(|(&s, &c)| s / c.max(1) as f32).collect();
+        let (best_i, best_v) = means
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, &v)| (i, v))
+            .unwrap_or((0, 0.0));
+        let other = (means.iter().sum::<f32>() - best_v) / (m - 1).max(1) as f32;
+        let all = means.iter().sum::<f32>() / m as f32;
+        let contrast = (best_v - other) / (all + 1e-6);
+        (best_i, contrast)
+    };
+
+    let (p4, c4) = eval(4);
+    let (p3, c3) = eval(3);
+    // ポップス・アニソン・EDM の多くは 4/4 なので、3 拍子が明確に強いときだけ 3/4 を選ぶ
+    if c3 > 0.14 && c3 > c4 * 1.28 {
+        (3, p3)
+    } else {
+        (4, p4)
+    }
 }
 
 /// 4/4 拍子を仮定して小節頭 (ダウンビート) の位相を決める。

@@ -16,13 +16,16 @@ pub struct BeatFeatures {
     pub energy: Vec<f32>,
 }
 
-/// 区切り位置 `times` (拍の時刻 + 曲尾) と拍ごとの特徴から区間を求める。
+/// 区切り位置 `times` (拍の時刻 + 曲尾) と拍ごとの特徴から区間と正規化済み新規性曲線を求める。
 /// `downbeats[i]` が true の拍を境界の候補として優先する。
-pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> Vec<Section> {
+pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> (Vec<Section>, Vec<f32>) {
     let n = bf.vectors.len();
     let duration = *times.last().unwrap_or(&0.0);
     if n < 16 {
-        return vec![Section { start: 0.0, end: duration, label: "A".into(), kind: SectionKind::Verse, energy: mean(&bf.energy) }];
+        return (
+            vec![Section { start: 0.0, end: duration, label: "A".into(), kind: SectionKind::Verse, energy: mean(&bf.energy) }],
+            vec![0.0; n],
+        );
     }
 
     // 次元ごとに標準化してから自己相似行列を作る
@@ -105,7 +108,7 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> Vec<Sect
     let energies: Vec<f32> = bounds.windows(2).map(|w| mean(&bf.energy[w[0]..w[1]])).collect();
     let kinds = classify(&energies);
 
-    bounds
+    let sections = bounds
         .windows(2)
         .enumerate()
         .map(|(i, w)| Section {
@@ -115,7 +118,10 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> Vec<Sect
             kind: kinds[i],
             energy: energies[i],
         })
-        .collect()
+        .collect();
+    let nv_max = percentile(&novelty, 0.98).max(1e-6);
+    let norm_nov: Vec<f32> = novelty.into_iter().map(|v| (v / nv_max).clamp(0.0, 1.0)).collect();
+    (sections, norm_nov)
 }
 
 fn label_name(i: usize) -> String {

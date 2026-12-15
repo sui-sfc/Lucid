@@ -1,6 +1,6 @@
-//! Lucid: 歌詞と音楽構造を先読みするオーディオビジュアライザー。
+//! Lucid: 歌詞と音楽構造を先読みして描く、サイバーパンク・オーディオビジュアライザー。
 //!
-//! 使い方: `lucid [音声ファイル] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-model 名前] [--llm-endpoint URL]`
+//! 使い方: `lucid [音声ファイル] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-model 名前] [--llm-endpoint URL] [--mode cyberwire|cybergrid|aurora] [--theme cyberpunk|neontokyo|netrunner|original] [--fx normal|overdrive|minimal]`
 //! ファイルはウィンドウへのドラッグ＆ドロップや O キーでも開ける。
 
 // リリースビルドでは Windows のコンソール窓を出さない
@@ -14,9 +14,10 @@ mod visual;
 mod wire;
 mod wire_shapes;
 
+use config::Config;
 use loader::{LoadEvent, LoadOptions, Loaded};
-use lucid_core::lyrics::llm::LlmConfig;
 use lucid_core::VisualScore;
+use lucid_core::lyrics::llm::LlmConfig;
 use lucid_core::spectrum::{BANDS, RealtimeSpectrum};
 use player::Player;
 use render::Renderer;
@@ -25,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use visual::VisualState;
+use visual::{FxLevel, Theme, VisualMode, VisualState};
 use wire::WireLayer;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
@@ -47,6 +48,7 @@ struct Song {
 
 struct App {
     proxy: EventLoopProxy<LoadEvent>,
+    cfg: Config,
     offline: bool,
     llm: Option<LlmConfig>,
     /// 開いた曲の番号 (裏の LLM 解析を古い曲のまま続けないため)
@@ -60,8 +62,9 @@ struct App {
     renderer: Option<Renderer>,
     visual: VisualState,
     wire: WireLayer,
-    /// true = ワイヤーモード (歌詞に沿った線画が主役)、false = オーロラモード
-    wire_mode: bool,
+    mode: VisualMode,
+    theme: Theme,
+    fx_level: FxLevel,
     song: Option<Song>,
     /// 画面中央に出すメッセージ (読み込み中・エラーなど)
     status: Option<String>,
@@ -73,6 +76,13 @@ struct App {
 }
 
 impl App {
+    fn save_visual_prefs(&mut self) {
+        self.cfg.visual.mode = self.mode.key().into();
+        self.cfg.visual.theme = self.theme.key().into();
+        self.cfg.visual.fx = self.fx_level.key().into();
+        config::save_visual(&self.cfg.visual);
+    }
+
     fn open(&mut self, path: PathBuf, force: bool) {
         if self.loading {
             return;
@@ -82,7 +92,7 @@ impl App {
         }
         self.song = None;
         self.loading = true;
-        self.status = Some(format!("{}\n読み込み中…", file_name(&path)));
+        self.status = Some(format!("// LOADING SIGNAL\n{}\n解析準備中…", file_name(&path)));
         self.llm_status = None;
         self.generation.fetch_add(1, Ordering::SeqCst);
         let proxy = self.proxy.clone();
@@ -119,12 +129,12 @@ impl App {
             Some(s) => {
                 let m = &s.score.meta;
                 match (&m.title, &m.artist) {
-                    (Some(t), Some(a)) => format!("{t} — {a} | Lucid"),
-                    (Some(t), None) => format!("{t} | Lucid"),
-                    _ => format!("{} | Lucid", file_name(&s.path)),
+                    (Some(t), Some(a)) => format!("{t} — {a} | LUCID"),
+                    (Some(t), None) => format!("{t} | LUCID"),
+                    _ => format!("{} | LUCID", file_name(&s.path)),
                 }
             }
-            None => "Lucid".into(),
+            None => "LUCID // CYBER AUDIO VISUALIZER".into(),
         }
     }
 
@@ -165,20 +175,29 @@ impl App {
                 }
             }
             Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
-            Key::Named(NamedKey::Escape) => {
-                match &self.window {
-                    Some(w) if w.fullscreen().is_some() => w.set_fullscreen(None),
-                    _ => el.exit(),
-                }
-            }
+            Key::Named(NamedKey::Escape) => match &self.window {
+                Some(w) if w.fullscreen().is_some() => w.set_fullscreen(None),
+                _ => el.exit(),
+            },
             Key::Character(c) => match c.to_lowercase().as_str() {
                 "f" => self.toggle_fullscreen(),
                 "o" => self.open_dialog(),
                 "h" => self.show_hud = !self.show_hud,
                 "l" => self.show_lyrics = !self.show_lyrics,
                 "v" => {
-                    self.wire_mode = !self.wire_mode;
-                    self.visual.set_wire_mode(self.wire_mode);
+                    self.mode = self.mode.next();
+                    self.visual.set_mode(self.mode);
+                    self.save_visual_prefs();
+                }
+                "t" => {
+                    self.theme = self.theme.next();
+                    self.visual.set_theme(self.theme);
+                    self.save_visual_prefs();
+                }
+                "g" => {
+                    self.fx_level = self.fx_level.next();
+                    self.visual.set_fx_level(self.fx_level);
+                    self.save_visual_prefs();
                 }
                 "r" => {
                     if let Some(p) = self.song.as_ref().map(|s| s.path.clone()) {
@@ -224,94 +243,134 @@ impl App {
                     text.lyric = lyric;
                     text.next_line = next;
                 }
-                let idle = self.last_input.elapsed() > Duration::from_secs(4);
+                let idle = self.last_input.elapsed() > Duration::from_secs(5);
                 if self.show_hud && (!idle || !playing) {
-                    text.hud = Some(hud(s, t, playing, self.wire_mode, self.llm_status.as_deref()));
+                    text.hud = Some(hud(s, t, playing, self.mode, self.theme, self.fx_level, &self.visual.globals, self.llm_status.as_deref()));
                 }
                 if !playing && t < 0.01 {
-                    text.center = Some("Space で再生".into());
+                    text.center = Some("[ SPACE ] TO INITIATE PLAYBACK".into());
                 }
             }
             None => {
                 self.visual.update(None, 0.0, dt, size, false, &[0.0; BANDS]);
                 text.center = Some(self.status.clone().unwrap_or_else(|| {
-                    "Lucid\n\n音声ファイルをドラッグ＆ドロップ、または O キーで開く\n同じ名前の .lrc があれば歌詞も演出に使います".into()
+                    "L U C I D  //  CYBER AUDIO VISUALIZER\n\n音声ファイルをドラッグ＆ドロップ、または [O] キーで開く\n[V] モード切替   [T] テーマ切替   [G] グリッチ強度\n同名の .lrc があれば歌詞と演出を同期します".into()
                 }));
             }
         }
         text.beat_pulse = self.visual.globals.beat[1];
-        let a = self.visual.globals.col_accent;
-        text.accent = [a[0], a[1], a[2]];
+        let mc = self.visual.globals.col_main;
+        let ac = self.visual.globals.col_accent;
+        text.main_col = [mc[0], mc[1], mc[2]];
+        text.accent = [ac[0], ac[1], ac[2]];
 
-        if self.visual.wire_mode > 0.01 {
-            let g = &self.visual.globals;
-            let frame = wire::Frame { song_t, vt: g.res_time[2], g, aspect: size.0 / size.1.max(1.0), spectrum: &spectrum };
-            self.wire.update(self.song.as_ref().map(|s| &s.score), &frame);
-            // モード切替中はワイヤー全体を薄くしてなめらかに出し入れする
-            let k = self.visual.wire_mode;
-            if k < 0.99 {
-                self.wire.segs.iter_mut().for_each(|s| s.color[3] *= k);
-            }
-        } else {
-            self.wire.segs.clear();
-        }
+        let g = &self.visual.globals;
+        let frame = wire::Frame {
+            song_t,
+            vt: g.res_time[2],
+            g,
+            aspect: size.0 / size.1.max(1.0),
+            spectrum: &spectrum,
+            wire_alpha: self.visual.wire_mode,
+            show_hud_frame: self.show_hud,
+        };
+        self.wire.update(self.song.as_ref().map(|s| &s.score), &frame);
         renderer.render(&self.visual, &self.wire.segs, &text);
     }
 }
 
-fn hud(s: &Song, t: f64, playing: bool, wire_mode: bool, llm_status: Option<&str>) -> String {
+fn bar(v: f32) -> String {
+    let n = (v.clamp(0.0, 1.0) * 6.0).round() as usize;
+    format!("{}{}", "█".repeat(n), "░".repeat(6 - n))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hud(
+    s: &Song,
+    t: f64,
+    playing: bool,
+    mode: VisualMode,
+    theme: Theme,
+    fx: FxLevel,
+    g: &visual::Globals,
+    llm_status: Option<&str>,
+) -> String {
     let m = &s.score.music;
     let meta = &s.score.meta;
     let title = meta.title.clone().unwrap_or_else(|| file_name(&s.path));
     let artist = meta.artist.as_deref().map(|a| format!(" — {a}")).unwrap_or_default();
-    let section = s.score.section_at(t).map(|x| format!("{} ({:?})", x.label, x.kind)).unwrap_or_default();
-    let chord = s.score.chord_at(t).map(|(_, c)| c.name()).unwrap_or_else(|| "-".into());
-    let bpm = if m.bpm > 0.0 { format!("{:.0} BPM", m.bpm) } else { "テンポ不明".into() };
+    let section = s.score.section_at(t).map(|x| format!("{} [{:?}]", x.label, x.kind)).unwrap_or_default();
+    let chord = s
+        .score
+        .chord_at(t)
+        .map(|(_, c)| format!("{} (T:{:.0}%)", c.name(), c.tension * 100.0))
+        .unwrap_or_else(|| "-".into());
+    let bpm = if m.bpm > 0.0 { format!("{:.0} BPM ({}/4)", m.bpm, m.beats_per_bar.max(1)) } else { "NO TEMPO".into() };
+    let mod_info = if m.modulations.is_empty() {
+        String::new()
+    } else {
+        format!(" · 転調 ×{}", m.modulations.len())
+    };
+    let prog_info = if m.summary.progressions.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", m.summary.progressions.join(" / "))
+    };
     let lyrics = match &s.score.lyrics {
-        Some(l) if l.lines.is_empty() => format!("歌詞: {} (時刻なし・ムードのみ)", l.origin),
+        Some(l) if l.lines.is_empty() => format!("LYRICS {} (PLAIN)", l.origin),
         Some(l) => {
             let by = match l.analyzer.strip_prefix("llm:") {
-                Some(model) => format!("LLM {model}"),
-                None => "辞書".into(),
+                Some(model) => format!("LLM:{model}"),
+                None => "LEXICON".into(),
             };
-            format!("歌詞: {} ({} 行 · 解析 {by})", l.origin, l.lines.len())
+            format!("LYRICS {} ({}L / {by})", l.origin, l.lines.len())
         }
-        None => "歌詞: なし (音から演出)".into(),
+        None => "LYRICS NONE (AUDIO ONLY)".into(),
     };
     let mood = s.score.direction.mood;
-    let wire = if wire_mode {
+    let wire = if mode.shows_wire() {
         s.score
             .wire_at(t)
             .map(|i| {
                 let w = &s.score.direction.wire[i];
-                let acts = if w.actions.is_empty() { String::new() } else { format!(" · 動き {:?}", w.actions) };
-                let person = w.person.map(|p| format!(" · 人称 {p:?}")).unwrap_or_default();
+                let acts = if w.actions.is_empty() { String::new() } else { format!(" · {:?}", w.actions) };
+                let person = w.person.map(|p| format!(" · {p:?}")).unwrap_or_default();
                 let shape = if w.sketch.is_empty() {
                     format!("{:?}", w.shape)
                 } else {
                     let parts: Vec<String> = w.sketch.iter().map(|p| if p.count > 1 { format!("{}×{}", p.shape.name(), p.count) } else { p.shape.name().into() }).collect();
-                    format!("絵コンテ [{}]", parts.join(" + "))
+                    format!("SKETCH[{}]", parts.join("+"))
                 };
-                format!("\nワイヤー: {shape} · {}{acts}{person}", w.emotion.label_ja())
+                format!("\nWIRE // {shape} · {}{acts}{person}", w.emotion.label_ja())
             })
             .unwrap_or_default()
     } else {
-        "\n表示: オーロラ".into()
+        String::new()
     };
+    let sum = &m.summary;
     format!(
-        "{title}{artist}\n{} {} / {}   音量 {:.0}%\n{} · {bpm} · 区間 {section} · コード {chord}\nムード 快さ {:+.2} / 激しさ {:.2}   {lyrics}{}{wire}{}\n\n[Space] 再生/停止  [←→] 5秒移動  [↑↓] 音量  [F] 全画面  [O] 開く  [V] 表示切替  [L] 歌詞  [H] 情報  [R] 再解析",
+        "[LUCID // {} // {} // FX:{}]\n{title}{artist}\n{} {} / {}   VOL {:.0}%{}\nKEY {} · {bpm} · SEC {section} · CHORD {chord}{mod_info}{prog_info}\nTENS {}  VOCAL {}  PERC {}  NOISE {}   SYNC {:.0}%  HARM {:.0}%\nMOOD V:{:+.2} A:{:.2}   {lyrics}{wire}{}\n\n[Space] 再生 [←→] 5秒 [↑↓] 音量 [V] モード [T] テーマ [G] FX [F] 全画面 [O] 開く [L] 歌詞 [H] HUD [R] 再解析",
+        mode.label(),
+        theme.label(),
+        fx.label(),
         if playing { "▶" } else { "❚❚" },
         mmss(t),
         mmss(m.duration),
         s.player.volume() * 100.0,
-        m.key.name(),
-        mood.valence,
-        mood.arousal,
         match (s.from_cache, s.player.has_audio()) {
-            (_, false) => "  (音声デバイスなし: 無音)",
-            (true, _) => "  (解析キャッシュ)",
+            (_, false) => "  [NO AUDIO]",
+            (true, _) => "  [CACHED]",
             _ => "",
         },
+        m.key.name(),
+        bar(g.cyber[3]),
+        bar(g.cyber[2]),
+        bar(g.cyber[1]),
+        bar(g.cyber[0]),
+        sum.syncopation * 100.0,
+        sum.harmonic_complexity * 100.0,
+        mood.valence,
+        mood.arousal,
         llm_status.filter(|m| !m.is_empty()).map(|m| format!("\n{m}")).unwrap_or_default(),
     )
 }
@@ -331,7 +390,7 @@ impl ApplicationHandler<LoadEvent> for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Lucid")
+            .with_title("LUCID // CYBER AUDIO VISUALIZER")
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
             .with_min_inner_size(winit::dpi::LogicalSize::new(320.0, 200.0));
         let window = Arc::new(el.create_window(attrs).expect("ウィンドウを作れません"));
@@ -352,7 +411,8 @@ impl ApplicationHandler<LoadEvent> for App {
     fn user_event(&mut self, _el: &ActiveEventLoop, ev: LoadEvent) {
         match ev {
             LoadEvent::Progress(msg) => {
-                self.status = Some(format!("{}\n{msg}", self.status.as_deref().and_then(|s| s.lines().next()).unwrap_or("")));
+                let first = self.status.as_deref().and_then(|s| s.lines().nth(1)).unwrap_or("");
+                self.status = Some(format!("// ANALYZING SIGNAL\n{first}\n{msg}"));
             }
             LoadEvent::Done(l) => self.on_loaded(*l),
             LoadEvent::LlmStatus(path, msg) => {
@@ -361,14 +421,13 @@ impl ApplicationHandler<LoadEvent> for App {
                 }
             }
             LoadEvent::Refined(path, score) => {
-                // 再生位置はそのままで、歌詞の解析とワイヤーの場面だけが新しくなる
                 if let Some(s) = self.song.as_mut().filter(|s| s.path == path) {
                     s.score = *score;
                 }
             }
             LoadEvent::Failed(e) => {
                 self.loading = false;
-                self.status = Some(format!("読み込みに失敗しました\n{e}"));
+                self.status = Some(format!("// SIGNAL ERROR\n読み込みに失敗しました\n{e}"));
             }
         }
     }
@@ -390,7 +449,6 @@ impl ApplicationHandler<LoadEvent> for App {
     }
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        // 常に次のフレームを要求する (垂直同期で速さが決まる)
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -403,7 +461,7 @@ fn main() -> anyhow::Result<()> {
     let force = args.iter().any(|a| a == "--reanalyze");
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let start_at = value("--start").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    let takes_value = ["--start", "--llm-model", "--llm-endpoint"];
+    let takes_value = ["--start", "--llm-model", "--llm-endpoint", "--mode", "--theme", "--fx"];
     let mut cfg = config::load();
     if let Some(m) = value("--llm-model") {
         cfg.llm.model = Some(m);
@@ -411,16 +469,35 @@ fn main() -> anyhow::Result<()> {
     if let Some(e) = value("--llm-endpoint") {
         cfg.llm.endpoint = Some(e);
     }
-    let llm = (cfg.llm.enabled && !args.iter().any(|a| a == "--no-llm")).then_some(cfg.llm);
+    let mode = value("--mode")
+        .and_then(|v| VisualMode::parse(&v))
+        .or_else(|| VisualMode::parse(&cfg.visual.mode))
+        .unwrap_or(VisualMode::CyberWire);
+    let theme = value("--theme")
+        .and_then(|v| Theme::parse(&v))
+        .or_else(|| Theme::parse(&cfg.visual.theme))
+        .unwrap_or(Theme::Cyberpunk);
+    let fx_level = value("--fx")
+        .and_then(|v| FxLevel::parse(&v))
+        .or_else(|| FxLevel::parse(&cfg.visual.fx))
+        .unwrap_or(FxLevel::Normal);
+
+    let llm = (cfg.llm.enabled && !args.iter().any(|a| a == "--no-llm")).then_some(cfg.llm.clone());
     let initial = args
         .iter()
         .enumerate()
         .find(|(i, a)| !a.starts_with("--") && (*i == 0 || !takes_value.contains(&args[i - 1].as_str())))
         .map(|(_, p)| (PathBuf::from(p), force));
 
+    let mut visual = VisualState::new();
+    visual.set_mode(mode);
+    visual.set_theme(theme);
+    visual.set_fx_level(fx_level);
+
     let event_loop = EventLoop::<LoadEvent>::with_user_event().build()?;
     let mut app = App {
         proxy: event_loop.create_proxy(),
+        cfg,
         offline,
         llm,
         generation: Arc::new(AtomicU64::new(0)),
@@ -429,9 +506,11 @@ fn main() -> anyhow::Result<()> {
         start_at,
         window: None,
         renderer: None,
-        visual: VisualState::new(),
+        visual,
         wire: WireLayer::new(),
-        wire_mode: true,
+        mode,
+        theme,
+        fx_level,
         song: None,
         status: None,
         loading: false,

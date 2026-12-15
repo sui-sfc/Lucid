@@ -1,7 +1,8 @@
 //! 音楽特徴量の抽出。曲全体を先に解析するので、リアルタイム解析ではできない
-//! 「サビの手前で溜める」といった先読み演出が可能になる。
+//! 「サビの手前で溜める」「転調の瞬間に世界を塗り替える」といった先読み演出が可能になる。
 
 pub mod harmony;
+pub mod hpss;
 pub mod onset;
 pub mod stft;
 pub mod structure;
@@ -9,8 +10,9 @@ pub mod tempo;
 pub mod util;
 
 use crate::decode::DecodedAudio;
-use crate::score::{Beat, Envelope, MusicFeatures, Onset};
-use util::{robust_normalize, mean_range};
+use crate::score::{Beat, Envelope, MusicFeatures, MusicSummary, Onset};
+use std::collections::HashSet;
+use util::{mean, mean_range, moving_average, normalize_max, percentile, robust_normalize};
 
 /// 解析時のサンプルレート。曲の特徴量には 11kHz 以上の成分はほぼ不要なので、
 /// 半分程度に落として計算量を減らす。
@@ -29,38 +31,66 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
     let ft = onset::frame_features(&spec);
     let ftime = |f: usize| f as f64 / fr as f64;
 
+    progress("音源分離 (HPSS) ・音色解析");
+    let deep = hpss::analyze_deep(&spec);
+
     // 音量・帯域はデシベルにしてから正規化すると、聴感に近い動きになる
     let db = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| 20.0 * (x + 1e-6).log10()).collect() };
-    let energy = robust_normalize(&db(&ft.rms));
+    let rms_db = db(&ft.rms);
+    let energy = robust_normalize(&rms_db);
     let low = robust_normalize(&db(&ft.low));
     let mid = robust_normalize(&db(&ft.mid));
     let high = robust_normalize(&db(&ft.high));
     let bright = robust_normalize(&ft.centroid);
+    let sub_bass = robust_normalize(&db(&deep.sub_bass));
+    let percussive = robust_normalize(&db(&deep.percussive_rms));
+    let vocal = robust_normalize(&db(&deep.vocal));
+    let noisiness = robust_normalize(&deep.noisiness);
 
-    progress("オンセット検出");
-    let onsets: Vec<Onset> = onset::pick_onsets(&ft.onset_env, fr)
-        .into_iter()
-        .map(|(f, s)| Onset { t: ftime(f), strength: s })
+    // パーカッシブ由来の立ち上がりとフル帯域フラックスを合わせて、ドラムに強いオンセット強度を作る
+    let mut onset_env: Vec<f32> = ft
+        .onset_env
+        .iter()
+        .zip(&deep.perc_onset)
+        .map(|(&f, &p)| 0.4 * f + 0.6 * p)
+        .collect();
+    normalize_max(&mut onset_env);
+
+    progress("オンセット検出・打楽器分類");
+    let raw_onsets = onset::pick_onsets(&onset_env, fr);
+    let onsets: Vec<Onset> = raw_onsets
+        .iter()
+        .map(|&(f, s)| Onset {
+            t: ftime(f),
+            strength: s,
+            kind: hpss::classify_onset(f, &deep.kick_env, &deep.snare_env, &deep.hihat_env),
+        })
         .collect();
 
     progress("テンポ・ビート推定");
-    let (bpm, tempo_confidence) = tempo::estimate_tempo(&ft.onset_env, fr);
-    let mut beat_frames = tempo::track_beats(&ft.onset_env, fr, bpm);
+    let (bpm, tempo_confidence) = tempo::estimate_tempo(&onset_env, fr);
+    let mut beat_frames = tempo::track_beats(&onset_env, fr, bpm);
     let rhythmic = beat_frames.len() >= 16 && tempo_confidence > 0.05;
     if !rhythmic {
         // リズムがはっきりしない曲 (アンビエント等) は 0.5 秒刻みの仮の格子で扱う
         let step = (0.5 * fr) as usize;
         beat_frames = (0..spec.frames).step_by(step.max(1)).collect();
     }
-    let phase = tempo::downbeat_phase(&beat_frames, &low, &ft.onset_env);
+    let (beats_per_bar, phase) = if rhythmic {
+        tempo::estimate_meter_and_phase(&beat_frames, &low, &onset_env)
+    } else {
+        (4, 0)
+    };
+    let meter = beats_per_bar.max(1) as usize;
     let beats: Vec<Beat> = beat_frames
         .iter()
         .enumerate()
-        .map(|(i, &f)| Beat { t: ftime(f), strength: ft.onset_env[f], downbeat: rhythmic && i % 4 == phase })
+        .map(|(i, &f)| Beat { t: ftime(f), strength: onset_env[f], downbeat: rhythmic && i % meter == phase })
         .collect();
 
-    progress("キー・コード推定");
-    let chroma = harmony::chroma(&spec);
+    progress("キー・拡張コード推定");
+    // HPSS でドラムを除いたハーモニックスペクトログラムからクロマを取る (和音精度が上がる)
+    let chroma = harmony::chroma(&deep.harmonic_spec);
     let key = harmony::estimate_key(&chroma);
     // 拍の区切り (先頭 0 と末尾を足す)
     let mut bounds: Vec<usize> = Vec::with_capacity(beat_frames.len() + 2);
@@ -71,9 +101,9 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
     bounds.push(spec.frames);
     let bound_times: Vec<f64> = bounds.iter().map(|&f| ftime(f).min(duration)).collect();
     let chord_labels = harmony::estimate_chords(&chroma, &bounds);
-    let chords = harmony::merge_chords(&chord_labels, &bound_times);
+    let chords = harmony::merge_chords(&chord_labels, &bound_times, key);
 
-    progress("曲構造の推定");
+    progress("曲構造・転調の推定");
     let vectors: Vec<Vec<f32>> = bounds
         .windows(2)
         .map(|w| {
@@ -84,8 +114,8 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
             }
             let norm = c.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
             let mut v: Vec<f32> = c.iter().map(|x| x / norm).collect();
-            for s in [&energy, &low, &mid, &high, &bright] {
-                v.push(2.0 * mean_range(s, a, b));
+            for s in [&energy, &low, &mid, &high, &bright, &percussive, &vocal] {
+                v.push(1.8 * mean_range(s, a, b));
             }
             v
         })
@@ -96,17 +126,76 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
         is_down.push(false);
     }
     is_down.extend(beats.iter().map(|b| b.downbeat));
-    let sections = structure::segment(
+    let (sections, beat_novelty) = structure::segment(
         &structure::BeatFeatures { vectors, energy: seg_energy },
         &bound_times,
         &is_down,
     );
+    let modulations = harmony::detect_modulations(&chroma, fr, &sections);
+
+    // 拍単位の新規性曲線をフレーム単位へ展開して滑らかにする
+    let mut novelty_frames = vec![0.0f32; spec.frames];
+    for (bi, w) in bounds.windows(2).enumerate() {
+        let nv = beat_novelty.get(bi).copied().unwrap_or(0.0);
+        let a = w[0].min(spec.frames);
+        let b = w[1].min(spec.frames);
+        for slot in &mut novelty_frames[a..b] {
+            *slot = nv;
+        }
+    }
+    let novelty_frames = moving_average(&novelty_frames, (0.6 * fr) as usize | 1);
+
+    progress("緊張度・進行パターン算出");
+    // フレーム単位の緊張度: 和声緊張度 + エネルギー上昇勾配 + 高域ノイズ感
+    let smooth_e = moving_average(&energy, (2.0 * fr) as usize | 1);
+    let mut chord_cursor = 0usize;
+    let mut tension = Vec::with_capacity(spec.frames);
+    for f in 0..spec.frames {
+        let t = ftime(f);
+        while chord_cursor + 1 < chords.len() && chords[chord_cursor].end <= t {
+            chord_cursor += 1;
+        }
+        let harm_t = chords
+            .get(chord_cursor)
+            .filter(|c| t >= c.start && t <= c.end)
+            .map(|c| c.tension)
+            .unwrap_or(0.25);
+        let prev_i = f.saturating_sub((1.5 * fr) as usize);
+        let slope = (smooth_e[f] - smooth_e[prev_i]).max(0.0) * 2.2;
+        let val = (0.45 * harm_t + 0.30 * slope + 0.25 * noisiness[f] * energy[f]).clamp(0.0, 1.0);
+        tension.push(val);
+    }
+
+    // 曲全体の統計サマリ
+    let total_h: f32 = deep.harmonic_rms.iter().sum();
+    let total_p: f32 = deep.percussive_rms.iter().sum();
+    let percussiveness = (total_p / (total_h + total_p + 1e-6) * 1.4).clamp(0.0, 1.0);
+    let syncopation = compute_syncopation(&beats, &onsets, rhythmic);
+    let dynamic_range = ((percentile(&rms_db, 0.95) - percentile(&rms_db, 0.15)) / 24.0).clamp(0.0, 1.0);
+    let unique_chords: HashSet<(u8, _)> = chords.iter().map(|c| (c.root, c.quality)).collect();
+    let change_rate = if duration > 1.0 { chords.len() as f32 / (duration as f32 / 2.0) } else { 0.0 };
+    let harmonic_complexity = (0.6 * (unique_chords.len() as f32 / 14.0).min(1.0) + 0.4 * change_rate.min(1.0)).clamp(0.0, 1.0);
+    let vocal_presence = mean(&vocal).clamp(0.0, 1.0);
+    let noisiness_mean = mean(&deep.noisiness).clamp(0.0, 1.0);
+    let progressions = harmony::detect_progressions(&chords, key);
+
+    let summary = MusicSummary {
+        percussiveness,
+        syncopation,
+        dynamic_range,
+        harmonic_complexity,
+        vocal_presence,
+        noisiness: noisiness_mean,
+        progressions,
+    };
 
     progress("エンベロープ生成");
     // 描画用には ~43fps で十分 (60fps 描画時は補間する)
     let step = 2;
     let q = |v: &[f32]| -> Vec<u8> {
-        v.chunks(step).map(|c| (c.iter().cloned().fold(0.0, f32::max) * 255.0).round() as u8).collect()
+        v.chunks(step)
+            .map(|c| (c.iter().cloned().fold(0.0, f32::max).clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect()
     };
     let envelope = Envelope {
         fps: fr / step as f32,
@@ -115,20 +204,58 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
         mid: q(&mid),
         high: q(&high),
         brightness: q(&bright),
-        onset: q(&ft.onset_env),
+        onset: q(&onset_env),
+        sub_bass: q(&sub_bass),
+        percussive: q(&percussive),
+        vocal: q(&vocal),
+        noisiness: q(&noisiness),
+        tension: q(&tension),
+        pitch: q(&deep.pitch),
+        snare: q(&deep.snare_env),
+        novelty: q(&novelty_frames),
     };
 
     MusicFeatures {
         duration,
         bpm: if rhythmic { bpm } else { 0.0 },
         tempo_confidence,
+        beats_per_bar,
         key,
         beats,
         onsets,
         chords,
         sections,
         envelope,
+        modulations,
+        summary,
     }
+}
+
+/// 拍の格子に対するオンセットの裏拍率 (シンコペーション度 0..1) を推定する。
+fn compute_syncopation(beats: &[Beat], onsets: &[Onset], rhythmic: bool) -> f32 {
+    if !rhythmic || beats.len() < 4 || onsets.is_empty() {
+        return 0.0;
+    }
+    let mut on_w = 0.0f32;
+    let mut off_w = 0.0f32;
+    let mut bi = 0usize;
+    for o in onsets {
+        while bi + 1 < beats.len() && beats[bi + 1].t <= o.t {
+            bi += 1;
+        }
+        if bi + 1 >= beats.len() {
+            break;
+        }
+        let span = (beats[bi + 1].t - beats[bi].t).max(1e-3);
+        let ph = ((o.t - beats[bi].t) / span).clamp(0.0, 1.0);
+        // 拍頭付近 (±18%) なら表拍、中間付近 (0.28..0.72) なら裏拍・シンコペーション
+        if !(0.18..=0.82).contains(&ph) {
+            on_w += o.strength;
+        } else if (0.28..=0.72).contains(&ph) {
+            off_w += o.strength;
+        }
+    }
+    (off_w / (on_w + off_w + 1e-6)).clamp(0.0, 1.0)
 }
 
 /// 簡易ダウンサンプル: 整数比で平均を取る (平均は粗いローパスを兼ねる)。

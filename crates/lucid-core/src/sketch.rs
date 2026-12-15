@@ -30,6 +30,10 @@ pub enum Prim {
     Tree,
     Bird,
     Knot,
+    Blade,
+    Circuit,
+    Gear,
+    Prism,
 }
 
 /// 部品の動き。
@@ -50,7 +54,7 @@ pub enum Motion {
 }
 
 impl Prim {
-    pub const ALL: [Prim; 20] = [
+    pub const ALL: [Prim; 24] = [
         Prim::Sphere,
         Prim::Ring,
         Prim::Spiral,
@@ -71,6 +75,10 @@ impl Prim {
         Prim::Tree,
         Prim::Bird,
         Prim::Knot,
+        Prim::Blade,
+        Prim::Circuit,
+        Prim::Gear,
+        Prim::Prism,
     ];
 
     pub fn name(self) -> &'static str {
@@ -89,7 +97,7 @@ impl Prim {
             "circle" | "halo" | "loop" => Prim::Ring,
             "swirl" | "vortex" | "galaxy" | "whirl" => Prim::Spiral,
             "sea" | "ocean" | "water" | "river" | "line" => Prim::Wave,
-            "sun" | "burst" | "light" | "beam" => Prim::Rays,
+            "sun" | "burst" | "light" | "beam" | "laser" => Prim::Rays,
             "box" | "building" | "house" | "city" => Prim::Cube,
             "triangle" | "cone" => Prim::Pyramid,
             "tower" | "pillar" | "column" | "tube" => Prim::Cylinder,
@@ -102,14 +110,18 @@ impl Prim {
             "plant" | "branch" | "forest" => Prim::Tree,
             "wing" | "butterfly" | "feather" => Prim::Bird,
             "chain" | "rope" | "tangle" => Prim::Knot,
+            "sword" | "katana" | "knife" | "bolt" | "lightning" | "slash" => Prim::Blade,
+            "cyber" | "chip" | "hex" | "hexagon" | "matrix" | "data" | "node" => Prim::Circuit,
+            "clock" | "cog" | "wheel" | "watch" | "time" => Prim::Gear,
+            "crystal" | "diamond" | "glass" | "mirror" | "shard" | "gem" => Prim::Prism,
             _ => return None,
         })
     }
 }
 
-const NAMES_P: [&str; 20] = [
+const NAMES_P: [&str; 24] = [
     "sphere", "ring", "spiral", "wave", "star", "heart", "cube", "pyramid", "cylinder", "rays", "grid", "flower", "drop", "moon", "rain",
-    "sparkles", "mountain", "tree", "bird", "knot",
+    "sparkles", "mountain", "tree", "bird", "knot", "blade", "circuit", "gear", "prism",
 ];
 
 impl Motion {
