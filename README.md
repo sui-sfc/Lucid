@@ -6,6 +6,16 @@
 
 - 設計と技術選定の解説: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
+### サイバーパンク音楽デッキ (NEURAL DECK / CONFIG)
+
+起動すると、3D サイバー空間の上に透過ホログラム UI を重ねた **NEURAL DECK** メイン画面が開きます。フォルダを指定するだけで楽曲ライブラリを構築でき (**既定では `.lrc` / `.txt` 歌詞ファイル付きの曲のみ読み込み**)、右上の透過ライブ窓で 3D ワイヤーを眺めながら選曲・検索・連続再生・音量記憶・各種設定変更まで GUI だけで完結します。
+
+| NEURAL DECK × CYBERPUNK (ライブラリ＋透過ライブ窓) | NEURAL DECK × NEON TOKYO (テーマ連動 UI) |
+|---|---|
+| ![deck cyberpunk](docs/images/deck_cyberpunk.jpg) | ![deck tokyo](docs/images/deck_neontokyo.jpg) |
+| SYSTEM CONFIG (全設定 GUI コンソール) | STAGE 没入モード (フローティングドック表示) |
+| ![deck config](docs/images/deck_config.jpg) | ![stage dock](docs/images/stage_dock.jpg) |
+
 ### サイバーパンク表現 (CYBER WIRE / CYBER GRID / テーマ切替)
 
 2 段 HDR ピラミッドブルーム・3D ネオン透視グリッド・メガシティ FFT スカイライン・色収差/グリッチ・ホログラムワイヤー・先読みセクションタイムライン HUD を組み合わせたサイバーパンク空間で描画します。`V` でモード、`T` でカラーテーマ、`G` でエフェクト強度をいつでも切り替えられます。
@@ -61,34 +71,40 @@
 
 ## 使い方
 
-1. `lucid.exe` を起動する
-2. 音声ファイル (MP3 / FLAC / WAV / OGG / M4A など) をウィンドウにドラッグ＆ドロップするか、`O` キーで開く
-3. 解析 (数秒) が終わると再生が始まる
+1. `lucid.exe` を起動する (**NEURAL DECK** メイン画面が開きます)
+2. `[+ FOLDER]` ボタンまたはフォルダのドラッグ＆ドロップで音楽フォルダを指定する (既定では同名 `.lrc` / `.txt` 歌詞ファイル付きの曲のみ一覧化します。`LYRICS ONLY` ボタンで全曲表示へ切替可能)
+3. 一覧から曲をクリックすると解析 (数秒) のあと再生が始まります。右上の透過ライブ窓または `[02 STAGE]` / `Tab` キーでフルスクリーン没入ビジュアライザーへ移行できます
+4. 音量は自動で記憶され、次の曲や次回起動時にもそのまま引き継がれます。表示・再生・ライブラリ・LLM などの全設定は `[03 CONFIG]` タブ (`,` キー) から GUI で操作できます
 
-歌詞を使うには、音声と**同じ名前の `.lrc`** を同じフォルダに置いてください (例: `song.mp3` と `song.lrc`)。見つからない場合は LRCLIB (無料・登録不要の歌詞データベース) を曲名で検索します。
+単体の音声ファイル (MP3 / FLAC / WAV / OGG / M4A など) をドラッグ＆ドロップ、または `O` キー / `[OPEN FILE]` から直接開くこともできます。歌詞が無い場合は LRCLIB (無料・登録不要の歌詞データベース) を曲名で検索します。
 
 | キー | 動作 |
 |---|---|
+| Tab | デッキ画面 (`DECK`) / ステージ没入画面 (`STAGE`) の切替 |
+| , (カンマ) | システム設定画面 (`CONFIG`) の開閉 |
+| / | ライブラリ検索ボックスへフォーカス (`DECK` 画面) |
 | Space | 再生 / 一時停止 |
 | ← / → | 5 秒戻る / 進む |
-| ↑ / ↓ | 音量 |
+| ↑ / ↓ | 音量 (自動記憶して次の曲・次回起動へ引き継ぎ) |
+| M | ミュート切替 |
+| [ / ] | 前の曲 / 次の曲 |
 | F / F11 | 全画面 |
-| Esc | 全画面を解除 (通常時は終了) |
-| O | ファイルを開く |
-| V | 表示モード切替 (CYBER WIRE / CYBER GRID / AURORA) |
-| T | カラーテーマ切替 (CYBERPUNK / NEON TOKYO / NETRUNNER / ORIGINAL) |
-| G | ポストエフェクト強度切替 (NORMAL / OVERDRIVE / MINIMAL) |
+| Esc | 全画面解除 / 設定を閉じる (通常時は終了) |
+| O | 単体の音声ファイルを開く |
+| V | 表示モード切替 (`CYBER WIRE` / `CYBER GRID` / `AURORA`) |
+| T | カラーテーマ切替 (`CYBERPUNK` / `NEON TOKYO` / `NETRUNNER` / `ORIGINAL`) |
+| G | ポストエフェクト強度切替 (`NORMAL` / `OVERDRIVE` / `MINIMAL`) |
 | L | 歌詞の表示切替 |
 | H | テレメトリ HUD・先読みタイムラインの表示切替 |
 | R | 解析をやり直す |
 
-コマンドライン: `lucid.exe [ファイル] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-model 名前] [--llm-endpoint URL] [--mode wire|grid|aurora] [--theme cyberpunk|tokyo|matrix|original] [--fx normal|overdrive|minimal]`
+コマンドライン: `lucid.exe [音声ファイルまたはフォルダ] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-model 名前] [--llm-endpoint URL] [--mode wire|grid|aurora] [--theme cyberpunk|tokyo|matrix|original] [--fx normal|overdrive|minimal]`
 - `--offline`: 歌詞のネット検索をしない (手元の LLM サーバーは使う)
 - `--reanalyze`: 解析キャッシュを使わない
 - `--start 秒`: 指定した位置から再生する
 - `--no-llm`: ローカル LLM を使わない
 - `--llm-model 名前` / `--llm-endpoint URL`: 使うモデルとサーバーを指定する (設定ファイルより優先)
-- `--mode` / `--theme` / `--fx`: 起動時の表示モード・カラーテーマ・ポストエフェクト強度を指定する (`V` / `T` / `G` キーでの変更は設定ファイルへ自動保存)
+- `--mode` / `--theme` / `--fx`: 起動時の表示モード・カラーテーマ・ポストエフェクト強度を指定する (`V` / `T` / `G` キーや GUI での変更は設定ファイルへ自動保存)
 
 ### ローカル LLM で歌詞を解析する (任意)
 
@@ -104,17 +120,20 @@
 
 LM Studio (localhost:1234) や llama.cpp の `llama-server` (localhost:8080) も、OpenAI 互換 API として自動で探します。
 
-- **再生はすぐ始まります**: まず辞書の解析で再生を始め、裏で LLM が歌詞を解析し終えたら絵コンテに差し替えます。進み具合は情報表示 (H) に出ます。解析結果はキャッシュされるので、2 回目からは待ちません
+- **再生はすぐ始まります**: まず辞書の解析で再生を始め、裏で LLM が歌詞を解析し終えたら絵コンテに差し替えます。進み具合は情報表示 (H) やデッキ画面に出ます。解析結果はキャッシュされるので、2 回目からは待ちません
 - **時間の目安**: 7B モデルで 1 曲 (同じ行の繰り返しを除いて 30 行程度) あたり、GPU で数十秒〜1 分程度、CPU だけだと数分以上かかる見込みです (実機では未計測)
-- **設定ファイル**: `%APPDATA%\Lucid\config.json` (初回起動時に作られます)
+- **設定ファイル**: `%APPDATA%\Lucid\config.json` (初回起動時に作られます。GUI 設定画面 `[03 CONFIG]` からも編集可能)
   ```json
   {
     "llm": { "enabled": true, "endpoint": null, "model": null, "timeout_secs": 180, "batch": 8 },
-    "visual": { "mode": "wire", "theme": "cyberpunk", "fx": "normal" }
+    "visual": { "mode": "cyberwire", "theme": "cyberpunk", "fx": "normal", "show_hud": true, "show_lyrics": true },
+    "audio": { "volume": 0.85, "repeat": "all", "shuffle": false, "auto_next": true },
+    "library": { "folder": null, "lyrics_only": true, "recursive": true },
+    "analysis": { "offline": false }
   }
   ```
   `model` が空なら、サーバーにあるモデルから Qwen → Gemma → Llama → Mistral → Phi の順に選びます (埋め込み専用モデルは除外)
-- LLM を入れたあと、前に辞書で解析した曲は自動で LLM 解析し直されます。モデルを替えたときは R キーで解析し直してください
+- LLM を入れたあと、前に辞書で解析した曲は自動で LLM 解析し直されます。モデルを替えたときは R キーまたは設定画面の `FORCE REANALYZE` で解析し直してください
 
 ## ビルド
 
@@ -143,7 +162,7 @@ cargo run --release -p lucid-core --bin lucid-analyze -- song.mp3 --json score.j
 テスト:
 
 ```bash
-cargo test --release -p lucid-core
+cargo test --release --workspace
 ```
 
 ## 構成
@@ -151,14 +170,16 @@ cargo test --release -p lucid-core
 ```
 crates/
   lucid-core/   解析エンジン (デコード・特徴量・歌詞・演出・Visual Score)
-  lucid/        Windows アプリ (再生・描画・歌詞表示)
+  lucid/        Windows アプリ (再生・サイバーパンクデッキ UI・HDR 描画・歌詞表示)
 docs/
   ARCHITECTURE.md  設計と技術選定の解説
 ```
 
 ## ロードマップ
 
-- [x] ローカル音声ファイルの再生と事前解析
+- [x] ローカル音声ファイルの再生と事前解析、音量の自動記憶＆次曲/次回起動引き継ぎ
+- [x] フォルダ指定による音楽ライブラリ一覧 (既定で歌詞ファイルありのみ読み込み・インクリメンタル検索・連続再生/シャッフル/リピート)
+- [x] サイバーパンク・ホログラム音楽デッキ (`NEURAL DECK`) と全設定 GUI コンソール (`CONFIG`)
 - [x] テンポ (高速アニソン倍速補正) / ビート / 拍子 (3/4・4/4) / キー / 拡張コード (7th・sus4・dim) / コード進行 (王道・丸サ・小室等) / 転調 / 曲構造 / HPSS 音源分離の推定
 - [x] LRC 歌詞 (拡張 LRC の単語タイミング対応) と LRCLIB からの取得
 - [x] 歌詞のムード・モチーフ解析 (アニソン・ボカロ・サイバーパンク頻出語を含む約 1,000 語のオフライン辞書)

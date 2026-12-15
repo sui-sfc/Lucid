@@ -31,3 +31,8 @@ fn bloom_shader_is_valid() {
 fn post_shader_is_valid() {
     validate("post.wgsl", include_str!("../src/shaders/post.wgsl"));
 }
+
+#[test]
+fn ui_shader_is_valid() {
+    validate("ui.wgsl", include_str!("../src/shaders/ui.wgsl"));
+}

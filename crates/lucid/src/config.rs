@@ -1,10 +1,14 @@
 //! 設定ファイル (`%APPDATA%\Lucid\config.json`)。
 //!
-//! 無ければ既定値で作るので、利用者はそれを書き換えればよい。読めない・壊れているときは既定値で動く。
+//! 無ければ既定値で作るので、利用者はそれを書き換えるか GUI 設定画面から変更できる。
+//! 読めない・壊れているときは既定値で動く。
 //! ```json
 //! {
 //!   "llm": { "enabled": true, "endpoint": null, "model": null, "timeout_secs": 180, "batch": 8 },
-//!   "visual": { "mode": "cyberwire", "theme": "cyberpunk", "fx": "normal" }
+//!   "visual": { "mode": "cyberwire", "theme": "cyberpunk", "fx": "normal", "show_hud": true, "show_lyrics": true },
+//!   "audio": { "volume": 0.85, "repeat": "all", "shuffle": false, "auto_next": true },
+//!   "library": { "folder": null, "lyrics_only": true, "recursive": true },
+//!   "analysis": { "offline": false }
 //! }
 //! ```
 
@@ -12,7 +16,7 @@ use lucid_core::lyrics::llm::LlmConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// 描画モード・カラーテーマ・ポストエフェクト強度の保存設定。
+/// 描画モード・カラーテーマ・ポストエフェクト強度・表示トグルの保存設定。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VisualConfig {
@@ -22,12 +26,110 @@ pub struct VisualConfig {
     pub theme: String,
     /// "normal" | "overdrive" | "minimal"
     pub fx: String,
+    /// ステージ画面でテレメトリ HUD とフレーム枠を表示する
+    pub show_hud: bool,
+    /// 歌詞を表示する
+    pub show_lyrics: bool,
 }
 
 impl Default for VisualConfig {
     fn default() -> Self {
-        Self { mode: "cyberwire".into(), theme: "cyberpunk".into(), fx: "normal".into() }
+        Self {
+            mode: "cyberwire".into(),
+            theme: "cyberpunk".into(),
+            fx: "normal".into(),
+            show_hud: true,
+            show_lyrics: true,
+        }
     }
+}
+
+/// リピートモード。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "list" => Self::All,
+            "one" | "single" | "track" => Self::One,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::One => "one",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::All => "ALL",
+            Self::One => "ONE",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+}
+
+/// 音量と再生動作の保存設定。再生時の音量を記憶して次の曲・次回起動にも引き継ぐ。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    /// マスター音量 (0.0 ..= 1.5、既定 0.85)
+    pub volume: f32,
+    /// リピートモード: "off" | "all" | "one"
+    pub repeat: String,
+    /// シャッフル再生
+    pub shuffle: bool,
+    /// 曲終了時にライブラリの次の曲へ自動遷移する
+    pub auto_next: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self { volume: 0.85, repeat: "all".into(), shuffle: false, auto_next: true }
+    }
+}
+
+/// フォルダライブラリの設定。デフォルトでは歌詞があるファイルだけを読み込む。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibraryConfig {
+    /// ライブラリとして表示するフォルダ
+    pub folder: Option<PathBuf>,
+    /// true のとき同名の .lrc / .txt 歌詞ファイルが存在する曲だけを読み込む (既定 true)
+    pub lyrics_only: bool,
+    /// サブフォルダも再帰的にスキャンする (既定 true)
+    pub recursive: bool,
+}
+
+impl Default for LibraryConfig {
+    fn default() -> Self {
+        Self { folder: None, lyrics_only: true, recursive: true }
+    }
+}
+
+/// 解析・ネットワーク歌詞取得の保存設定。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalysisConfig {
+    /// true のとき LRCLIB によるオンライン歌詞検索を行わない
+    pub offline: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -37,6 +139,12 @@ pub struct Config {
     pub llm: LlmConfig,
     /// 表示モード・カラーテーマ・ポストエフェクト設定
     pub visual: VisualConfig,
+    /// 音量・連続再生・シャッフル・リピート設定
+    pub audio: AudioConfig,
+    /// フォルダライブラリ設定
+    pub library: LibraryConfig,
+    /// 音楽・歌詞解析設定
+    pub analysis: AnalysisConfig,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -55,10 +163,10 @@ pub fn load() -> Config {
     }
 }
 
-/// 表示設定だけを書き戻す。ファイルの他の項目は、ファイルにある値のまま残す
-/// (起動オプション `--llm-model` などの一時的な上書きを保存しないため)。
+/// 既存ファイルを読んで指定した項目だけを書き戻す。
+/// 起動オプション (`--llm-model` や `--offline` 等) の一時的な上書きを誤って永続化しないための仕組み。
 /// ファイルが壊れていて読めないときは、利用者の書いた内容を消さないよう何もしない。
-pub fn save_visual(v: &VisualConfig) {
+pub fn update(edit: impl FnOnce(&mut Config)) {
     let Some(p) = path() else { return };
     let mut c = match std::fs::read(&p) {
         Ok(b) => match serde_json::from_slice::<Config>(&b) {
@@ -67,13 +175,62 @@ pub fn save_visual(v: &VisualConfig) {
         },
         Err(_) => Config::default(),
     };
-    c.visual = v.clone();
+    edit(&mut c);
     save(&c);
+}
+
+pub fn save_visual(v: &VisualConfig) {
+    let v = v.clone();
+    update(|c| c.visual = v);
+}
+
+pub fn save_audio(a: &AudioConfig) {
+    let a = a.clone();
+    update(|c| c.audio = a);
+}
+
+pub fn save_library(l: &LibraryConfig) {
+    let l = l.clone();
+    update(|c| c.library = l);
+}
+
+pub fn save_llm_enabled(enabled: bool) {
+    update(|c| c.llm.enabled = enabled);
+}
+
+pub fn save_offline(offline: bool) {
+    update(|c| c.analysis.offline = offline);
 }
 
 pub fn save(c: &Config) {
     let Some(p) = path() else { return };
     if let (Some(dir), Ok(json)) = (p.parent(), serde_json::to_string_pretty(c)) {
         let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&p, json));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_filter_lyrics_only_and_preserve_volume() {
+        let cfg = Config::default();
+        assert!(cfg.library.lyrics_only);
+        assert!(cfg.library.recursive);
+        assert!((cfg.audio.volume - 0.85).abs() < 1e-6);
+        assert_eq!(RepeatMode::parse(&cfg.audio.repeat), RepeatMode::All);
+    }
+
+    #[test]
+    fn legacy_json_loads_with_safe_defaults() {
+        let legacy = r#"{ "llm": { "enabled": false }, "visual": { "mode": "aurora" } }"#;
+        let cfg: Config = serde_json::from_str(legacy).unwrap();
+        assert!(!cfg.llm.enabled);
+        assert_eq!(cfg.visual.mode, "aurora");
+        assert!(cfg.visual.show_hud);
+        assert!(cfg.visual.show_lyrics);
+        assert!(cfg.library.lyrics_only);
+        assert!((cfg.audio.volume - 0.85).abs() < 1e-6);
     }
 }

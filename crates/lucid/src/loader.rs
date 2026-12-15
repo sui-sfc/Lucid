@@ -144,3 +144,8 @@ fn cache_path(path: &Path) -> Option<PathBuf> {
     }
     Some(dirs::cache_dir()?.join("Lucid").join("scores").join(format!("{h:016x}.json")))
 }
+
+/// この音声ファイルに対応する解析キャッシュが既に存在するか。
+pub fn has_cache(path: &Path) -> bool {
+    cache_path(path).is_some_and(|p| p.is_file())
+}

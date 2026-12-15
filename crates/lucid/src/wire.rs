@@ -69,6 +69,10 @@ pub struct Frame<'a> {
     pub spectrum: &'a [f32; 64],
     pub wire_alpha: f32,
     pub show_hud_frame: bool,
+    /// NDC 座標オフセット ([0.0, 0.0] が画面中央。DECK モードではライブ窓の中心へ移す)
+    pub view_offset: [f32; 2],
+    /// 投影スケール (1.0 が標準。DECK モードでは窓に収まるよう縮小)
+    pub view_scale: f32,
 }
 
 impl WireLayer {
@@ -240,7 +244,11 @@ impl WireLayer {
                 return None;
             }
             let fl = 2.3;
-            Some((p.x * fl / z / f.aspect, p.y * fl / z, z))
+            Some((
+                p.x * fl / z / f.aspect * f.view_scale + f.view_offset[0],
+                p.y * fl / z * f.view_scale + f.view_offset[1],
+                z,
+            ))
         };
 
         let break_alpha = break_age.map(|a| 0.16 + 0.84 * (-a * 0.7).exp()).unwrap_or(1.0);
