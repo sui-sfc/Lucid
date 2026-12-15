@@ -4,6 +4,8 @@
 
 再生前に曲全体を解析し、テンポ・キー・コード・曲構造 (サビの位置) と歌詞のムードから「演出の台本 (Visual Score)」を作ります。そのうえで、サビの手前で光を溜め、サビの頭で弾けさせるといった先読みの演出をします。歌詞が無い曲でも、音だけから演出を組み立てます。
 
+**[⬇ Windows 版をダウンロード (最新リリース)](https://github.com/sui-sfc/Lucid/releases/latest/download/lucid-windows-x64.zip)** ・ [リリース一覧](https://github.com/sui-sfc/Lucid/releases)
+
 - 設計と技術選定の解説: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 ### サイバーパンク音楽デッキ (NEURAL DECK / CONFIG)
@@ -64,11 +66,14 @@
 
 ## ダウンロード
 
+**[最新リリースの zip をダウンロード](https://github.com/sui-sfc/Lucid/releases/latest/download/lucid-windows-x64.zip)** して展開し、`lucid.exe` を起動します (ログイン不要)。過去の版や変更点は [Releases ページ](https://github.com/sui-sfc/Lucid/releases) にあります。
+
+開発中の最新版 (リリース前) を試すとき:
 1. GitHub のリポジトリの **Actions** タブを開く
 2. 「Windows build」の最新の成功した実行 (緑のチェック) を開く
 3. ページ下部の **Artifacts** にある `lucid-windows-x64` をダウンロードして展開する (GitHub へのログインが必要)
 
-`v0.1.0` のようなタグを打つと **Releases** ページにも zip が添付されます。
+リリースは `v0.1.0` のようなタグを打つと自動で作られ、zip が添付されます。
 署名していない exe なので、初回は Windows SmartScreen の警告が出ることがあります (「詳細情報」→「実行」)。
 
 ## 使い方
