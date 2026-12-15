@@ -10,11 +10,11 @@
 
 起動すると、3D サイバー空間の上に透過ホログラム UI を重ねた **NEURAL DECK** メイン画面が開きます。フォルダを指定するだけで楽曲ライブラリを構築でき (**既定では `.lrc` / `.txt` 歌詞ファイル付きの曲のみ読み込み**)、右上の透過ライブ窓で 3D ワイヤーを眺めながら選曲・検索・連続再生・音量記憶・各種設定変更まで GUI だけで完結します。
 
-| NEURAL DECK × CYBERPUNK (ライブラリ＋透過ライブ窓) | NEURAL DECK × NEON TOKYO (テーマ連動 UI) |
+| NEURAL DECK × CYBERPUNK (ライブラリ＋透過ライブ窓) | SYSTEM CONFIG (全設定 GUI コンソール) |
 |---|---|
-| ![deck cyberpunk](docs/images/deck_cyberpunk.jpg) | ![deck tokyo](docs/images/deck_neontokyo.jpg) |
-| SYSTEM CONFIG (全設定 GUI コンソール) | STAGE 没入モード (フローティングドック表示) |
-| ![deck config](docs/images/deck_config.jpg) | ![stage dock](docs/images/stage_dock.jpg) |
+| ![deck cyberpunk](docs/images/deck_cyberpunk.jpg) | ![deck config](docs/images/deck_config.jpg) |
+| 曲解析連動カットイン歌詞 (左スライド帯 × 電脳コア) | ドロップ中央インパクト (ワイド帯 × 交差する刃) |
+| ![cutin left](docs/images/cutin_left.jpg) | ![cutin impact](docs/images/cutin_impact.jpg) |
 
 ### サイバーパンク表現 (CYBER WIRE / CYBER GRID / テーマ切替)
 
@@ -126,7 +126,7 @@ LM Studio (localhost:1234) や llama.cpp の `llama-server` (localhost:8080) も
   ```json
   {
     "llm": { "enabled": true, "endpoint": null, "model": null, "timeout_secs": 180, "batch": 8 },
-    "visual": { "mode": "cyberwire", "theme": "cyberpunk", "fx": "normal", "show_hud": true, "show_lyrics": true },
+    "visual": { "mode": "cyberwire", "theme": "cyberpunk", "fx": "normal", "motion": "balanced", "lyric_kinetic": true, "show_hud": true, "show_lyrics": true },
     "audio": { "volume": 0.85, "repeat": "all", "shuffle": false, "auto_next": true },
     "library": { "folder": null, "lyrics_only": true, "recursive": true },
     "analysis": { "offline": false }

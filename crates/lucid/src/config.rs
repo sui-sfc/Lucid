@@ -16,6 +16,51 @@ use lucid_core::lyrics::llm::LlmConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// ワイヤーアニメーションの動きの激しさプリセット。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionLevel {
+    /// 静か・シルエット可読性最優先
+    Calm,
+    /// 標準・具象はくっきり、幾何形状は高速回転するメリハリ調整
+    Balanced,
+    /// ダイナミック・ライブ感強め
+    Dynamic,
+}
+
+impl MotionLevel {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "calm" | "low" | "gentle" => Self::Calm,
+            "dynamic" | "high" | "intense" => Self::Dynamic,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Calm => "calm",
+            Self::Balanced => "balanced",
+            Self::Dynamic => "dynamic",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Calm => "CALM",
+            Self::Balanced => "BALANCED",
+            Self::Dynamic => "DYNAMIC",
+        }
+    }
+
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Calm => 0.58,
+            Self::Balanced => 1.0,
+            Self::Dynamic => 1.42,
+        }
+    }
+}
+
 /// 描画モード・カラーテーマ・ポストエフェクト強度・表示トグルの保存設定。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -26,6 +71,10 @@ pub struct VisualConfig {
     pub theme: String,
     /// "normal" | "overdrive" | "minimal"
     pub fx: String,
+    /// ワイヤーの動きの激しさ: "calm" | "balanced" | "dynamic"
+    pub motion: String,
+    /// 曲解析連動のカットイン・キネティック歌詞演出 (既定 true)
+    pub lyric_kinetic: bool,
     /// ステージ画面でテレメトリ HUD とフレーム枠を表示する
     pub show_hud: bool,
     /// 歌詞を表示する
@@ -38,6 +87,8 @@ impl Default for VisualConfig {
             mode: "cyberwire".into(),
             theme: "cyberpunk".into(),
             fx: "normal".into(),
+            motion: "balanced".into(),
+            lyric_kinetic: true,
             show_hud: true,
             show_lyrics: true,
         }

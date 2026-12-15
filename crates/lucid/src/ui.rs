@@ -4,7 +4,7 @@
 //! `glyphon` のクリッピング対応テキストだけで、背景の 3D HDR サイバーパンク空間と完全に融合する
 //! インタラクティブな音楽再生＆設定コンソールを構成する。
 
-use crate::config::RepeatMode;
+use crate::config::{MotionLevel, RepeatMode};
 use crate::library::{LibraryTrack, LyricsKind};
 use crate::render::UiRect;
 use crate::render::text::{UiAlign, UiLabel};
@@ -42,6 +42,8 @@ pub enum UiAction {
     SetMode(VisualMode),
     SetTheme(Theme),
     SetFx(FxLevel),
+    SetMotion(MotionLevel),
+    ToggleLyricKinetic,
     ToggleLyrics,
     ToggleHud,
     CycleRepeat,
@@ -84,6 +86,8 @@ pub struct UiContext<'a> {
     pub mode: VisualMode,
     pub theme: Theme,
     pub fx: FxLevel,
+    pub motion: MotionLevel,
+    pub lyric_kinetic: bool,
     pub show_hud: bool,
     pub show_lyrics: bool,
     pub volume: f32,
@@ -1639,7 +1643,7 @@ impl UiState {
 
         // === 01 // VISUAL ENGINE ===
         self.draw_config_card(c1, "01 // VISUAL ENGINE", pal, clip, clip_i, rects, labels);
-        let mut y = c1[1] + 42.0;
+        let mut y = c1[1] + 40.0;
         let x0 = c1[0] + 18.0;
         let cw = c1[2] - 36.0;
 
@@ -1651,10 +1655,10 @@ impl UiState {
         ];
         let mw = (cw - 16.0) / 3.0;
         for (i, (l, m)) in modes.iter().enumerate() {
-            let r = [x0 + i as f32 * (mw + 8.0), y + 17.0, mw, 28.0];
-            self.push_button(r, clip, clip_i, l, 11.5, ctx.mode == *m, self.hovered(r, clip), 1.0, pal.primary, pal, UiAction::SetMode(*m), rects, labels);
+            let r = [x0 + i as f32 * (mw + 8.0), y + 15.0, mw, 25.0];
+            self.push_button(r, clip, clip_i, l, 11.0, ctx.mode == *m, self.hovered(r, clip), 1.0, pal.primary, pal, UiAction::SetMode(*m), rects, labels);
         }
-        y += 53.0;
+        y += 45.0;
 
         self.config_row_label("COLOR THEME", x0, y, cw, pal, clip_i, labels);
         let themes = [
@@ -1665,33 +1669,59 @@ impl UiState {
         ];
         let tw = (cw - 24.0) / 4.0;
         for (i, (l, t)) in themes.iter().enumerate() {
-            let r = [x0 + i as f32 * (tw + 8.0), y + 17.0, tw, 28.0];
+            let r = [x0 + i as f32 * (tw + 8.0), y + 15.0, tw, 25.0];
             self.push_button(r, clip, clip_i, l, 10.5, ctx.theme == *t, self.hovered(r, clip), 1.0, pal.secondary, pal, UiAction::SetTheme(*t), rects, labels);
         }
-        y += 53.0;
+        y += 45.0;
 
-        self.config_row_label("POST FX INTENSITY", x0, y, cw, pal, clip_i, labels);
+        self.config_row_label("WIRE MOTION & POST FX", x0, y, cw, pal, clip_i, labels);
+        let motions = [
+            ("CALM", MotionLevel::Calm),
+            ("BALANCED", MotionLevel::Balanced),
+            ("DYNAMIC", MotionLevel::Dynamic),
+        ];
+        for (i, (l, ml)) in motions.iter().enumerate() {
+            let r = [x0 + i as f32 * (mw + 8.0), y + 15.0, mw, 24.0];
+            self.push_button(r, clip, clip_i, l, 10.5, ctx.motion == *ml, self.hovered(r, clip), 1.0, pal.primary, pal, UiAction::SetMotion(*ml), rects, labels);
+        }
+        y += 43.0;
+
         let fxs = [
-            ("MINIMAL", FxLevel::Minimal),
-            ("NORMAL", FxLevel::Normal),
-            ("OVERDRIVE", FxLevel::Overdrive),
+            ("FX: MINIMAL", FxLevel::Minimal),
+            ("FX: NORMAL", FxLevel::Normal),
+            ("FX: OVERDRIVE", FxLevel::Overdrive),
         ];
         for (i, (l, f)) in fxs.iter().enumerate() {
-            let r = [x0 + i as f32 * (mw + 8.0), y + 17.0, mw, 27.0];
-            self.push_button(r, clip, clip_i, l, 11.0, ctx.fx == *f, self.hovered(r, clip), 1.0, pal.gold, pal, UiAction::SetFx(*f), rects, labels);
+            let r = [x0 + i as f32 * (mw + 8.0), y, mw, 24.0];
+            self.push_button(r, clip, clip_i, l, 10.5, ctx.fx == *f, self.hovered(r, clip), 1.0, pal.gold, pal, UiAction::SetFx(*f), rects, labels);
         }
-        y += 52.0;
+        y += 30.0;
 
-        if y + 28.0 <= c1[1] + c1[3] - 8.0 {
-            let hw = (cw - 10.0) * 0.5;
-            let r_lyr = [x0, y, hw, 28.0];
-            let r_hud = [x0 + hw + 10.0, y, hw, 28.0];
+        if y + 25.0 <= c1[1] + c1[3] - 6.0 {
+            let r_kin = [x0, y, mw, 25.0];
+            let r_lyr = [x0 + mw + 8.0, y, mw, 25.0];
+            let r_hud = [x0 + (mw + 8.0) * 2.0, y, mw, 25.0];
+            self.push_button(
+                r_kin,
+                clip,
+                clip_i,
+                if ctx.lyric_kinetic { "LYRIC: CUT-IN" } else { "LYRIC: CLASSIC" },
+                10.5,
+                ctx.lyric_kinetic,
+                self.hovered(r_kin, clip),
+                1.0,
+                pal.secondary,
+                pal,
+                UiAction::ToggleLyricKinetic,
+                rects,
+                labels,
+            );
             self.push_button(
                 r_lyr,
                 clip,
                 clip_i,
-                if ctx.show_lyrics { "LYRICS OVERLAY: ON" } else { "LYRICS OVERLAY: OFF" },
-                11.0,
+                if ctx.show_lyrics { "LYRICS: ON" } else { "LYRICS: OFF" },
+                10.5,
                 ctx.show_lyrics,
                 self.hovered(r_lyr, clip),
                 1.0,
@@ -1705,8 +1735,8 @@ impl UiState {
                 r_hud,
                 clip,
                 clip_i,
-                if ctx.show_hud { "STAGE HUD: ON" } else { "STAGE HUD: OFF" },
-                11.0,
+                if ctx.show_hud { "HUD: ON" } else { "HUD: OFF" },
+                10.5,
                 ctx.show_hud,
                 self.hovered(r_hud, clip),
                 1.0,

@@ -789,11 +789,27 @@ mod preview_tests {
                 spectrum: &spec,
                 wire_alpha: vs.wire_mode,
                 show_hud_frame: true,
+                motion_scale: 1.0,
                 view_offset: [0.0, 0.0],
                 view_scale: 1.0,
             };
             wire.update(Some(&score), &frame);
-            let (lyric, next) = text::lyric_at(&score, target_t);
+            let (lyric, next) = text::lyric_at(&score, target_t, true);
+            let banners = lyric
+                .as_ref()
+                .map(|l| {
+                    text::lyric_cutin_rects(
+                        l,
+                        w as f32,
+                        h as f32,
+                        [g.col_main[0], g.col_main[1], g.col_main[2]],
+                        [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+                        g.beat[1],
+                        g.beat[0],
+                        g.res_time[2],
+                    )
+                })
+                .unwrap_or_default();
             let tf = TextFrame {
                 lyric,
                 next_line: next,
@@ -802,12 +818,14 @@ mod preview_tests {
                 ui_labels: Vec::new(),
                 hud_top: 0.0,
                 beat_pulse: g.beat[1],
+                beat_phase: g.beat[0],
+                time: g.res_time[2],
                 main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
                 accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
             };
 
             let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            core.encode_frame(&mut enc, &out_view, &vs, &wire.segs, &[], &tf);
+            core.encode_frame(&mut enc, &out_view, &vs, &wire.segs, &banners, &tf);
             enc.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 wgpu::TexelCopyBufferInfo {
@@ -840,14 +858,15 @@ mod preview_tests {
         }
     }
 
-    /// 新サイバーパンク音楽デッキ画面 (DECK / CONFIG / STAGE ドック) の実レンダリング検証。
+    /// 新サイバーパンク音楽デッキ画面 (DECK / CONFIG / STAGE カットイン) の実レンダリング検証。
     /// `LUCID_PREVIEW_DIR=/path cargo test -p lucid render_deck_previews -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn render_deck_previews() {
-        use crate::config::RepeatMode;
+        use crate::config::{MotionLevel, RepeatMode};
         use crate::library::{LibraryTrack, LyricsKind};
         use crate::ui::{UiContext, UiState, ViewMode};
+        use lucid_core::score::{LyricCue, LyricMotion, LyricStyle};
         use std::path::PathBuf;
 
         let out_dir = std::env::var("LUCID_PREVIEW_DIR").unwrap_or_else(|_| "/tmp/lucid_previews".into());
@@ -884,7 +903,6 @@ mod preview_tests {
             mapped_at_creation: false,
         });
 
-        // デモ曲 + 模擬ライブラリ
         let sr = 44100u32;
         let dur_s = 28.0f32;
         let beat = 60.0 / 156.0;
@@ -913,28 +931,31 @@ mod preview_tests {
         let features = analysis::analyze(&audio, |_| {});
         let lrc_text = "[00:01.00]電脳ノイズが響くネオン街\n[00:07.00]運命の歯車が回り出す世界\n[00:13.00]刃で闇を切り裂け 閃光よ 超えてゆけ！\n[00:19.00]硝子の鏡に映る君と僕\n[00:25.00]";
         let lyr = lyrics::analyze(LyricsSource::Synced { lines: lrc::parse(lrc_text).unwrap(), origin: "demo.lrc".into() }, audio.duration());
-        let score = director::direct(&audio.meta, features, Some(lyr));
+        let mut score = director::direct(&audio.meta, features, Some(lyr));
+        // カットイン 3 種 (CutInLeft / CenterImpact / CutInRight) の見た目を確実に検証できるように明示セット
+        score.direction.lyric_cues = vec![
+            LyricCue { line: 0, style: LyricStyle::CutInLeft, motion: LyricMotion::Slash, lane_y: 0.22, emphasis: 0.85 },
+            LyricCue { line: 1, style: LyricStyle::CutInRight, motion: LyricMotion::Bounce, lane_y: 0.72, emphasis: 0.85 },
+            LyricCue { line: 2, style: LyricStyle::CenterImpact, motion: LyricMotion::Slash, lane_y: 0.44, emphasis: 1.0 },
+            LyricCue { line: 3, style: LyricStyle::SideLeft, motion: LyricMotion::Bloom, lane_y: 0.70, emphasis: 0.65 },
+        ];
 
         let tracks = vec![
             LibraryTrack { path: PathBuf::from("/Music/Anisong/neon_overdrive.flac"), title: "NEON OVERDRIVE".into(), artist: "CYBER UNIT 09".into(), duration: Some(228.0), lyrics: LyricsKind::Lrc, lyric_lines: 42, subdir: "2026_OP".into(), cached: true },
             LibraryTrack { path: PathBuf::from("/Music/Anisong/crimson_blade.mp3"), title: "紅蓮の刃 -Crimson Slash-".into(), artist: "KAIRO feat. MIRA".into(), duration: Some(254.0), lyrics: LyricsKind::Lrc, lyric_lines: 56, subdir: "2026_OP".into(), cached: true },
             LibraryTrack { path: PathBuf::from("/Music/Anisong/clockwork_world.flac"), title: "運命の歯車と終わらない夜".into(), artist: "ASTRAL ECHO".into(), duration: Some(241.0), lyrics: LyricsKind::Lrc, lyric_lines: 48, subdir: "2026_OP".into(), cached: false },
             LibraryTrack { path: PathBuf::from("/Music/Anisong/glass_mirror.wav"), title: "硝子の鏡に映る君と僕".into(), artist: "PHANTOM SYNTH".into(), duration: Some(267.0), lyrics: LyricsKind::Lrc, lyric_lines: 51, subdir: "Vocaloid".into(), cached: true },
-            LibraryTrack { path: PathBuf::from("/Music/Anisong/midnight_rain.mp3"), title: "雨上がりのネオン街で".into(), artist: "ZERO SIGNAL".into(), duration: Some(215.0), lyrics: LyricsKind::Txt, lyric_lines: 34, subdir: "Vocaloid".into(), cached: false },
-            LibraryTrack { path: PathBuf::from("/Music/Anisong/starlight_drift.mp3"), title: "Starlight Cyber Drift".into(), artist: "VECTOR PULSE".into(), duration: Some(198.0), lyrics: LyricsKind::Lrc, lyric_lines: 39, subdir: "Synthwave".into(), cached: true },
-            LibraryTrack { path: PathBuf::from("/Music/Anisong/virtual_horizon.flac"), title: "電脳地平線の向こう側".into(), artist: "NEURAL ORCHESTRA".into(), duration: Some(289.0), lyrics: LyricsKind::Lrc, lyric_lines: 62, subdir: "Synthwave".into(), cached: false },
-            LibraryTrack { path: PathBuf::from("/Music/Anisong/eclipse_protocol.mp3"), title: "Eclipse Protocol // 04".into(), artist: "SYS.DAEMON".into(), duration: Some(233.0), lyrics: LyricsKind::Lrc, lyric_lines: 44, subdir: "Cyberpunk".into(), cached: true },
         ];
         let folder = PathBuf::from("C:/Users/Music/Anisong_Collection");
 
-        let shots: [(&str, ViewMode, VisualMode, Theme, FxLevel, f64); 4] = [
-            ("06_deck_cyberpunk", ViewMode::Deck, VisualMode::CyberWire, Theme::Cyberpunk, FxLevel::Normal, 3.8),
-            ("07_deck_neontokyo", ViewMode::Deck, VisualMode::CyberGrid, Theme::NeonTokyo, FxLevel::Normal, 15.6),
-            ("08_config_panel", ViewMode::Config, VisualMode::CyberWire, Theme::Cyberpunk, FxLevel::Normal, 9.8),
-            ("09_stage_dock", ViewMode::Stage, VisualMode::CyberWire, Theme::Matrix, FxLevel::Normal, 21.8),
+        let shots: [(&str, ViewMode, VisualMode, Theme, FxLevel, f64, bool); 4] = [
+            ("10_config_updated", ViewMode::Config, VisualMode::CyberWire, Theme::Cyberpunk, FxLevel::Normal, 9.8, true),
+            ("11_cutin_left", ViewMode::Stage, VisualMode::CyberWire, Theme::Cyberpunk, FxLevel::Normal, 2.2, false),
+            ("12_cutin_right_clockwork", ViewMode::Stage, VisualMode::CyberGrid, Theme::Cyberpunk, FxLevel::Normal, 8.6, false),
+            ("13_center_impact_blade", ViewMode::Stage, VisualMode::CyberWire, Theme::NeonTokyo, FxLevel::Normal, 13.45, false),
         ];
 
-        for (name, view, mode, theme, fx, target_t) in shots {
+        for (name, view, mode, theme, fx, target_t, show_dock) in shots {
             let mut vs = VisualState::new();
             vs.set_mode(mode);
             vs.set_theme(theme);
@@ -943,9 +964,7 @@ mod preview_tests {
             let mut wire = WireLayer::new();
             let mut ui = UiState::new(view == ViewMode::Stage);
             ui.set_view(view);
-            if view == ViewMode::Stage {
-                ui.stage_chrome_alpha = 1.0;
-            }
+            ui.stage_chrome_alpha = if show_dock { 1.0 } else { 0.0 };
             let mut spec = [0.0f32; 64];
             for step in 0..75 {
                 let t = (target_t - 1.2 + step as f64 * (1.2 / 74.0)).max(0.0);
@@ -955,7 +974,7 @@ mod preview_tests {
                 }
                 vs.update(Some(&score), t, 1.0 / 60.0, (w as f32, h as f32), true, &spec);
             }
-            let (lyric, next) = text::lyric_at(&score, target_t);
+            let (lyric, next) = text::lyric_at(&score, target_t, true);
             let live_line = lyric.as_ref().map(|l| l.text.clone());
             let ui_ctx = UiContext {
                 width: w as f32,
@@ -965,6 +984,8 @@ mod preview_tests {
                 mode,
                 theme,
                 fx,
+                motion: MotionLevel::Balanced,
+                lyric_kinetic: true,
                 show_hud: true,
                 show_lyrics: true,
                 volume: 0.85,
@@ -996,12 +1017,30 @@ mod preview_tests {
                 globals: &vs.globals,
                 spectrum: &spec,
             };
-            // 2 回 build して Deck 窓位置の補間を収束させる
             let _ = ui.build(&ui_ctx);
-            let (ui_rects, ui_labels) = ui.build(&ui_ctx);
-            let (view_offset, view_scale) = ui.wire_viewport_transform();
-
+            let (mut ui_rects, ui_labels) = ui.build(&ui_ctx);
+            if !show_dock && view == ViewMode::Stage {
+                ui_rects.clear();
+            }
             let g = &vs.globals;
+            if view == ViewMode::Stage
+                && let Some(l) = &lyric
+            {
+                let banners = text::lyric_cutin_rects(
+                    l,
+                    w as f32,
+                    h as f32,
+                    [g.col_main[0], g.col_main[1], g.col_main[2]],
+                    [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+                    g.beat[1],
+                    g.beat[0],
+                    g.res_time[2],
+                );
+                let mut combined = banners;
+                combined.append(&mut ui_rects);
+                ui_rects = combined;
+            }
+            let (view_offset, view_scale) = ui.wire_viewport_transform();
             let frame = Frame {
                 song_t: target_t,
                 vt: g.res_time[2],
@@ -1009,7 +1048,8 @@ mod preview_tests {
                 aspect: w as f32 / h as f32,
                 spectrum: &spec,
                 wire_alpha: if view == ViewMode::Config { vs.wire_mode * 0.28 } else { vs.wire_mode },
-                show_hud_frame: false,
+                show_hud_frame: view == ViewMode::Stage && !show_dock,
+                motion_scale: 1.0,
                 view_offset,
                 view_scale,
             };
@@ -1018,15 +1058,13 @@ mod preview_tests {
             let tf = TextFrame {
                 lyric: if view == ViewMode::Stage { lyric } else { None },
                 next_line: if view == ViewMode::Stage { next } else { None },
-                hud: if view == ViewMode::Stage {
-                    Some(format!("[LUCID // {} // {} // FX:{}]\nNEON OVERDRIVE — CYBER UNIT 09\n▶ 0:{:02} / 0:28  156 BPM (4/4)  王道進行", mode.label(), theme.label(), fx.label(), target_t as u32))
-                } else {
-                    None
-                },
+                hud: None,
                 center: None,
-                ui_labels,
-                hud_top: if view == ViewMode::Stage { 66.0 } else { 0.0 },
+                ui_labels: if !show_dock && view == ViewMode::Stage { Vec::new() } else { ui_labels },
+                hud_top: 0.0,
                 beat_pulse: g.beat[1],
+                beat_phase: g.beat[0],
+                time: g.res_time[2],
                 main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
                 accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
             };

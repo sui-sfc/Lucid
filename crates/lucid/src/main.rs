@@ -16,7 +16,7 @@ mod visual;
 mod wire;
 mod wire_shapes;
 
-use config::{Config, RepeatMode};
+use config::{Config, MotionLevel, RepeatMode};
 use library::{AUDIO_EXTS, LibraryTrack, ScanResult};
 use loader::{LoadEvent, LoadOptions, Loaded};
 use lucid_core::VisualScore;
@@ -24,7 +24,7 @@ use lucid_core::lyrics::llm::LlmConfig;
 use lucid_core::spectrum::{BANDS, RealtimeSpectrum};
 use player::Player;
 use render::Renderer;
-use render::text::{TextFrame, lyric_at};
+use render::text::{TextFrame, lyric_at, lyric_cutin_rects};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,6 +77,8 @@ struct App {
     mode: VisualMode,
     theme: Theme,
     fx_level: FxLevel,
+    motion: MotionLevel,
+    lyric_kinetic: bool,
     show_hud: bool,
     show_lyrics: bool,
     /// 記憶して次曲・次回起動へ引き継ぐマスター音量 (0.0 ..= 1.5)
@@ -150,6 +152,8 @@ impl App {
         self.cfg.visual.mode = self.mode.key().into();
         self.cfg.visual.theme = self.theme.key().into();
         self.cfg.visual.fx = self.fx_level.key().into();
+        self.cfg.visual.motion = self.motion.key().into();
+        self.cfg.visual.lyric_kinetic = self.lyric_kinetic;
         self.cfg.visual.show_hud = self.show_hud;
         self.cfg.visual.show_lyrics = self.show_lyrics;
         config::save_visual(&self.cfg.visual);
@@ -406,6 +410,20 @@ impl App {
                     self.save_visual_prefs();
                     self.ui.notify(format!("FX // {}", fx.label()));
                 }
+                UiAction::SetMotion(m) => {
+                    self.motion = m;
+                    self.save_visual_prefs();
+                    self.ui.notify(format!("WIRE MOTION // {}", m.label()));
+                }
+                UiAction::ToggleLyricKinetic => {
+                    self.lyric_kinetic = !self.lyric_kinetic;
+                    self.save_visual_prefs();
+                    self.ui.notify(if self.lyric_kinetic {
+                        "LYRIC FX // CUT-IN & KINETIC"
+                    } else {
+                        "LYRIC FX // CLASSIC BOTTOM"
+                    });
+                }
                 UiAction::ToggleLyrics => {
                     self.show_lyrics = !self.show_lyrics;
                     self.save_visual_prefs();
@@ -652,7 +670,7 @@ impl App {
                 song_t = t;
                 self.visual.update(Some(&s.score), t, dt, size, playing, &bands);
 
-                let (lyric, next) = lyric_at(&s.score, t);
+                let (lyric, next) = lyric_at(&s.score, t, self.lyric_kinetic);
                 live_lyric_line = lyric.as_ref().map(|l| l.text.clone());
 
                 if self.ui.view == ViewMode::Stage {
@@ -680,6 +698,8 @@ impl App {
             }
         }
         text.beat_pulse = self.visual.globals.beat[1];
+        text.beat_phase = self.visual.globals.beat[0];
+        text.time = self.visual.globals.res_time[2];
         let mc = self.visual.globals.col_main;
         let ac = self.visual.globals.col_accent;
         text.main_col = [mc[0], mc[1], mc[2]];
@@ -697,6 +717,8 @@ impl App {
             mode: self.mode,
             theme: self.theme,
             fx: self.fx_level,
+            motion: self.motion,
+            lyric_kinetic: self.lyric_kinetic,
             show_hud: self.show_hud,
             show_lyrics: self.show_lyrics,
             volume: self.volume,
@@ -728,7 +750,27 @@ impl App {
             globals: &self.visual.globals,
             spectrum: &spectrum,
         };
-        let (ui_rects, ui_labels) = self.ui.build(&ui_ctx);
+        let (mut ui_rects, ui_labels) = self.ui.build(&ui_ctx);
+        // STAGE 画面の歌詞カットイン帯 (CutInLeft/Right, CenterImpact, Side) をテキスト背面へ挿入
+        if self.ui.view == ViewMode::Stage
+            && let Some(l) = &text.lyric
+        {
+            let banners = lyric_cutin_rects(
+                l,
+                size.0,
+                size.1,
+                text.main_col,
+                text.accent,
+                text.beat_pulse,
+                text.beat_phase,
+                text.time,
+            );
+            if !banners.is_empty() {
+                let mut combined = banners;
+                combined.append(&mut ui_rects);
+                ui_rects = combined;
+            }
+        }
         text.ui_labels = ui_labels;
 
         // 3D ワイヤーフレーム: DECK 時は右上の透過ライブ窓の中心へ投影、STAGE 時は全画面中央へ！
@@ -742,6 +784,7 @@ impl App {
             spectrum: &spectrum,
             wire_alpha: if self.ui.view == ViewMode::Config { self.visual.wire_mode * 0.28 } else { self.visual.wire_mode },
             show_hud_frame: self.ui.view == ViewMode::Stage && self.show_hud && self.ui.stage_chrome_alpha < 0.25,
+            motion_scale: self.motion.scale(),
             view_offset,
             view_scale,
         };
@@ -1044,6 +1087,8 @@ fn main() -> anyhow::Result<()> {
     let repeat = RepeatMode::parse(&cfg.audio.repeat);
     let shuffle = cfg.audio.shuffle;
     let auto_next = cfg.audio.auto_next;
+    let motion = MotionLevel::parse(&cfg.visual.motion);
+    let lyric_kinetic = cfg.visual.lyric_kinetic;
     let show_hud = cfg.visual.show_hud;
     let show_lyrics = cfg.visual.show_lyrics;
     let library_folder = cfg.library.folder.clone();
@@ -1076,6 +1121,8 @@ fn main() -> anyhow::Result<()> {
         mode,
         theme,
         fx_level,
+        motion,
+        lyric_kinetic,
         show_hud,
         show_lyrics,
         volume,
