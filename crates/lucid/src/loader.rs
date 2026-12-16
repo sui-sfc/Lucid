@@ -6,6 +6,7 @@
 //! ローカル LLM が使えるときは、まず辞書ベースの解析結果で再生を始め、
 //! 裏で LLM に歌詞を解析させて、終わったら譜面を差し替える (LLM の解析は数十秒〜数分かかるため)。
 
+use crate::i18n::tr;
 use lucid_core::lyrics::llm::{LlmClient, LlmConfig};
 use lucid_core::score::SCORE_VERSION;
 use lucid_core::{VisualScore, analysis, decode, director, lyrics};
@@ -70,18 +71,18 @@ fn refine(path: &Path, mut score: VisualScore, cfg: &LlmConfig, send_music: bool
     let client = match LlmClient::connect(cfg) {
         Ok(c) => c,
         // 既定のポートを探して見つからないのは普通のこと (LLM を入れていない) なので、短く知らせる
-        Err(_) if cfg.endpoint.is_none() => return status("LLM サーバーなし: 辞書で解析しています".into()),
+        Err(_) if cfg.endpoint.is_none() => return status(tr("LLM サーバーなし: 辞書で解析しています").into()),
         Err(e) => return status(e),
     };
     let used = client.enrich_with_music(&mut an, send_music.then_some(&score.music), cfg.batch, |done, total| {
-        status(format!("LLM ({}) で歌詞を解析中… {done}/{total} 行", client.model));
+        status(trf!("LLM ({}) で歌詞を解析中… {}/{} 行", client.model, done, total));
         generation.load(Ordering::SeqCst) == my_gen
     });
     if generation.load(Ordering::SeqCst) != my_gen {
         return;
     }
     if used == 0 {
-        return status(format!("LLM ({}) から使える答えが返りませんでした。辞書の解析を使います", client.model));
+        return status(trf!("LLM ({}) から使える答えが返りませんでした。辞書の解析を使います", client.model));
     }
     let refined = director::direct(&score.meta, score.music.clone(), Some(an));
     if let Some(c) = cache_path(path)
@@ -93,7 +94,7 @@ fn refine(path: &Path, mut score: VisualScore, cfg: &LlmConfig, send_music: bool
 }
 
 fn load(path: &Path, offline: bool, force: bool, alive: &impl Fn() -> bool, send: &impl Fn(LoadEvent)) -> anyhow::Result<Loaded> {
-    send(LoadEvent::Progress("デコード中…".into()));
+    send(LoadEvent::Progress(tr("デコード中…").into()));
     let audio = decode::decode_file(path)?;
     anyhow::ensure!(alive(), "キャンセルしました");
 
@@ -130,9 +131,9 @@ fn analyze_and_cache(
     alive: &impl Fn() -> bool,
     progress: impl Fn(String),
 ) -> anyhow::Result<VisualScore> {
-    let features = analysis::analyze(audio, |stage| progress(format!("解析中: {stage}")));
+    let features = analysis::analyze(audio, |stage| progress(trf!("解析中: {}", tr(stage))));
     anyhow::ensure!(alive(), "キャンセルしました");
-    progress("歌詞を探しています…".into());
+    progress(tr("歌詞を探しています…").into());
     let src = lyrics::find_lyrics(path, &audio.meta, audio.duration(), offline);
     let lyr = src.map(|s| lyrics::analyze(s, audio.duration()));
     let score = director::direct(&audio.meta, features, lyr);
