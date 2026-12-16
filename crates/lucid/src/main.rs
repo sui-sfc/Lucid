@@ -913,13 +913,20 @@ impl App {
             }
             UiAction::ToggleWire => {
                 self.cfg.visual.wire_layer = !self.cfg.visual.wire_layer;
+                // 「なし」を選んでいた状態から W で戻したらワイヤーにする
+                if self.cfg.visual.wire_layer && self.cfg.visual.foreground == "off" {
+                    self.cfg.visual.foreground = "wire".into();
+                }
                 self.visual.wire_user = self.cfg.visual.wire_scale();
                 self.visual.scene_settings = self.cfg.visual.scene_settings();
                 self.ui.notify(if self.cfg.visual.wire_layer { tr("前景: オン") } else { tr("前景: オフ") });
                 self.save_visual_prefs();
             }
             UiAction::SetForeground(k) => {
+                // 「なし」以外を選んだら前景を表示に戻す (W キーで消していた場合も)
+                self.cfg.visual.wire_layer = k != "off";
                 self.cfg.visual.foreground = k;
+                self.visual.wire_user = self.cfg.visual.wire_scale();
                 self.apply_scene_settings();
             }
             UiAction::SetRing(k) => {
