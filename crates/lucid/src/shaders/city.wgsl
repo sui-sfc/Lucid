@@ -261,9 +261,6 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     col = col + vec3<f32>(1.0, 0.92, 0.8) * pow(sl.x, 6.0) * 1.2 * base;
     // 小節頭のピン
     col = col + c.col_scan.rgb * ping_light(in.world) * 0.9 * base;
-    // 起点の柱 (起点のビルの稜線を強める)
-    let near_o = exp(-length(in.world.xz - c.scan.xy) * 0.35);
-    col = col + c.col_scan.rgb * near_o * 0.6 * (0.5 + 0.5 * sin(c.reveal.z * 6.0));
     // アルバムアートの投影
     let a = art_at(in.world);
     col = mix(col, a.rgb * (0.6 + 1.6 * base), a.w * 0.55);

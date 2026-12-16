@@ -87,7 +87,6 @@ pub struct Street {
 #[derive(Clone, Copy, Debug)]
 pub struct Landmark {
     pub pos: [f32; 3],
-    pub id: u32,
 }
 
 pub struct CityGeometry {
@@ -436,13 +435,13 @@ impl CityGeometry {
                 continue;
             }
             let top = blds.iter().filter(|x| x.id == b.id).map(|x| x.y1).fold(b.y1, f32::max);
-            landmarks.push(Landmark { pos: [c[0], top, c[1]], id: b.id });
+            landmarks.push(Landmark { pos: [c[0], top, c[1]] });
             if landmarks.len() >= 12 {
                 break;
             }
         }
         if landmarks.is_empty() {
-            landmarks.push(Landmark { pos: [0.0, 4.0, 0.0], id: 0 });
+            landmarks.push(Landmark { pos: [0.0, 4.0, 0.0] });
         }
 
         Self { seed, segs, points, faces, streets, landmarks }
@@ -477,7 +476,7 @@ impl ShotKind {
         match self {
             ShotKind::Establish => "WIDE / ESTABLISH",
             ShotKind::Overhead => "OVERHEAD / MAP",
-            ShotKind::Orbit => "ORBIT / TARGET",
+            ShotKind::Orbit => "ORBIT",
             ShotKind::DroneLow => "DRONE / LOW PASS",
             ShotKind::DroneRise => "DRONE / ASCENT",
             ShotKind::DroneFlyover => "DRONE / FLYOVER",
@@ -506,7 +505,6 @@ struct Scan {
     /// 前線が街を渡りきるまでの秒数
     sweep: f64,
     origin: [f32; 3],
-    landmark: u32,
     kind: SectionKind,
     label: String,
     energy: f32,
@@ -528,10 +526,6 @@ pub struct CityFrame {
     pub uniform: CityUniform,
     pub shot: ShotKind,
     pub cam_pos: [f32; 3],
-    /// 目標 (走査の起点) の画面上の位置 (px)。画面外なら None
-    pub target_px: Option<[f32; 2]>,
-    pub target_id: u32,
-    pub target_height: f32,
     pub scan_progress: f32,
     pub scan_index: usize,
     pub section_label: String,
@@ -621,7 +615,8 @@ fn mat_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
 }
 
 /// ワールド座標を画面 (px) へ。カメラの後ろなら None
-pub fn project(m: &[[f32; 4]; 4], p: [f32; 3], w: f32, h: f32) -> Option<[f32; 2]> {
+#[cfg(test)]
+fn project(m: &[[f32; 4]; 4], p: [f32; 3], w: f32, h: f32) -> Option<[f32; 2]> {
     let v = [p[0], p[1], p[2], 1.0];
     let c: Vec<f32> = (0..4).map(|i| (0..4).map(|k| m[k][i] * v[k]).sum()).collect();
     if c[3] < 0.1 {
@@ -683,7 +678,7 @@ impl CityPlan {
                 _ => 4.0,
             };
             let sweep = (bar_len * bars).clamp(3.0, 16.0).min((end - start).max(2.0));
-            scans.push(Scan { start: *start, end: *end, sweep, origin: lm.pos, landmark: lm.id, kind: *kind, label: label.clone(), energy: *energy });
+            scans.push(Scan { start: *start, end: *end, sweep, origin: lm.pos, kind: *kind, label: label.clone(), energy: *energy });
         }
 
         // カット: 小節頭にそろえる。セクションの頭では必ず切り替える
@@ -918,7 +913,6 @@ impl CityPlan {
             col_scan: [0.0; 4],
             res: [w, h, (h / 720.0).clamp(0.8, 2.4) * 1.6, u],
         };
-        let target_px = project(&vp, [sc.origin[0], sc.origin[1] * 0.5, sc.origin[2]], w, h).filter(|p| p[0] > 0.0 && p[1] > 0.0 && p[0] < w && p[1] < h);
         let bi = self.beat_times.partition_point(|&b| b <= t);
         let bpb = self.beats_per_bar.max(1) as usize;
         let bar_beat = if bi == 0 { (0, 0) } else { ((bi - 1) / bpb + 1, (bi - 1) % bpb + 1) };
@@ -926,9 +920,6 @@ impl CityPlan {
             uniform,
             shot: shot.kind,
             cam_pos: eye,
-            target_px,
-            target_id: geo.landmarks.iter().position(|l| l.id == sc.landmark).unwrap_or(0) as u32,
-            target_height: sc.origin[1],
             scan_progress: u,
             scan_index: si,
             section_label: sc.label.clone(),
@@ -997,11 +988,11 @@ pub fn hud(f: &CityFrame, inp: &HudInput, size: (f32, f32)) -> (Vec<crate::rende
     let music = &inp.score.music;
     let t = inp.t.max(0.0);
 
-    // 左上: 区間と目標
+    // 左上: 区間
     if inp.top_left_free {
         lab(format!("SCAN // {} {}", kind_label(f.section_kind), f.section_label), left, m, 17.0 * k, accent, false);
         lab(
-            format!("SEC-{:02}   TGT-{:02}   PASS {:03}%", f.scan_index + 1, f.target_id + 1, (f.scan_progress * 100.0).round() as u32),
+            format!("SEC-{:02}   PASS {:03}%", f.scan_index + 1, (f.scan_progress * 100.0).round() as u32),
             left,
             m + 24.0 * k,
             12.5 * k,
@@ -1056,19 +1047,6 @@ pub fn hud(f: &CityFrame, inp: &HudInput, size: (f32, f32)) -> (Vec<crate::rende
     let (bx, by) = (w - m - bw, h - m + 6.0 * k);
     rects.push(UiRect { rect: [bx, by, bw, 2.0 * k], clip, fill: rgba([200, 220, 235, fa(0.25)]), border: [0.0; 4], params: [0.0; 4] });
     rects.push(UiRect { rect: [bx, by, bw * (t / dur).clamp(0.0, 1.0) as f32, 2.0 * k], clip, fill: rgba(accent), border: [0.0; 4], params: [0.0; 4] });
-    // 目標の照準
-    if let Some(p) = f.target_px {
-        let s = 64.0 * k;
-        rects.push(UiRect { rect: [p[0] - s * 0.5, p[1] - s * 0.5, s, s], clip, fill: [0.0; 4], border: rgba(accent), params: [0.0, 1.5 * k, -1.0, 0.0] });
-        labels.push(HudLabel {
-            text: format!("TGT-{:02}  H {:.0}M", f.target_id + 1, f.target_height * 10.0),
-            x: p[0] + s * 0.5 + 8.0 * k,
-            y: p[1] - s * 0.5,
-            size: 11.5 * k,
-            color: accent,
-            right: false,
-        });
-    }
     (labels, rects)
 }
 

@@ -107,7 +107,7 @@ pub struct VisualConfig {
     pub foreground: String,
     /// 背景の円形リング: "auto" | "off" | "spectrum" | "twin" | "wave" | "dots" | "corona" | "geometric"
     pub ring: String,
-    /// スキャン都市の計器表示 (時刻・テンポ・目標の照準など。映像の一部として描く)
+    /// スキャン都市の計器表示 (時刻・テンポなど。映像の一部として描く)
     pub scan_hud: bool,
 }
 

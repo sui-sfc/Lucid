@@ -341,7 +341,7 @@ pub static EN: &[(&str, &str)] = &[
     ("曲構造", "Structure"),
     ("雨の都市", "Rainy City"),
     ("スキャン都市", "Scan City"),
-    ("スキャン都市の計器表示 (時刻・テンポ・目標など)", "Scan City readouts (time, tempo, target…)"),
+    ("スキャン都市の計器表示 (時刻・テンポなど)", "Scan City readouts (time, tempo…)"),
     ("スキャン都市の計器表示: オン", "Scan City readouts: on"),
     ("スキャン都市の計器表示: オフ", "Scan City readouts: off"),
     ("深海", "Deep Ocean"),
