@@ -1348,6 +1348,8 @@ mod preview_tests {
                     fx: FxLevel::Normal,
                     motion: MotionLevel::Balanced,
                     lyric_kinetic: true,
+                    wire_on: true,
+                    wire_intensity: 1.0,
                     show_lyrics: true,
                     show_hud: true,
                     stage: &Default::default(),

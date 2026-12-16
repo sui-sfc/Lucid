@@ -414,6 +414,8 @@ pub struct VisualState {
     pub fx_level: FxLevel,
     /// 設定のブルーム (発光) の強さの倍率 (既定 1)
     pub bloom_scale: f32,
+    /// 歌詞ワイヤーの表示倍率 (Settings のオン・オフと強さ。0 で非表示)
+    pub wire_user: f32,
     /// ワイヤー表示のなめらかな遷移 (0..1)
     pub wire_mode: f32,
     wire_target: f32,
@@ -455,6 +457,7 @@ impl VisualState {
             theme: Theme::Cyberpunk,
             fx_level: FxLevel::Normal,
             bloom_scale: 1.0,
+            wire_user: 1.0,
             wire_mode: 1.0,
             wire_target: 1.0,
             song_motif: None,
@@ -568,13 +571,16 @@ impl VisualState {
 
     pub fn reset_for(&mut self, score: &VisualScore) {
         let (mode, theme, fx_level, wire_target, scene_settings) = (self.mode, self.theme, self.fx_level, self.wire_target, self.scene_settings);
+        let (bloom_scale, wire_user) = (self.bloom_scale, self.wire_user);
         *self = Self::new();
         self.scene_settings = scene_settings;
+        self.bloom_scale = bloom_scale;
+        self.wire_user = wire_user;
         self.mode = mode;
         self.theme = theme;
         self.fx_level = fx_level;
         self.wire_target = wire_target;
-        self.wire_mode = wire_target;
+        self.wire_mode = wire_target * wire_user;
         self.song_motif = score.lyrics.as_ref().and_then(|l| l.motifs.first()).map(|m| m.0);
         self.style = Style::from_motif(self.song_motif);
     }
@@ -603,7 +609,7 @@ impl VisualState {
         decay(&mut self.kick_pulse, 0.14);
         decay(&mut self.snare_pulse, 0.11);
         decay(&mut self.mod_pulse, 0.75);
-        self.wire_mode += (self.wire_target - self.wire_mode) * (1.0 - (-dt / 0.35).exp());
+        self.wire_mode += (self.wire_target * self.wire_user - self.wire_mode) * (1.0 - (-dt / 0.35).exp());
         let wire_mode = self.wire_mode;
         let mode_id = self.mode.shader_id();
         let fx_vec = [mode_id, self.fx_level.glitch_scale(), self.theme as u8 as f32, self.fx_level.bloom_strength() * self.bloom_scale];

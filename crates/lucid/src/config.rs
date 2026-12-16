@@ -98,6 +98,10 @@ pub struct VisualConfig {
     pub camera_movement: f32,
     /// フィルムグレイン (0..1)
     pub film_grain: f32,
+    /// 歌詞のワイヤーフレーム (最前面の 3D 線画) を描く
+    pub wire_layer: bool,
+    /// ワイヤーフレームの強さ (0..1.5)
+    pub wire_intensity: f32,
 }
 
 impl VisualConfig {
@@ -116,6 +120,14 @@ impl VisualConfig {
             saturation: c(self.saturation, 0.0, 2.0, 1.0),
             camera_movement: c(self.camera_movement, 0.0, 1.0, 0.6),
         }
+    }
+
+    /// ワイヤーフレームの表示倍率 (オフなら 0)。
+    pub fn wire_scale(&self) -> f32 {
+        if !self.wire_layer {
+            return 0.0;
+        }
+        if self.wire_intensity.is_finite() { self.wire_intensity.clamp(0.0, 1.5) } else { 1.0 }
     }
 
     pub fn scene_scale(&self) -> f32 {
@@ -142,6 +154,8 @@ impl Default for VisualConfig {
             saturation: 1.0,
             camera_movement: 0.6,
             film_grain: 0.35,
+            wire_layer: true,
+            wire_intensity: 1.0,
         }
     }
 }
