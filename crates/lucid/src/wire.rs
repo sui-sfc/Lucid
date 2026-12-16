@@ -476,7 +476,7 @@ impl WireLayer {
                 continue;
             }
             let (col, alpha, w) = match s.kind {
-                SectionKind::Climax => (accent, 0.65, 2.8),
+                SectionKind::Climax | SectionKind::Chorus => (accent, 0.65, 2.8),
                 SectionKind::Build => (mix3(main, accent, 0.6), 0.55, 2.2),
                 SectionKind::Break => (main, 0.22, 1.2),
                 _ => (main, 0.36, 1.6),

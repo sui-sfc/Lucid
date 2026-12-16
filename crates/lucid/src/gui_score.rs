@@ -214,7 +214,7 @@ fn timeline(ui: &mut egui::Ui, st: &mut ScoreState, v: &ScoreView, pal: &Pal, he
             for (i, sec) in s.music.sections.iter().enumerate() {
                 let r = egui::Rect::from_x_y_ranges(x_of(sec.start)..=x_of(sec.end), lane(1).y_range());
                 let name = section_name(sec.kind);
-                item(r, ScoreSel::Section(i), section_color(sec.kind), &format!("{name} {}", sec.label), format!("{name} ({})  {}〜{}", sec.label, mmss(sec.start), mmss(sec.end)));
+                item(r, ScoreSel::Section(i), section_color(sec.kind), &format!("{name} {}", sec.label), format!("{name} ({})  {}〜{}  確からしさ {:.0}%", sec.label, mmss(sec.start), mmss(sec.end), sec.confidence * 100.0));
             }
             // 2: コード
             for (i, c) in s.music.chords.iter().enumerate() {
@@ -301,6 +301,8 @@ fn details(ui: &mut egui::Ui, st: &ScoreState, v: &ScoreView, pal: &Pal) {
                 line(ui, "区間", format!("{} ({})", section_name(sec.kind), sec.label));
                 line(ui, "時間", format!("{} 〜 {}", mmss(sec.start), mmss(sec.end)));
                 line(ui, "盛り上がり", format!("{:.2}", sec.energy));
+                let note = if sec.confidence < lucid_core::score::SECTION_CONFIDENCE_MIN { "  (低いので役割に頼った演出は控えています)" } else { "" };
+                line(ui, "推定の確からしさ", format!("{:.0}%{note}", sec.confidence * 100.0));
             }
             Some(ScoreSel::Lyric(i)) => {
                 if let Some(l) = s.lyrics.as_ref().and_then(|ly| ly.lines.get(i)) {
@@ -371,7 +373,9 @@ pub fn section_name(k: SectionKind) -> &'static str {
         SectionKind::Intro => "イントロ",
         SectionKind::Verse => "A メロ",
         SectionKind::Build => "B メロ",
-        SectionKind::Climax => "サビ",
+        SectionKind::Climax => "山場",
+        SectionKind::Chorus => "サビ",
+        SectionKind::Bridge => "C メロ",
         SectionKind::Break => "間奏",
         SectionKind::Outro => "アウトロ",
     }
@@ -383,6 +387,8 @@ fn section_color(k: SectionKind) -> Color32 {
         SectionKind::Verse => Color32::from_rgb(48, 92, 110),
         SectionKind::Build => Color32::from_rgb(120, 98, 48),
         SectionKind::Climax => Color32::from_rgb(150, 58, 92),
+        SectionKind::Chorus => Color32::from_rgb(168, 52, 110),
+        SectionKind::Bridge => Color32::from_rgb(92, 70, 140),
         SectionKind::Break => Color32::from_rgb(64, 64, 78),
         SectionKind::Outro => Color32::from_rgb(52, 60, 84),
     }
