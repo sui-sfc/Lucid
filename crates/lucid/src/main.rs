@@ -210,6 +210,15 @@ impl App {
         config::save_visual(&self.cfg.visual);
     }
 
+    /// 情景レイヤーの設定を描画に反映して保存する。
+    fn apply_scene_settings(&mut self) {
+        self.visual.scene_settings = self.cfg.visual.scene_settings();
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_scene_scale(self.cfg.visual.scene_scale());
+        }
+        self.save_visual_prefs();
+    }
+
     fn save_library_prefs(&mut self) {
         self.cfg.library.filter_lyrics = self.filter_lyrics;
         self.cfg.library.recursive = self.recursive;
@@ -900,6 +909,27 @@ impl App {
                 self.ui.notify(if self.cfg.visual.wire_layer { tr("ワイヤーフレーム: オン") } else { tr("ワイヤーフレーム: オフ") });
                 self.save_visual_prefs();
             }
+            UiAction::ToggleSceneLayer => {
+                self.cfg.visual.scene_layer = !self.cfg.visual.scene_layer;
+                self.apply_scene_settings();
+                self.ui.notify(if self.cfg.visual.scene_layer { tr("情景: オン") } else { tr("情景: オフ") });
+            }
+            UiAction::SetDefaultScene(k) => {
+                self.cfg.visual.scene = k;
+                self.apply_scene_settings();
+            }
+            UiAction::SetSceneParam(p, v) => {
+                let c = &mut self.cfg.visual;
+                match p {
+                    ui::SceneParam::SceneIntensity => c.scene_intensity = v,
+                    ui::SceneParam::AbstractIntensity => c.abstract_intensity = v,
+                    ui::SceneParam::Saturation => c.saturation = v,
+                    ui::SceneParam::CameraMovement => c.camera_movement = v,
+                    ui::SceneParam::FilmGrain => c.film_grain = v,
+                    ui::SceneParam::ResolutionScale => c.scene_resolution_scale = v,
+                }
+                self.apply_scene_settings();
+            }
             UiAction::SetWireIntensity(v) => {
                 self.cfg.visual.wire_intensity = v.clamp(0.0, 1.5);
                 self.visual.wire_user = self.cfg.visual.wire_scale();
@@ -1222,7 +1252,8 @@ impl App {
         self.renderer = None;
         let perf = &self.cfg.performance;
         match pollster::block_on(Renderer::new(window.clone(), display, &perf.gpu, perf.vsync)) {
-            Ok(r) => {
+            Ok(mut r) => {
+                r.set_scene_scale(self.cfg.visual.scene_scale());
                 self.gui = Some(Gui::new(&window, r.ui_fonts()));
                 self.renderer = Some(r);
                 self.ui.notify(tr("GPU をリセットしたので描画を作り直しました"));
@@ -1400,6 +1431,8 @@ impl App {
                     fx: self.fx_level,
                     motion: self.motion,
                     lyric_kinetic: self.lyric_kinetic,
+                    visual_cfg: &self.cfg.visual,
+                    scene: self.cfg.visual.scene_layer.then_some(self.visual.current_scene).flatten(),
                     wire_on: self.cfg.visual.wire_layer,
                     wire_intensity: self.cfg.visual.wire_intensity,
                     show_lyrics: self.show_lyrics,

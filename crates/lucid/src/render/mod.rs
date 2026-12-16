@@ -1352,6 +1352,8 @@ mod preview_tests {
                     fx: FxLevel::Normal,
                     motion: MotionLevel::Balanced,
                     lyric_kinetic: true,
+                    visual_cfg: &Default::default(),
+                    scene: Some(lucid_core::semantics::SceneId::RainyCity),
                     wire_on: true,
                     wire_intensity: 1.0,
                     show_lyrics: true,

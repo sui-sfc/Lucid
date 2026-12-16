@@ -3,12 +3,14 @@
 //! 要件定義書の不変条件 4: 操作画面は「使いやすさ」を優先し、Visual Stage (`ui.rs`) とは明確に分ける。
 //! この画面は状態を持たない描画関数の集まりで、操作はすべて `UiAction` としてアプリに返す。
 
+use crate::ui::SceneParam;
+use lucid_core::semantics::SceneId;
 use crate::i18n::tr;
 use crate::art::ArtCache;
 #[path = "gui_score.rs"]
 mod score_view;
 pub use score_view::ScoreView;
-use crate::config::{AI_PROVIDERS, GeneralConfig, MotionLevel, PerformanceConfig, RepeatMode, STAGE_DISPLAYS, StageConfig, UiTheme};
+use crate::config::{VisualConfig, AI_PROVIDERS, GeneralConfig, MotionLevel, PerformanceConfig, RepeatMode, STAGE_DISPLAYS, StageConfig, UiTheme};
 use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
 use crate::library_db::Folder;
 use crate::render::GuiFrame;
@@ -79,6 +81,10 @@ pub struct GuiInput<'a> {
     pub motion: MotionLevel,
     pub lyric_kinetic: bool,
     /// 歌詞のワイヤーフレームを描くか・その強さ
+    /// 映像の設定 (情景レイヤーなど)
+    pub visual_cfg: &'a VisualConfig,
+    /// 今の情景 (Scene Layer がオフなら None)
+    pub scene: Option<SceneId>,
     pub wire_on: bool,
     pub wire_intensity: f32,
     pub show_lyrics: bool,
@@ -468,10 +474,11 @@ impl Gui {
             ui.scope_builder(egui::UiBuilder::new().max_rect(info).layout(Layout::bottom_up(Align::Min)), |ui| {
                 if let Some(now) = &input.now {
                     let m = &now.score.music;
-                    let sec = now.score.section_at(now.t).map(|s| format!("{:?}", s.kind)).unwrap_or_default();
+                    let sec = now.score.section_at(now.t).map(|s| score_view::section_name(s.kind)).unwrap_or_default();
+                    let scene = input.scene.map(|sc| format!("  ·  {}", tr(sc.label_ja()))).unwrap_or_default();
                     ui.label(
                         RichText::new(format!(
-                            "{}  ·  {:.0} BPM  ·  {}{}",
+                            "{}  ·  {:.0} BPM  ·  {}{}{scene}",
                             m.key.name(),
                             m.bpm,
                             input.mode.label(),
@@ -876,6 +883,38 @@ impl Gui {
                 out.push(UiAction::SetWireIntensity(v));
             }
         });
+        let vc = input.visual_cfg;
+        toggle_row(ui, pal, tr("情景 (曲に合わせた背景の風景。Scene Layer)"), vc.scene_layer, UiAction::ToggleSceneLayer, out);
+        setting_row(ui, pal, tr("既定の情景"), |ui| {
+            let cur = SceneId::parse(vc.scene.trim()).map_or(tr("自動 (曲ごとに選ぶ)"), |s| tr(s.label_ja()));
+            ui.add_enabled_ui(vc.scene_layer, |ui| {
+                egui::ComboBox::from_id_salt("default-scene").width(200.0).selected_text(cur).show_ui(ui, |ui| {
+                    if ui.selectable_label(SceneId::parse(vc.scene.trim()).is_none(), tr("自動 (曲ごとに選ぶ)")).clicked() {
+                        out.push(UiAction::SetDefaultScene("auto".into()));
+                    }
+                    for sc in SceneId::ALL {
+                        if ui.selectable_label(vc.scene == sc.key(), tr(sc.label_ja())).clicked() {
+                            out.push(UiAction::SetDefaultScene(sc.key().into()));
+                        }
+                    }
+                });
+            });
+        });
+        for (param, label, v, max) in [
+            (SceneParam::SceneIntensity, tr("情景の強さ"), vc.scene_intensity, 1.5),
+            (SceneParam::AbstractIntensity, tr("抽象背景の強さ"), vc.abstract_intensity, 2.0),
+            (SceneParam::Saturation, tr("彩度"), vc.saturation, 2.0),
+            (SceneParam::CameraMovement, tr("カメラの動き"), vc.camera_movement, 1.0),
+            (SceneParam::FilmGrain, tr("フィルムグレイン"), vc.film_grain, 1.0),
+        ] {
+            setting_row(ui, pal, label, |ui| {
+                let mut x = v;
+                let r = ui.add_enabled(vc.scene_layer, egui::Slider::new(&mut x, 0.0..=max).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)));
+                if r.changed() {
+                    out.push(UiAction::SetSceneParam(param, x));
+                }
+            });
+        }
         setting_row(ui, pal, tr("カラーテーマ"), |ui| {
             for t in [Theme::Original, Theme::Cyberpunk, Theme::NeonTokyo, Theme::Matrix] {
                 if ui.selectable_label(input.theme == t, t.label()).clicked() {
@@ -916,6 +955,15 @@ impl Gui {
         });
 
         section(ui, pal, tr("描画と性能"));
+        setting_row(ui, pal, tr("情景の解像度"), |ui| {
+            let mut x = input.visual_cfg.scene_resolution_scale;
+            let r = ui
+                .add(egui::Slider::new(&mut x, 0.25..=1.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)))
+                .on_hover_text(tr("情景を描く内部解像度。下げると軽くなる (ワイヤーと文字は常に画面の解像度)"));
+            if r.changed() {
+                out.push(UiAction::SetSceneParam(SceneParam::ResolutionScale, x));
+            }
+        });
         setting_row(ui, pal, tr("FPS の上限"), |ui| {
             for (n, l) in [(0, tr("なし")), (30, "30"), (60, "60"), (120, "120"), (144, "144")] {
                 if ui.selectable_label(input.perf.fps_limit == n, l).clicked() {
@@ -1248,6 +1296,21 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.menu_button(trf!("映像: {}", input.mode.label()), |ui| {
+                            if ui.checkbox(&mut input.visual_cfg.scene_layer.clone(), tr("情景")).clicked() {
+                                out.push(UiAction::ToggleSceneLayer);
+                            }
+                            if input.visual_cfg.scene_layer {
+                                let auto = SceneId::parse(input.visual_cfg.scene.trim()).is_none();
+                                if ui.selectable_label(auto, tr("自動 (曲ごとに選ぶ)")).clicked() {
+                                    out.push(UiAction::SetDefaultScene("auto".into()));
+                                }
+                                for sc in SceneId::ALL {
+                                    if ui.selectable_label(input.visual_cfg.scene == sc.key(), tr(sc.label_ja())).clicked() {
+                                        out.push(UiAction::SetDefaultScene(sc.key().into()));
+                                    }
+                                }
+                            }
+                            ui.separator();
                             for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora] {
                                 if ui.selectable_label(input.mode == m, m.label()).clicked() {
                                     out.push(UiAction::SetMode(m));

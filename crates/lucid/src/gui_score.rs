@@ -3,6 +3,7 @@
 //! 上部に曲の情報、中央にレーン (エネルギー・曲構造・歌詞・感情・配色・演出)、
 //! 下部に選んだ項目の詳細を出す。再生中の曲ならタイムラインのクリックでその位置へ移る (プレビュー)。
 
+use lucid_core::semantics::SceneId;
 use crate::i18n::tr;
 use super::{Pal, bold, clip_text, mmss};
 use crate::ui::UiAction;
@@ -31,6 +32,7 @@ pub enum ScoreSel {
     Wire(usize),
     Chord(usize),
     Palette(usize),
+    Scene(usize),
 }
 
 /// 画面の状態 (選択・拡大率)。
@@ -49,7 +51,7 @@ impl Default for ScoreState {
 
 const LANE_H: f32 = 34.0;
 const LABEL_W: f32 = 92.0;
-const LANES: [&str; 7] = ["エネルギー", "曲構造", "コード", "歌詞", "感情", "配色", "演出"];
+const LANES: [&str; 8] = ["エネルギー", "曲構造", "コード", "歌詞", "感情", "情景", "配色", "演出"];
 
 pub fn score_page(ui: &mut egui::Ui, st: &mut ScoreState, view: Option<&ScoreView>, pal: &Pal, out: &mut Vec<UiAction>) {
     egui::CentralPanel::no_frame()
@@ -166,11 +168,11 @@ fn timeline(ui: &mut egui::Ui, st: &mut ScoreState, v: &ScoreView, pal: &Pal, he
 
             let hover = resp.hover_pos();
             let mut hovered: Option<(ScoreSel, String)> = None;
-            // 5: 配色
+            // 6: 配色
             let pals = &s.direction.palettes;
             for (i, pc) in pals.iter().enumerate() {
                 let end = pals.get(i + 1).map(|n| n.t).unwrap_or(dur);
-                let r = egui::Rect::from_x_y_ranges(x_of(pc.t)..=x_of(end), lane(5).y_range());
+                let r = egui::Rect::from_x_y_ranges(x_of(pc.t)..=x_of(end), lane(6).y_range());
                 let w3 = r.width() / 3.0;
                 for (k, c) in pc.colors.iter().enumerate() {
                     let cr = egui::Rect::from_min_size(egui::pos2(r.min.x + w3 * k as f32, r.min.y), Vec2::new(w3, r.height()));
@@ -233,13 +235,24 @@ fn timeline(ui: &mut egui::Ui, st: &mut ScoreState, v: &ScoreView, pal: &Pal, he
                     item(r, ScoreSel::Lyric(i), emotion_color(l.emotion), tr(l.emotion.label_ja()), trf!("{}  快さ {} / 激しさ {}", tr(l.emotion.label_ja()), format!("{:+.2}", l.mood.valence), format!("{:.2}", l.mood.arousal)));
                 }
             }
-            // 6: 演出 (ワイヤーの場面を下地に、溜め・ドロップ・ブレイク・転調を重ねる)
+            // 5: 情景 (Scene Layer のシーンイベント)
+            for (i, e) in s.direction.scenes.iter().enumerate() {
+                let r = egui::Rect::from_x_y_ranges(x_of(e.start)..=x_of(e.end), lane(5).y_range());
+                item(
+                    r,
+                    ScoreSel::Scene(i),
+                    scene_color(e.scene),
+                    tr(e.scene.label_ja()),
+                    trf!("{}  {}〜{}  確からしさ {}%", tr(e.scene.label_ja()), mmss(e.start), mmss(e.end), format!("{:.0}", e.confidence * 100.0)),
+                );
+            }
+            // 7: 演出 (ワイヤーの場面を下地に、溜め・ドロップ・ブレイク・転調を重ねる)
             for (i, w) in s.direction.wire.iter().enumerate() {
-                let r = egui::Rect::from_x_y_ranges(x_of(w.start)..=x_of(w.end), lane(6).y_range());
+                let r = egui::Rect::from_x_y_ranges(x_of(w.start)..=x_of(w.end), lane(7).y_range());
                 item(r, ScoreSel::Wire(i), pal.panel_hi.gamma_multiply(0.8), &format!("{:?}", w.shape), trf!("ワイヤー: {}  {}〜{}", format!("{:?}", w.shape), mmss(w.start), mmss(w.end)));
             }
             for (i, c) in s.direction.cues.iter().enumerate() {
-                let r = lane(6);
+                let r = lane(7);
                 let x0 = x_of(c.start);
                 let x1 = x_of(c.end).max(x0 + 3.0);
                 let cr = egui::Rect::from_x_y_ranges(x0..=x1, (r.max.y - 8.0)..=r.max.y);
@@ -340,6 +353,32 @@ fn details(ui: &mut egui::Ui, st: &ScoreState, v: &ScoreView, pal: &Pal) {
                 line(ui, tr("時間"), format!("{} 〜 {}", mmss(c.start), mmss(c.end)));
                 line(ui, tr("緊張度"), format!("{:.2}", c.tension));
             }
+            Some(ScoreSel::Scene(i)) => {
+                let e = &s.direction.scenes[i];
+                line(ui, tr("情景"), tr(e.scene.label_ja()).into());
+                line(ui, tr("時間"), format!("{} 〜 {}", mmss(e.start), mmss(e.end)));
+                let ev = &e.emotion;
+                let axes = [
+                    (tr("喜び"), ev.joy),
+                    (tr("悲しみ"), ev.sadness),
+                    (tr("緊張"), ev.tension),
+                    (tr("郷愁"), ev.nostalgia),
+                    (tr("希望"), ev.hope),
+                    (tr("怒り"), ev.anger),
+                    (tr("愛"), ev.love),
+                    (tr("穏やか"), ev.calm),
+                ];
+                let top: Vec<String> = {
+                    let mut a = axes.to_vec();
+                    a.sort_by(|x, y| y.1.total_cmp(&x.1));
+                    a.iter().take(3).map(|(n, v)| format!("{n} {v:.2}")).collect()
+                };
+                line(ui, tr("感情"), top.join(" / "));
+                line(ui, tr("カメラ"), format!("{:?}", e.camera.movement));
+                line(ui, tr("抽象背景の残し方"), format!("{:.0}%", e.abstract_mix * 100.0));
+                line(ui, tr("推定の確からしさ"), format!("{:.0}%", e.confidence * 100.0));
+                line(ui, tr("決めたもの"), format!("{:?}", e.source));
+            }
             Some(ScoreSel::Palette(i)) => {
                 let pc = &s.direction.palettes[i];
                 line(ui, tr("配色"), trf!("{} から", mmss(pc.t)));
@@ -392,6 +431,18 @@ fn section_color(k: SectionKind) -> Color32 {
         SectionKind::Bridge => Color32::from_rgb(92, 70, 140),
         SectionKind::Break => Color32::from_rgb(64, 64, 78),
         SectionKind::Outro => Color32::from_rgb(52, 60, 84),
+    }
+}
+
+fn scene_color(s: SceneId) -> Color32 {
+    match s {
+        SceneId::RainyCity => Color32::from_rgb(58, 78, 120),
+        SceneId::DeepOcean => Color32::from_rgb(30, 90, 120),
+        SceneId::NightSky => Color32::from_rgb(52, 50, 110),
+        SceneId::Forest => Color32::from_rgb(48, 100, 64),
+        SceneId::Mountain => Color32::from_rgb(90, 96, 110),
+        SceneId::Sunset => Color32::from_rgb(160, 88, 52),
+        SceneId::AbstractVoid => Color32::from_rgb(70, 70, 80),
     }
 }
 

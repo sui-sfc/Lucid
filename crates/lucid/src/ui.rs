@@ -29,6 +29,17 @@ pub enum LlmField {
     ApiKey,
 }
 
+/// Settings の映像の数値 (要件定義書 8.6 / 8.8)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneParam {
+    SceneIntensity,
+    AbstractIntensity,
+    Saturation,
+    CameraMovement,
+    FilmGrain,
+    ResolutionScale,
+}
+
 #[derive(Debug, Clone)]
 pub enum UiAction {
     SwitchView(ViewMode),
@@ -95,6 +106,12 @@ pub enum UiAction {
     ToggleWire,
     /// ワイヤーフレームの強さ (0..1.5)
     SetWireIntensity(f32),
+    /// 情景レイヤー (Scene Layer) のオン・オフ
+    ToggleSceneLayer,
+    /// 既定の情景 ("auto" または Scene ID)
+    SetDefaultScene(String),
+    /// 情景・画質の数値設定
+    SetSceneParam(SceneParam, f32),
     SetGpu(String),
     SetCacheLimit(u32),
     ClearCache,
