@@ -156,13 +156,6 @@ impl RepeatMode {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "OFF",
-            Self::All => "ALL",
-            Self::One => "ONE",
-        }
-    }
 
     pub fn next(self) -> Self {
         match self {

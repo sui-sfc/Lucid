@@ -55,7 +55,7 @@
 | `  src/gui.rs` | 操作画面 (egui): Home / Library / Settings / ミニプレイヤー / 再生キュー、Standard と Cyberpunk の UI テーマ |
 | `  src/loader.rs` | 別スレッドでの読み込み、解析キャッシュ、裏での LLM 解析 |
 | `  src/config.rs` | 設定ファイル (`%APPDATA%\Lucid\config.json` — 表示・音量/再生・ライブラリ・解析。API キーは保存しない) |
-| `  src/ui.rs` | Visual Stage の最小限の重ね UI (自前 GPU 描画。操作画面は `gui.rs`) |
+| `  src/ui.rs` | 画面の切り替え状態と操作アクションの定義 (描画はすべて `gui.rs`) |
 | `  src/visual.rs` | 再生位置からシェーダーの値と粒子を作る (3 モード・4 テーマ・FX 強度) |
 | `  src/wire.rs` | ワイヤーアニメーション (描き進み・変形・ホログラム残像・Deck 透過窓投影・先読みタイムライン HUD) |
 | `  src/wire_shapes.rs` | ワイヤーの形 25 種と、絵コンテの部品 24 種の生成 |
@@ -270,7 +270,7 @@
 3. **ポストプロセス (`post.wgsl`)**:
    - ACES フィルミックトーンマッピング、キック・スネア・ドロップ・転調に連動する放射状色収差、水平グリッチスライス、微細な走査線とフィルムグレイン、周辺減光 (ビネット) を適用します (`G` キーで `NORMAL` / `OVERDRIVE` / `MINIMAL` 切替)
 4. **サイバーパンク GPU UI & 曲解析連動カットイン歌詞 (`shaders/ui.wgsl`, `ui.rs`, `render/text.rs`)**:
-   - 面取り矩形 SDF・ネオン発光ボーダー・シザー切抜きを 1 回のインスタンシング描画で描く専用 UI シェーダーと、スロット単位シェイプキャッシュ付き `glyphon` ラベルを合成します。v0.2 からは Visual Stage のドックとトップバーだけをこの自前 UI で描き、Home / Library / Settings は egui (`gui.rs`、`egui-wgpu` で同じ描画面の最後に重ねる) に移しました。Home では映像の見える領域に 3D ワイヤーを寄せて投影します
+   - 面取り矩形 SDF・ネオン発光ボーダー・シザー切抜きを 1 回のインスタンシング描画で描く専用 UI シェーダーと、スロット単位シェイプキャッシュ付き `glyphon` ラベルを合成します。v0.2 からは操作 UI をすべて egui (`gui.rs`、`egui-wgpu` で同じ描画面の最後に重ねる) に移し、Visual Stage でも他の画面と同じナビゲーションとミニプレイヤーを重ねて、操作がなければフェードアウトさせます。自前 UI シェーダーは歌詞のカットイン帯に使います。Home では映像の見える領域に 3D ワイヤーを寄せて投影します
    - `STAGE` 画面では `director.rs` が曲構造・ドロップ・転調・テンション・人称・動きの語から先読み決定した `LyricCue` に従い、左右サイバーカットイン帯 (`CutInLeft` / `CutInRight`)・中央スラムインパクト (`CenterImpact`)・人称別サイドテロップ (`SideLeft` / `SideRight`)・浮上 (`FloatRise`)・下部字幕 (`Bottom`) とキネティックモーション (`Slash` / `Bounce` / `GlitchSnap` / `Bloom` / `DriftDown`) で歌詞を演出します (Settings の `曲の展開に合わせた歌詞演出 (カットイン)` で切替可能)
 
 ## 8. 解析キャッシュ

@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use ui::{LlmField, UiAction, UiContext, UiState, ViewMode};
+use ui::{LlmField, UiAction, UiState, ViewMode};
 use visual::{FxLevel, Theme, VisualMode, VisualState};
 use wire::WireLayer;
 use winit::application::ApplicationHandler;
@@ -919,7 +919,9 @@ impl App {
                     if self.show_hud && (!idle || !playing) {
                         let feats = s.spectrum.features;
                         text.hud = Some(hud(s, t, playing, self.mode, self.theme, self.fx_level, &self.visual.globals, feats, self.llm_status.as_deref()));
-                        text.hud_top = 22.0 + 44.0 * self.ui.stage_chrome_alpha;
+                        // 左のナビゲーションが出ている間は HUD をその右へずらす
+                        let scale = self.window.as_ref().map(|w| w.scale_factor() as f32).unwrap_or(1.0);
+                        text.hud_left = 26.0 + 72.0 * scale * self.ui.stage_chrome_alpha;
                     }
                     if !playing && t < 0.01 {
                         text.center = Some("[ Space ] で再生".into());
@@ -945,27 +947,8 @@ impl App {
         text.main_col = [mc[0], mc[1], mc[2]];
         text.accent = [ac[0], ac[1], ac[2]];
 
-        // Visual Stage の自前オーバーレイ
-        let current_path = self.current_path().map(Path::to_path_buf);
-        let ui_ctx = UiContext {
-            width: size.0,
-            height: size.1,
-            dt,
-            mode: self.mode,
-            theme: self.theme,
-            fx: self.fx_level,
-            volume: self.volume,
-            muted: self.muted,
-            repeat: self.repeat,
-            shuffle: self.shuffle,
-            current_path: current_path.as_deref(),
-            current_score: self.song.as_ref().map(|s| &s.score),
-            playing,
-            loading: self.loading,
-            song_t,
-            song_duration: song_dur,
-        };
-        let (mut ui_rects, ui_labels) = self.ui.build(&ui_ctx);
+        self.ui.update(dt);
+        let mut ui_rects = Vec::new();
         // STAGE 画面の歌詞カットイン帯 (CutInLeft/Right, CenterImpact, Side) をテキスト背面へ挿入
         if in_stage && let Some(l) = &text.lyric {
             let banners = lyric_cutin_rects(l, size.0, size.1, text.main_col, text.accent, text.beat_pulse, text.beat_phase, text.time);
@@ -975,12 +958,11 @@ impl App {
                 ui_rects = combined;
             }
         }
-        text.ui_labels = ui_labels;
 
-        // 操作画面 (egui)。Stage では描かない
+        // 操作画面 (egui)。Stage でも同じナビゲーションとミニプレイヤーを重ね、操作がなければ消す
         let mut gui_actions = Vec::new();
         let gui_frame = match (self.gui.take(), self.window.clone()) {
-            (Some(mut g), Some(window)) if !in_stage => {
+            (Some(mut g), Some(window)) => {
                 let now_playing = self.song.as_ref().map(|s| {
                     let t = self.tracks.iter().find(|t| t.path == s.path);
                     NowPlaying {
@@ -1041,6 +1023,7 @@ impl App {
                     self.ui.set_home_viewport(r, size.0, size.1);
                 }
                 gui_actions = out.actions;
+                self.ui.stage_chrome_alpha = out.stage_chrome;
                 self.gui = Some(g);
                 Some(out.frame)
             }
@@ -1273,10 +1256,9 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let in_stage = self.ui.view == ViewMode::Stage;
         // 操作画面では先に egui へ渡す
         let gui_consumed = match (&mut self.gui, &self.window) {
-            (Some(g), Some(w)) if !in_stage => g.on_window_event(w, &event),
+            (Some(g), Some(w)) => g.on_window_event(w, &event),
             _ => false,
         };
         match event {
@@ -1303,30 +1285,18 @@ impl ApplicationHandler<AppEvent> for App {
                 self.modifiers = m.state();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let typing = !in_stage && self.gui.as_ref().is_some_and(|g| g.wants_keyboard());
+                let typing = self.gui.as_ref().is_some_and(|g| g.wants_keyboard());
                 if !typing && !gui_consumed {
                     self.on_key(&event.logical_key);
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::CursorMoved { .. } => {
                 self.last_input = Instant::now();
-                if in_stage {
-                    let dur = self.song.as_ref().map(|s| s.source.duration()).unwrap_or(0.0);
-                    if let Some(act) = self.ui.on_cursor_moved(position.x as f32, position.y as f32, dur) {
-                        self.handle_action(act);
-                    }
-                }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.last_input = Instant::now();
                 let pressed = state == ElementState::Pressed;
-                if in_stage {
-                    let dur = self.song.as_ref().map(|s| s.source.duration()).unwrap_or(0.0);
-                    let acts = self.ui.on_mouse_button(pressed, dur);
-                    self.handle_actions(acts);
-                } else {
-                    self.ui.mouse_down = pressed;
-                }
+                self.ui.mouse_down = pressed;
                 if !pressed && self.volume_dirty {
                     self.flush_audio_prefs();
                 }

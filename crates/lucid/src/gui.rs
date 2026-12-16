@@ -80,6 +80,8 @@ pub struct GuiOutput {
     /// Home で映像を見せる領域 (物理ピクセル: x, y, w, h)
     pub visual_rect: Option<[f32; 4]>,
     pub frame: GuiFrame,
+    /// Stage で操作 UI が見えている度合い (0..1)
+    pub stage_chrome: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +198,13 @@ pub struct Gui {
     /// Library に今表示している曲順 (前後の曲・連続再生の順番に使う)
     visible: Vec<PathBuf>,
     art: ArtCache,
+    /// Stage でナビゲーションとミニプレイヤーが見えている度合い (0..1)
+    stage_chrome: f32,
+    last_pointer: Option<egui::Pos2>,
+    /// 最後にマウスが動いた時刻 (egui の時計、秒)
+    last_move: f64,
+    /// 画面の書き出しで Stage の操作 UI を出す / 消すを固定する
+    stage_chrome_override: Option<bool>,
 }
 
 const BOLD: &str = "bold";
@@ -231,6 +240,10 @@ impl Gui {
             llm_loaded: false,
             visible: Vec::new(),
             art: ArtCache::new(),
+            stage_chrome: 0.0,
+            last_pointer: None,
+            last_move: 0.0,
+            stage_chrome_override: None,
         }
     }
 
@@ -285,12 +298,28 @@ impl Gui {
         let ppp = full.pixels_per_point;
         let primitives = self.ctx.tessellate(full.shapes, ppp);
         let visual_rect = visual_rect.map(|r: egui::Rect| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp]);
-        let out = GuiOutput { actions, visual_rect, frame: GuiFrame { primitives, textures: full.textures_delta, pixels_per_point: ppp } };
+        let out = GuiOutput {
+            actions,
+            visual_rect,
+            frame: GuiFrame { primitives, textures: full.textures_delta, pixels_per_point: ppp },
+            stage_chrome: if input.view == ViewMode::Stage { self.stage_chrome } else { 0.0 },
+        };
         (out, full.platform_output)
     }
 
     fn build(&mut self, ui: &mut egui::Ui, input: &GuiInput, out: &mut Vec<UiAction>, visual_rect: &mut Option<egui::Rect>) {
         let pal = Pal::of(input.ui_theme);
+        if input.view == ViewMode::Stage {
+            // Stage でも同じナビゲーションとミニプレイヤーを重ねる。操作がなければフェードアウトする
+            if self.stage_chrome(ui, input) {
+                nav_panel(ui, input, &pal, out);
+                mini_player(ui, input, &pal, &mut self.art, out);
+            }
+            if let Some(msg) = input.toast {
+                toast(ui, &pal, msg);
+            }
+            return;
+        }
         nav_panel(ui, input, &pal, out);
         mini_player(ui, input, &pal, &mut self.art, out);
         match input.view {
@@ -303,6 +332,36 @@ impl Gui {
         if let Some(msg) = input.toast {
             toast(ui, &pal, msg);
         }
+    }
+
+    /// Stage の操作 UI の表示度合いを更新し、描くなら true。
+    /// マウスを動かしてから 3 秒、または左端・下端にカーソルがある間、または停止中に表示する。
+    fn stage_chrome(&mut self, ui: &mut egui::Ui, input: &GuiInput) -> bool {
+        let (pos, now) = ui.ctx().input(|i| (i.pointer.latest_pos(), i.time));
+        if pos != self.last_pointer {
+            self.last_pointer = pos;
+            self.last_move = now;
+        }
+        let screen = ui.max_rect();
+        let near_edge = pos.is_some_and(|p| p.x < 90.0 || p.y > screen.max.y - 100.0);
+        let playing = input.now.as_ref().is_some_and(|n| n.playing);
+        let want = self.stage_chrome_override.unwrap_or(near_edge || now - self.last_move < 3.0 || !playing);
+        self.stage_chrome = match self.stage_chrome_override {
+            Some(_) => f32::from(want),
+            None => ui.ctx().animate_bool_with_time(egui::Id::unique("stage-chrome"), want, if want { 0.15 } else { 0.6 }),
+        };
+        if self.stage_chrome < 0.01 {
+            // 映像だけを見ているときはカーソルも隠す
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            return false;
+        }
+        ui.multiply_opacity(self.stage_chrome);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn set_stage_chrome_override(&mut self, on: Option<bool>) {
+        self.stage_chrome_override = on;
     }
 
     // ───────────────────────── Home ─────────────────────────
@@ -1000,7 +1059,11 @@ fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, arts: &mut ArtCac
             // 右: 音量とステージ
             let right = egui::Rect::from_min_size(egui::pos2(full.max.x - right_w, full.min.y), Vec2::new(right_w, full.height()));
             ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)), |ui| {
-                if ui.add(accent_button(pal, "ステージ ⛶")).on_hover_text("映像だけを表示 (Ctrl+3)").clicked() {
+                if input.view == ViewMode::Stage {
+                    if ui.add(accent_button(pal, "戻る")).on_hover_text("元の画面に戻る (Esc / Tab)").clicked() {
+                        out.push(UiAction::ExitStage);
+                    }
+                } else if ui.add(accent_button(pal, "ステージ ⛶")).on_hover_text("映像だけを表示 (Ctrl+3)").clicked() {
                     out.push(UiAction::SwitchView(ViewMode::Stage));
                 }
                 ui.spacing_mut().slider_width = 90.0;

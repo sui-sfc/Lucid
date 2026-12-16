@@ -892,8 +892,8 @@ mod preview_tests {
                 next_line: next,
                 hud: Some(format!("[LUCID // {} // {} // FX:{}]\nNEON OVERDRIVE — LUCID SYNTH\n▶ 0:{:02} / 0:28  156 BPM (4/4)  王道進行", mode.label(), theme.label(), fx.label(), target_t as u32)),
                 center: None,
-                ui_labels: Vec::new(),
                 hud_top: 0.0,
+                hud_left: 0.0,
                 beat_pulse: g.beat[1],
                 beat_phase: g.beat[0],
                 time: g.res_time[2],
@@ -944,7 +944,7 @@ mod preview_tests {
         use crate::gui::{Gui, GuiInput, NowPlaying};
         use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
         use crate::library_db::Folder;
-        use crate::ui::{UiContext, UiState, ViewMode};
+        use crate::ui::{UiState, ViewMode};
         use lucid_core::score::{LyricCue, LyricMotion, LyricStyle};
         use std::path::PathBuf;
 
@@ -1081,25 +1081,8 @@ mod preview_tests {
                 vs.update(Some(&score), t, 1.0 / 60.0, (w as f32, h as f32), true, &spec);
             }
             let (lyric, next) = text::lyric_at(&score, target_t, true);
-            let ui_ctx = UiContext {
-                width: w as f32,
-                height: h as f32,
-                dt: 0.5,
-                mode,
-                theme,
-                fx: FxLevel::Normal,
-                volume: 0.85,
-                muted: false,
-                repeat: RepeatMode::All,
-                shuffle: false,
-                current_path: Some(&tracks[0].path),
-                current_score: Some(&score),
-                playing: !show_dock,
-                loading: false,
-                song_t: target_t,
-                song_duration: 28.0,
-            };
-            let (mut ui_rects, ui_labels) = ui.build(&ui_ctx);
+            ui.update(0.5);
+            let mut ui_rects = Vec::new();
             let g = &vs.globals;
             if view == ViewMode::Stage
                 && let Some(l) = &lyric
@@ -1121,7 +1104,8 @@ mod preview_tests {
 
             // 操作画面 (egui)。レイアウトが落ち着くまで数フレーム回し、フォントの画像も GPU に送る
             let mut gui_frame = None;
-            if view != ViewMode::Stage {
+            gui.set_stage_chrome_override(Some(show_dock));
+            {
                 let input = GuiInput {
                     view,
                     ui_theme,
@@ -1190,7 +1174,7 @@ mod preview_tests {
                 }
                 // Home の枠へワイヤーを寄せる補間を収束させる
                 for _ in 0..40 {
-                    let _ = ui.build(&ui_ctx);
+                    ui.update(0.5);
                 }
             }
 
@@ -1214,8 +1198,8 @@ mod preview_tests {
                 next_line: if view == ViewMode::Stage { next } else { None },
                 hud: None,
                 center: None,
-                ui_labels,
                 hud_top: 0.0,
+                hud_left: 0.0,
                 beat_pulse: g.beat[1],
                 beat_phase: g.beat[0],
                 time: g.res_time[2],
@@ -1488,8 +1472,8 @@ mod preview_tests {
                 next_line: next,
                 hud: Some(format!("[LUCID // LLM FREEFORM // SKETCH[{sketch_label}]]\nPHANTOM SKETCH — LLM DIRECTOR (qwen2.5:7b)")),
                 center: None,
-                ui_labels: Vec::new(),
                 hud_top: 0.0,
+                hud_left: 0.0,
                 beat_pulse: g.beat[1],
                 beat_phase: g.beat[0],
                 time: g.res_time[2],
