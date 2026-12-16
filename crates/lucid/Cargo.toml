@@ -22,3 +22,8 @@ dirs = "6"
 [dev-dependencies]
 # シェーダー (WGSL) の文法・型をテストで検証する。wgpu が内部で使うものと同じ版
 naga = { version = "30", features = ["wgsl-in"] }
+
+# API キーを Windows の資格情報マネージャーに保存する (regex を避けるため search 機能は切る)
+[target.'cfg(windows)'.dependencies]
+keyring-core = "1.1"
+windows-native-keyring-store = { version = "1.1", default-features = false }

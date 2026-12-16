@@ -11,6 +11,7 @@ mod library;
 mod loader;
 mod player;
 mod render;
+mod secret;
 mod ui;
 mod visual;
 mod wire;

@@ -204,13 +204,29 @@ pub fn path() -> Option<PathBuf> {
 
 pub fn load() -> Config {
     let Some(p) = path() else { return Config::default() };
-    match std::fs::read(&p) {
+    let mut c = match std::fs::read(&p) {
         Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
         Err(_) => {
             let c = Config::default();
             save(&c);
             c
         }
+    };
+    migrate_api_key(&mut c);
+    c.llm.api_key = crate::secret::load_llm_api_key();
+    c
+}
+
+/// v0.1.0 は GUI で入力した API キーを設定ファイルに平文で保存していた。
+/// 見つけたら資格情報マネージャーへ移し、設定ファイルから消す。移せなかったときはファイルを触らない。
+fn migrate_api_key(c: &mut Config) {
+    let Some(key) = c.llm.api_key.take().filter(|k| !k.trim().is_empty()) else { return };
+    if !crate::secret::is_supported() {
+        return;
+    }
+    match crate::secret::store_llm_api_key(Some(&key)) {
+        Ok(()) => update(|f| f.llm.api_key = None),
+        Err(e) => eprintln!("API キーを資格情報マネージャーへ移せません: {e:#}"),
     }
 }
 
@@ -251,7 +267,7 @@ pub fn save_llm_enabled(enabled: bool) {
 
 /// LLM の設定のうち、`changed` で指定した欄 (画面で書き換えた欄) だけを書き戻す。
 /// 起動オプション (`--llm-model` / `--llm-endpoint` / `--llm-api-key`) で一時的に渡した値は、
-/// 画面で書き換えない限り保存しない (特に API キーを平文のファイルに残さないため)。
+/// 画面で書き換えない限り保存しない。API キーは設定ファイルではなく資格情報マネージャーに保存する。
 pub fn save_llm(llm: &LlmConfig, changed: LlmChanged) {
     let enabled = llm.enabled;
     let endpoint = llm.endpoint.clone();
@@ -265,10 +281,14 @@ pub fn save_llm(llm: &LlmConfig, changed: LlmChanged) {
         if changed.model {
             c.llm.model = model;
         }
-        if changed.api_key {
-            c.llm.api_key = api_key;
-        }
+        // API キーは設定ファイルに書かない (資格情報マネージャーに保存する)
+        c.llm.api_key = None;
     });
+    if changed.api_key
+        && let Err(e) = crate::secret::store_llm_api_key(api_key.as_deref())
+    {
+        eprintln!("{e:#}");
+    }
 }
 
 /// 画面で書き換えた LLM の設定欄。
