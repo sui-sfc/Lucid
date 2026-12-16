@@ -12,7 +12,7 @@ use lucid_core::semantics::{self, ForegroundStyle, RingStyle, SceneEnv, SceneId}
 use lucid_core::spectrum::BANDS;
 use std::sync::Arc;
 
-use crate::city::{CityFrame, CityGeometry, CityPlan};
+use crate::city::{CityFrame, CityGeometry, CityPalette, CityPlan, CityProfile};
 
 /// 描画モード (V キーで切替)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -625,7 +625,8 @@ impl VisualState {
             .or(score.direction.scenes.first())
             .map_or(0x5EED, |e| e.seed);
         if self.city_geo.as_ref().is_none_or(|g| g.seed != seed) {
-            self.city_geo = Some(Arc::new(CityGeometry::generate(seed)));
+            // ビルの高さ・街区・交通量などは曲の解析結果から (CityProfile)
+            self.city_geo = Some(Arc::new(CityGeometry::generate(seed, &CityProfile::from_score(score))));
             self.city_plan = None;
         }
         let Some(geo) = self.city_geo.clone() else { return };
@@ -639,8 +640,11 @@ impl VisualState {
         let g = &self.globals;
         // 線は青みの白にテーマの色を少し、走査光は暖色 (橙) にテーマのアクセントを少し
         let mix3 = |a: [f32; 3], b: [f32; 4], k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
-        let line = mix3([0.62, 0.74, 0.86], g.col_main, 0.22);
-        let accent = mix3([1.0, 0.42, 0.1], g.col_accent, 0.18);
+        // 配色はセクションごと (CityPalette)。標準のときだけテーマの色を少し混ぜる
+        let (base_line, base_scan) = f.palette.colors();
+        let tint = if f.palette == CityPalette::Standard { 1.0 } else { 0.3 };
+        let line = mix3(base_line, g.col_main, 0.22 * tint);
+        let accent = mix3(base_scan, g.col_accent, 0.18 * tint);
         f.uniform.col_line = [line[0], line[1], line[2], 0.55 + 0.45 * env[2]];
         f.uniform.col_scan = [accent[0], accent[1], accent[2], 1.0 + 0.6 * g.energy[0]];
         f.uniform.look[0] = weight;

@@ -2080,7 +2080,8 @@ mod scene_preview_tests {
         let score = director::direct(&audio.meta, features, None);
         eprintln!("sections: {:?}", score.music.sections.iter().map(|s| (s.start, s.kind)).collect::<Vec<_>>());
         {
-            let geo = crate::city::CityGeometry::generate(7);
+            let geo = crate::city::CityGeometry::generate(7, &crate::city::CityProfile::from_score(&score));
+            eprintln!("profile: {:?}", geo.profile);
             let plan = crate::city::CityPlan::new(&score, &geo);
             let cuts: Vec<String> = plan.cut_times().iter().zip(plan.shot_kinds()).map(|(t, k)| format!("{t:.2}:{k:?}")).collect();
             eprintln!("cuts: {}", cuts.join(" "));

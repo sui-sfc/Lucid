@@ -25,6 +25,8 @@ struct CityU {
     col_scan: vec4<f32>,
     // 画面の幅, 高さ, 点の大きさ (px), 走査の進み
     res: vec4<f32>,
+    // 走査の形 (0 同心円 / 1 光の壁 / 2 昇る水平面), 描き方 (0 線画 / 1 透視 / 2 点群 / 3 等高線), 壁の向き (rad), 予備
+    style: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> c: CityU;
@@ -44,7 +46,24 @@ fn hash1(x: f32) -> f32 {
 }
 
 fn scan_dist(p: vec3<f32>) -> f32 {
+    if (c.style.x > 1.5) {
+        // 地面から昇る水平面 (少しだけ起点から波打たせる)
+        return max(p.y, 0.0) * 4.0 + length(p.xz - c.scan.xy) * 0.06;
+    } else if (c.style.x > 0.5) {
+        // 街を横切る光の壁 (上ほど少し遅れて、斜めの壁に)
+        let dir = vec2<f32>(cos(c.style.z), sin(c.style.z));
+        return dot(p.xz - c.scan.xy, dir) + 80.0 + 0.8 * max(p.y, 0.0);
+    }
     return length(p.xz - c.scan.xy) + HEIGHT_W * max(p.y, 0.0);
+}
+
+// 等高線の縞 (描き方が等高線のときだけ 0..1)
+fn contour(p: vec3<f32>) -> f32 {
+    if (c.style.y < 2.5) {
+        return 0.0;
+    }
+    let f = fract(p.y * 0.5 - c.reveal.z * 0.35);
+    return smoothstep(0.88, 0.97, f) * (1.0 - smoothstep(0.97, 1.0, f));
 }
 
 // 最初の走査で層ごとに組み上がる (0..1)
@@ -137,6 +156,10 @@ fn vs_face(@location(0) p: vec4<f32>) -> FaceOut {
 
 @fragment
 fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
+    // 透視: 面を描かない (背後の線もすべて見える)
+    if (c.style.y > 0.5 && c.style.y < 1.5) {
+        discard;
+    }
     let d = scan_dist(in.world);
     let rv = revealed(d, 2.0);
     if (rv < 0.01) {
@@ -144,7 +167,7 @@ fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
     }
     let sl = scan_light(d);
     // ほぼ黒。走査の直後だけ面がうっすら光る
-    var col = c.col_line.rgb * (0.006 + 0.03 * sl.y + 0.05 * sl.x) * fog(in.world);
+    var col = c.col_line.rgb * (0.006 + 0.03 * sl.y + 0.05 * sl.x + 0.35 * contour(in.world) * sl.z) * fog(in.world);
     col = mix(col, heat(0.08 + 0.12 * in.rnd) * 0.08, c.look.z);
     let a = art_at(in.world);
     col = mix(col, a.rgb * 0.22, a.w * 0.5);
@@ -255,6 +278,14 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     // サーモ表示では建物を沈んだ青紫に
     line_col = mix(line_col, vec3<f32>(0.22, 0.25, 0.75), c.look.z * 0.8);
     var col = line_col * c.col_line.w * base * (sl.z + 0.9 * sl.y);
+    if (c.style.y > 1.5 && c.style.y < 2.5) {
+        // 点群: 線は沈めて輪郭だけ
+        col = col * 0.3;
+    } else if (c.style.y > 0.5 && c.style.y < 1.5) {
+        // 透視: 重なった線が多いので少し控えめに
+        col = col * 0.75;
+    }
+    col = col + line_col * c.col_line.w * contour(in.world) * 1.6 * sl.z;
     // 前線: 橙の帯と白熱した芯
     let front = sl.x * (1.0 + 0.6 * c.look.y);
     col = col + c.col_scan.rgb * c.col_scan.w * front * (1.2 + 1.4 * base);
@@ -309,6 +340,10 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
         var amt = 0.0;
         if (x > 0.0 && x < noise_w) {
             amt = 1.0 - x / noise_w;
+        }
+        // 点群: 走査が通った所は粒を残す
+        if (c.style.y > 1.5 && c.style.y < 2.5 && x >= noise_w) {
+            amt = 0.3 * exp(-(x - noise_w) / 120.0) + 0.12;
         }
         // 最初の組み上がりの前線でも粒を出す
         let xr = c.reveal.x - c.reveal.y * layer - d;
