@@ -238,6 +238,10 @@ pub struct SceneUniform {
     pub fg: [f32; 4],
     /// 主旋律の高さ (0..1) を 0.25 秒ごとに 32 点。[0] が 2 秒前、[8] が現在、[31] が約 6 秒先
     pub melody: [[f32; 4]; 8],
+    /// 音量の履歴 32 点 (0.125 秒ごと。[0] が現在、[31] が約 4 秒前)
+    pub hist: [[f32; 4]; 8],
+    /// 直近の強拍 6 つ: 経過秒 (無ければ 99), 強さ, 位置の種 x, y (0..1)
+    pub drops: [[f32; 4]; 6],
 }
 
 /// 設定の「自動 / 固定 / オフ」。
@@ -548,6 +552,47 @@ impl VisualState {
                 self.scene.melody[i / 4][i % 4] = 0.5 + 0.15 * ((t as f32 * 0.5 + i as f32 * 0.4).sin());
             }
         }
+        self.update_history(score, t);
+    }
+
+    /// 年輪・波紋・墨流しに渡す、音量の履歴と直近の強拍 (Visual Score から引くのでシークしても崩れない)。
+    fn update_history(&mut self, score: Option<&VisualScore>, t: f64) {
+        let Some(sc) = score else {
+            // 曲が無いときはゆっくりした鼓動
+            for i in 0..32 {
+                let tt = t as f32 - i as f32 * 0.125;
+                self.scene.hist[i / 4][i % 4] = 0.25 + 0.15 * (tt * 1.3).sin().max(0.0);
+            }
+            let period = 1.6;
+            let n = (t / period).floor();
+            for (k, d) in self.scene.drops.iter_mut().enumerate() {
+                let idx = n - k as f64;
+                let age = (t - idx * period) as f32;
+                *d = if idx < 0.0 { [99.0, 0.0, 0.0, 0.0] } else { [age, 0.6, unit_hash(idx as u64, 1), unit_hash(idx as u64, 2)] };
+            }
+            return;
+        };
+        let env = &sc.music.envelope;
+        for i in 0..32 {
+            let tt = t - i as f64 * 0.125;
+            self.scene.hist[i / 4][i % 4] = if tt < 0.0 || env.energy.is_empty() { 0.0 } else { env.sample(&env.energy, tt) };
+        }
+        // 強拍 = 小節頭、または強い拍
+        let beats = &sc.music.beats;
+        let end = beats.partition_point(|b| b.t <= t);
+        let mut k = 0;
+        for (i, b) in beats[..end].iter().enumerate().rev() {
+            if k >= self.scene.drops.len() || t - b.t > 12.0 {
+                break;
+            }
+            if b.downbeat || b.strength > 0.75 {
+                self.scene.drops[k] = [(t - b.t) as f32, b.strength.clamp(0.2, 1.0), unit_hash(i as u64, 1), unit_hash(i as u64, 2)];
+                k += 1;
+            }
+        }
+        for d in &mut self.scene.drops[k..] {
+            *d = [99.0, 0.0, 0.0, 0.0];
+        }
     }
 
     /// 情景レイヤーの値を更新する (再生位置 t の Visual Score から)。
@@ -626,6 +671,8 @@ impl VisualState {
             ring: self.scene.ring,
             fg: self.scene.fg,
             melody: self.scene.melody,
+            hist: self.scene.hist,
+            drops: self.scene.drops,
         };
     }
 
@@ -1100,4 +1147,13 @@ fn lerp3(a: [[f32; 3]; 3], b: [[f32; 3]; 3], k: f32) -> [[f32; 3]; 3] {
         }
     }
     o
+}
+
+/// 整数から 0..1 の決まった乱数を作る (位置の種)。
+fn unit_hash(i: u64, salt: u64) -> f32 {
+    let mut x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 29;
+    (x >> 40) as f32 / (1u64 << 24) as f32
 }
