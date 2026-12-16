@@ -1130,6 +1130,8 @@ mod preview_tests {
                     batch_progress: Some((12, 340)),
                     background_analysis: true,
                     import_lyrics_only: false,
+                    lyrics_dir: None,
+                    lyrics_lang: "",
                     output_devices: &[],
                     output_device: None,
                     score_view: (view == ViewMode::Score).then(|| crate::gui::ScoreView {

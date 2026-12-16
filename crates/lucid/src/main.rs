@@ -425,6 +425,47 @@ impl App {
         }
     }
 
+    /// 歌詞の探し方を保存して反映する。歌詞の有無が変わりうるのでフォルダを読み直す。
+    fn apply_lyrics_prefs(&mut self) {
+        lucid_core::lyrics::set_search(self.cfg.lyrics.search());
+        config::save_lyrics(&self.cfg.lyrics);
+        self.scan_all();
+    }
+
+    /// 手入力した歌詞を保存する。既に歌詞ファイルがあればそれを書き換え、
+    /// 無ければ音声ファイルの隣に (時刻付きなら .lrc、無ければ .txt)、書けなければアプリの歌詞フォルダに書く。
+    fn save_lyrics(&mut self, audio: &Path, text: &str) {
+        let ext = if lucid_core::lyrics::lrc::parse(text).is_some() { "lrc" } else { "txt" };
+        let stem = audio.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let target = lucid_core::lyrics::lyric_candidates(audio).into_iter().find(|p| p.is_file()).unwrap_or_else(|| audio.with_extension(ext));
+        let written = std::fs::write(&target, text).map(|_| target.clone()).or_else(|_| {
+            let dir = config::app_lyrics_dir().ok_or_else(|| std::io::Error::other("保存先がありません"))?;
+            std::fs::create_dir_all(&dir)?;
+            let p = dir.join(format!("{stem}.{ext}"));
+            std::fs::write(&p, text).map(|_| p)
+        });
+        match written {
+            Ok(p) => {
+                let t = library::read_single(audio);
+                if let Some(db) = &self.db {
+                    let _ = db.add_track(&t);
+                    let _ = db.set_analysis(audio, AnalysisState::NotAnalyzed);
+                }
+                if let Some(old) = self.tracks.iter_mut().find(|x| x.path == audio) {
+                    *old = LibraryTrack { analysis: AnalysisState::NotAnalyzed, ..t };
+                }
+                self.ui.notify(format!("歌詞を保存しました ({})", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
+                if self.song.as_ref().is_some_and(|s| s.path == audio) {
+                    self.start_at = self.song.as_ref().map(|s| s.source.position()).unwrap_or(0.0);
+                    self.open(audio.to_path_buf(), true);
+                } else {
+                    self.refresh_batch();
+                }
+            }
+            Err(e) => self.ui.notify(format!("歌詞を保存できません: {e}")),
+        }
+    }
+
     /// Visual Score 画面に出す曲。開いた曲があればそれ、無ければ再生中の曲。
     fn score_view_input(&self, t: f64) -> Option<gui::ScoreView<'_>> {
         let (path, score, playing) = match (&self.score_other, &self.song) {
@@ -545,6 +586,12 @@ impl App {
                     self.open(first, false);
                 }
             }
+            UiAction::Stop => {
+                if let Some(s) = &self.song {
+                    s.source.set_playing(false);
+                    s.source.seek(0.0);
+                }
+            }
             UiAction::PrevTrack => {
                 if let Some(s) = &self.song
                     && s.source.position() > 3.0
@@ -625,6 +672,21 @@ impl App {
                 } else {
                     "すべての曲を取り込み直します"
                 });
+            }
+            UiAction::SaveLyrics(p, text) => self.save_lyrics(&p, &text),
+            UiAction::PickLyricsDir => {
+                if let Some(d) = rfd::FileDialog::new().set_title("歌詞フォルダを選ぶ").pick_folder() {
+                    self.cfg.lyrics.dir = Some(d);
+                    self.apply_lyrics_prefs();
+                }
+            }
+            UiAction::ClearLyricsDir => {
+                self.cfg.lyrics.dir = None;
+                self.apply_lyrics_prefs();
+            }
+            UiAction::SetLyricsLang(l) => {
+                self.cfg.lyrics.lang = l;
+                self.apply_lyrics_prefs();
             }
             UiAction::ToggleBackgroundAnalysis => {
                 self.background_analysis = !self.background_analysis;
@@ -1038,6 +1100,8 @@ impl App {
                     batch_progress: self.batch.progress(),
                     background_analysis: self.background_analysis,
                     import_lyrics_only: self.cfg.library.import_lyrics_only,
+                    lyrics_dir: self.cfg.lyrics.dir.as_deref(),
+                    lyrics_lang: &self.cfg.lyrics.lang,
                     output_devices: &self.output_devices,
                     output_device: self.cfg.audio.output_device.as_deref(),
                     score_view: if view == ViewMode::Score { self.score_view_input(song_t) } else { None },
@@ -1371,6 +1435,7 @@ fn main() -> anyhow::Result<()> {
     let takes_value = ["--start", "--llm-model", "--llm-endpoint", "--llm-api-key", "--mode", "--theme", "--fx"];
 
     let cfg = config::load();
+    lucid_core::lyrics::set_search(cfg.lyrics.search());
     let mut llm_override = cfg.llm.clone();
     if let Some(m) = value("--llm-model") {
         llm_override.model = Some(m);

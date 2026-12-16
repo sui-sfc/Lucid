@@ -159,7 +159,9 @@ fn cache_path(path: &Path) -> Option<PathBuf> {
         }
     };
     feed(path.to_string_lossy().as_bytes());
-    for p in [path.to_path_buf(), path.with_extension("lrc"), path.with_extension("txt")] {
+    let mut files = vec![path.to_path_buf()];
+    files.extend(lyrics::lyric_candidates(path));
+    for p in files {
         if let Ok(m) = std::fs::metadata(&p) {
             feed(&m.len().to_le_bytes());
             if let Ok(t) = m.modified().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)) {

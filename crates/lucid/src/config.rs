@@ -253,6 +253,37 @@ pub struct Config {
     pub library: LibraryConfig,
     /// 音楽・歌詞解析設定
     pub analysis: AnalysisConfig,
+    /// 歌詞ファイルの探し方
+    #[serde(default)]
+    pub lyrics: LyricsConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsConfig {
+    /// 音声ファイルの隣に無いときに探す歌詞フォルダ
+    pub dir: Option<PathBuf>,
+    /// 言語の好み ("" = 指定なし、"ja" なら `曲名.ja.lrc` を先に探す)
+    pub lang: String,
+}
+
+impl LyricsConfig {
+    /// 探す設定 (手入力した歌詞を保存するアプリ側の歌詞フォルダも必ず含める)。
+    pub fn search(&self) -> lucid_core::lyrics::LyricsSearch {
+        let mut dirs: Vec<PathBuf> = self.dir.iter().cloned().collect();
+        dirs.extend(app_lyrics_dir());
+        lucid_core::lyrics::LyricsSearch { dirs, lang: (!self.lang.is_empty()).then(|| self.lang.clone()) }
+    }
+}
+
+/// 手入力した歌詞の保存先 (音楽フォルダに書けないとき)。
+pub fn app_lyrics_dir() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("Lucid").join("lyrics"))
+}
+
+pub fn save_lyrics(l: &LyricsConfig) {
+    let l = l.clone();
+    update(|c| c.lyrics = l);
 }
 
 pub fn path() -> Option<PathBuf> {

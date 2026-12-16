@@ -40,6 +40,8 @@ pub enum UiAction {
     /// Library の表示順を前後の曲の順番にして再生する
     PlayInContext(PathBuf),
     TogglePlay,
+    /// 再生を止めて先頭に戻す
+    Stop,
     PrevTrack,
     NextTrack,
     SeekTo(f64),
@@ -55,6 +57,11 @@ pub enum UiAction {
     SetGridLayout(bool),
     ToggleRecursive,
     ToggleImportLyricsOnly,
+    /// 手入力した歌詞を保存する (曲, 本文)
+    SaveLyrics(PathBuf, String),
+    PickLyricsDir,
+    ClearLyricsDir,
+    SetLyricsLang(String),
     ToggleBackgroundAnalysis,
     SetOutputDevice(Option<String>),
     RefreshOutputDevices,

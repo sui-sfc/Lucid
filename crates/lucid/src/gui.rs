@@ -49,6 +49,8 @@ pub struct GuiInput<'a> {
     pub batch_progress: Option<(usize, usize)>,
     pub background_analysis: bool,
     pub import_lyrics_only: bool,
+    pub lyrics_dir: Option<&'a Path>,
+    pub lyrics_lang: &'a str,
     /// 出力デバイスの一覧 (ID, 表示名) と選んでいるもの (None は既定)
     pub output_devices: &'a [(String, String)],
     pub output_device: Option<&'a str>,
@@ -212,6 +214,8 @@ pub struct Gui {
     /// 画面の書き出しで Stage の操作 UI を出す / 消すを固定する
     stage_chrome_override: Option<bool>,
     score: score_view::ScoreState,
+    /// 歌詞の手入力ダイアログ (曲, 曲名, 本文)
+    lyrics_editor: Option<(PathBuf, String, String)>,
 }
 
 const BOLD: &str = "bold";
@@ -252,6 +256,7 @@ impl Gui {
             last_move: 0.0,
             stage_chrome_override: None,
             score: Default::default(),
+            lyrics_editor: None,
         }
     }
 
@@ -338,6 +343,7 @@ impl Gui {
             ViewMode::Stage => {}
         }
         self.confirm_dialog(ui, &pal, out);
+        self.lyrics_dialog(ui, &pal, out);
         if let Some(msg) = input.toast {
             toast(ui, &pal, msg);
         }
@@ -689,6 +695,11 @@ impl Gui {
                 out.push(UiAction::QueueAdd(t.path.clone()));
                 ui.close();
             }
+            if ui.button("歌詞を入力・編集…").clicked() {
+                let existing = lucid_core::lyrics::lyric_candidates(&t.path).iter().find_map(|p| lucid_core::lyrics::read_text(p)).unwrap_or_default();
+                self.lyrics_editor = Some((t.path.clone(), t.title.clone(), existing));
+                ui.close();
+            }
             if ui.button("Visual Score を開く").clicked() {
                 out.push(UiAction::OpenScore(t.path.clone()));
                 ui.close();
@@ -840,7 +851,31 @@ impl Gui {
         toggle_row(ui, pal, "未解析の曲を裏で解析しておく", input.background_analysis, UiAction::ToggleBackgroundAnalysis, out);
 
         section(ui, pal, "歌詞");
-        toggle_row(ui, pal, "LRCLIB で同期歌詞を探す (曲名・アーティスト・長さを送信)", !input.offline, UiAction::ToggleOffline, out);
+        toggle_row(ui, pal, "見つからないときに LRCLIB で自動で探す (曲名・アーティスト・長さを送信)", !input.offline, UiAction::ToggleOffline, out);
+        setting_row(ui, pal, "歌詞フォルダ", |ui| {
+            match input.lyrics_dir {
+                Some(d) => {
+                    ui.label(RichText::new(d.display().to_string()).color(pal.text).size(13.0));
+                    if ui.small_button("解除").clicked() {
+                        out.push(UiAction::ClearLyricsDir);
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("指定なし (音声ファイルの隣だけ)").color(pal.dim).size(13.0));
+                }
+            }
+            if ui.small_button("選ぶ…").clicked() {
+                out.push(UiAction::PickLyricsDir);
+            }
+        });
+        setting_row(ui, pal, "言語の優先", |ui| {
+            for (code, label) in [("", "指定なし"), ("ja", "日本語"), ("en", "英語")] {
+                if ui.selectable_label(input.lyrics_lang == code, label).on_hover_text("「曲名.ja.lrc」のように言語の付いたファイルを先に使う").clicked() {
+                    out.push(UiAction::SetLyricsLang(code.into()));
+                }
+            }
+        });
+        ui.label(RichText::new("歌詞はライブラリで曲を右クリック →「歌詞を入力・編集…」から手で入れることもできます。").color(pal.dim).size(12.5));
 
         section(ui, pal, "AI (任意)");
         ui.label(
@@ -917,6 +952,37 @@ impl Gui {
             });
         }
         ui.add_space(24.0);
+    }
+
+    fn lyrics_dialog(&mut self, ui: &mut egui::Ui, pal: &Pal, out: &mut Vec<UiAction>) {
+        let Some((path, title, text)) = &mut self.lyrics_editor else { return };
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("lyrics-editor")).show(ui.ctx(), |ui| {
+            ui.set_width(560.0);
+            ui.label(RichText::new(format!("歌詞: {title}")).family(bold()).size(17.0).color(pal.text));
+            ui.label(
+                RichText::new("[mm:ss.xx] の時刻を付けると再生に合わせて表示します (LRC 形式)。時刻が無ければ曲全体の雰囲気の解析にだけ使います。")
+                    .color(pal.dim)
+                    .size(12.5),
+            );
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(text).desired_width(f32::INFINITY).desired_rows(16).hint_text("[00:12.50] 最初の行\n[00:18.20] 次の行"));
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(accent_button(pal, "保存して解析し直す")).clicked() {
+                    out.push(UiAction::SaveLyrics(path.clone(), text.clone()));
+                    close = true;
+                }
+                if ui.button("キャンセル").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close || modal.should_close() {
+            self.lyrics_editor = None;
+        }
     }
 
     fn confirm_dialog(&mut self, ui: &mut egui::Ui, pal: &Pal, out: &mut Vec<UiAction>) {
@@ -1044,6 +1110,9 @@ fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, arts: &mut ArtCac
                     let playing = input.now.as_ref().is_some_and(|n| n.playing);
                     if icon_button(ui, pal, if playing { "⏸" } else { "▶" }, true, "再生 / 一時停止 (Space)").clicked() {
                         out.push(UiAction::TogglePlay);
+                    }
+                    if icon_button(ui, pal, "⏹", false, "停止 (先頭に戻る)").clicked() {
+                        out.push(UiAction::Stop);
                     }
                     if icon_button(ui, pal, "⏭", false, "次の曲").clicked() {
                         out.push(UiAction::NextTrack);

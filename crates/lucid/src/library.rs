@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const AUDIO_EXTS: [&str; 9] = ["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "aiff", "caf"];
+pub const AUDIO_EXTS: [&str; 11] = ["mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "opus", "aiff", "aif", "caf"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LyricsKind {
@@ -213,6 +213,12 @@ pub fn scan_folder_sync(root: &Path, recursive: bool, lyrics_only: bool, gen_cou
                 .get(&stem_key)
                 .map(|p| (LyricsKind::Lrc, p.as_path()))
                 .or_else(|| txt_map.get(&stem_key).map(|p| (LyricsKind::Txt, p.as_path())));
+            // 隣に無ければ歌詞フォルダ (設定) や言語付きの名前も探す
+            let elsewhere = match lyrics_file {
+                Some(_) => None,
+                None => lucid_core::lyrics::lyric_candidates(&audio_path).into_iter().find(|p| p.is_file()),
+            };
+            let lyrics_file = lyrics_file.or_else(|| elsewhere.as_deref().map(|p| (lyrics_kind_of(p), p)));
             if lyrics_only && lyrics_file.is_none() {
                 continue;
             }
@@ -230,13 +236,15 @@ pub fn scan_folder_sync(root: &Path, recursive: bool, lyrics_only: bool, gen_cou
     res
 }
 
-/// 単独のファイルをライブラリに追加するときの読み取り (同じフォルダの同名歌詞ファイルも探す)。
+fn lyrics_kind_of(p: &Path) -> LyricsKind {
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lrc")) { LyricsKind::Lrc } else { LyricsKind::Txt }
+}
+
+/// 単独のファイルをライブラリに追加するときの読み取り (同名の歌詞ファイルも探す)。
 pub fn read_single(audio_path: &Path) -> LibraryTrack {
-    let lyric = ["lrc", "LRC", "txt", "TXT"].iter().find_map(|ext| {
-        let p = audio_path.with_extension(ext);
-        p.is_file().then(|| (if ext.eq_ignore_ascii_case("lrc") { LyricsKind::Lrc } else { LyricsKind::Txt }, p))
-    });
-    read_track(audio_path, "", lyric.as_ref().map(|(k, p)| (*k, p.as_path())))
+    let upper = ["LRC", "TXT"].map(|e| audio_path.with_extension(e));
+    let lyric = lucid_core::lyrics::lyric_candidates(audio_path).into_iter().chain(upper).find(|p| p.is_file());
+    read_track(audio_path, "", lyric.as_deref().map(|p| (lyrics_kind_of(p), p)))
 }
 
 fn read_track(audio_path: &Path, subdir: &str, lyrics_file: Option<(LyricsKind, &Path)>) -> LibraryTrack {
