@@ -583,6 +583,12 @@ impl CoreRenderer {
 
         // 1b. スキャン都市 (3D 線画。深度を使うので別パス)
         if let (Some(cf), Some(geo)) = (&vs.city, &vs.city_geo) {
+            // 壁の歌詞: 行かカットが変わったら、字の形を点にして壁に並べ直す
+            let want = vs.city_lyric.as_ref().map(|l| l.key);
+            if want != self.city.lyric_key() {
+                let pts = vs.city_lyric.as_ref().map(|l| (l.key, lyric_points(&mut self.text, &l.text, &l.wall, geo)));
+                self.city.set_lyric(&self.device, &self.queue, pts.as_ref().map(|(k, p)| (*k, p.as_slice())));
+            }
             self.city.encode(&self.device, &self.queue, enc, &self.targets.scene_view, geo, &cf.uniform);
         }
 
@@ -1008,6 +1014,38 @@ fn pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+/// 歌詞の行を、壁の面に並ぶ光の点にする (左から現れるよう、横の位置 0..1 を持たせる)。
+fn lyric_points(text_layer: &mut TextLayer, text: &str, wall: &crate::city::LyricWall, geo: &crate::city::CityGeometry) -> Vec<crate::city::CityPoint> {
+    let (dots, tw, th) = text_layer.rasterize_dots(text, 64.0, 3);
+    if dots.is_empty() {
+        return Vec::new();
+    }
+    // 壁に収まる大きさ (横幅いっぱいか高さいっぱいの小さいほう)
+    let s = (wall.width / tw.max(1.0)).min(wall.height / th.max(1.0));
+    let (ox, oy) = ((wall.width - tw * s) * 0.5, (wall.height - th * s) * 0.5);
+    let mut seed = 0x9E37_79B9u32;
+    dots.iter()
+        .map(|d| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let rnd = (seed >> 8) as f32 / (1u32 << 24) as f32;
+            let x = ox + d[0] * s;
+            let y = oy + (th - d[1]) * s;
+            let mut p = [
+                wall.origin[0] + wall.right[0] * x + wall.up[0] * y,
+                wall.origin[1] + wall.right[1] * x + wall.up[1] * y,
+                wall.origin[2] + wall.right[2] * x + wall.up[2] * y,
+            ];
+            // 投影: 真下の屋上か地面に置く
+            if wall.drape {
+                p[1] = geo.roof_at(p[0], p[2]) + 0.12;
+            }
+            crate::city::CityPoint { p: [p[0], p[1], p[2], 5.0], v: [d[0] / tw.max(1.0), s, rnd, crate::city::LAYER_BUILDING] }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2050,14 +2088,18 @@ mod scene_preview_tests {
 
         // 128 BPM の打ち込み風: 前半は静か、後半でキックとベースが入る
         let sr = 22050u32;
-        let dur_s = 48.0f32;
+        let dur_s = 75.0f32;
         let beat = 60.0 / 128.0;
         let mut samples = Vec::with_capacity((sr as f32 * dur_s) as usize);
         for i in 0..(sr as f32 * dur_s) as usize {
             let t = i as f32 / sr as f32;
             let bar = (t / (beat * 4.0)) as usize % 4;
             let root: f32 = [110.0, 87.31, 98.0, 82.41][bar];
-            let loud = if t > 24.0 {
+            // 48〜58 秒は静かな間奏 (停電)、58 秒からまた盛り上がる
+            let brk = (48.0..58.0).contains(&t);
+            let loud = if brk {
+                0.12
+            } else if t > 24.0 {
                 1.0
             } else if t > 12.0 {
                 0.55
@@ -2065,10 +2107,10 @@ mod scene_preview_tests {
                 0.25
             };
             let bt = t % beat;
-            let kick = if t > 12.0 { 0.7 * (-bt * 28.0).exp() * (std::f32::consts::TAU * 55.0 * bt).sin() } else { 0.0 };
-            let hat = if t > 24.0 { 0.08 * (-((t + beat * 0.5) % beat) * 60.0).exp() * ((i as f32 * 12.9898).sin() * 43758.5).fract() } else { 0.0 };
+            let kick = if t > 12.0 && !brk { 0.7 * (-bt * 28.0).exp() * (std::f32::consts::TAU * 55.0 * bt).sin() } else { 0.0 };
+            let hat = if t > 24.0 && !brk { 0.08 * (-((t + beat * 0.5) % beat) * 60.0).exp() * ((i as f32 * 12.9898).sin() * 43758.5).fract() } else { 0.0 };
             let pad: f32 = [1.0f32, 1.19, 1.5].iter().map(|k| (std::f32::consts::TAU * root * 2.0 * k * t).sin()).sum::<f32>() * 0.12;
-            let bass = if t > 24.0 { 0.25 * (std::f32::consts::TAU * root * t).sin().signum() * 0.5 } else { 0.0 };
+            let bass = if t > 24.0 && !brk { 0.25 * (std::f32::consts::TAU * root * t).sin().signum() * 0.5 } else { 0.0 };
             samples.push((pad * loud + kick + hat + bass) * 0.8);
         }
         let audio = DecodedAudio {
@@ -2078,12 +2120,14 @@ mod scene_preview_tests {
             meta: TrackMeta { title: Some("Night Survey".into()), artist: None, album: None, track: None, disc: None },
         };
         let features = analysis::analyze(&audio, |_| {});
-        let score = director::direct(&audio.meta, features, None);
+        let lrc_text = "[00:02.00]RUN UNTIL DAWN\n[00:09.00]OVER THE CITY OF LIGHT\n[00:16.00]I CAN HEAR YOUR VOICE\n[00:23.00]INTO THE NEON SEA\n[00:30.00]HIGHER AND HIGHER\n[00:37.00]LIGHT UP THIS NIGHT\n[00:44.00]";
+        let lyr = lyrics::analyze(LyricsSource::Synced { lines: lrc::parse(lrc_text).unwrap(), origin: "demo.lrc".into() }, audio.duration());
+        let score = director::direct(&audio.meta, features, Some(lyr));
         eprintln!("sections: {:?}", score.music.sections.iter().map(|s| (s.start, s.kind)).collect::<Vec<_>>());
         {
             let geo = crate::city::CityGeometry::generate(7, &crate::city::CityProfile::from_score(&score));
             eprintln!("profile: {:?}", geo.profile);
-            let plan = crate::city::CityPlan::new(&score, &geo);
+            let plan = crate::city::CityPlan::new(&score, &geo, true);
             let cuts: Vec<String> = plan.cut_times().iter().zip(plan.shot_kinds()).map(|(t, k)| format!("{t:.2}:{k:?}")).collect();
             eprintln!("cuts: {}", cuts.join(" "));
             // カットは小節頭 (最初のカットは曲の頭) にそろう
@@ -2117,6 +2161,7 @@ mod scene_preview_tests {
             let inp =
                 crate::city::HudInput { score: &score, t: target_t, title: "Night Survey", level: g.energy[0], left: 26.0, top_left_free: true, alpha: 1.0 };
             let (labels, rects) = crate::city::hud(cf, &inp, (w as f32, h as f32));
+            eprintln!("lyric={:?} u={:?}", vs.city_lyric.as_ref().map(|l| (&l.text, l.wall)), cf.uniform.lyric);
             eprintln!("t={target_t:5.1} shot={:?} {:?}/{:?} scan#{} progress={:.2} cam={:?}", cf.shot, cf.render, cf.shape, cf.scan_index, cf.scan_progress, cf.cam_pos);
             let tf = TextFrame {
                 lyric: None,

@@ -521,6 +521,46 @@ pub struct FontBytes {
 }
 
 impl TextLayer {
+    /// 1 行の文字を太字で組み、字の形を `step` px 間隔の点に分ける (スキャン都市の壁の歌詞)。
+    /// 戻り値: 点 (左上が原点の px), 文字全体の幅, 高さ
+    pub fn rasterize_dots(&mut self, text: &str, px: f32, step: usize) -> (Vec<[f32; 2]>, f32, f32) {
+        let fs = &mut self.font_system;
+        let mut buf = Buffer::new(fs, Metrics::new(px, px * 1.25));
+        buf.set_size(None, None);
+        buf.set_text(text, &attrs(&self.family).weight(Weight::BOLD), Shaping::Advanced, None);
+        buf.shape_until_scroll(fs, false);
+        let mut dots = Vec::new();
+        let (mut w, mut h) = (1.0f32, px * 1.25);
+        let step = step.max(1);
+        for run in buf.layout_runs() {
+            w = w.max(run.line_w);
+            h = h.max(run.line_top + run.line_height);
+            for g in run.glyphs.iter() {
+                let pg = g.physical((0.0, run.line_y), 1.0);
+                let Some(img) = self.swash.get_image_uncached(fs, pg.cache_key) else { continue };
+                let (iw, ih) = (img.placement.width as usize, img.placement.height as usize);
+                let bpp = if img.data.len() >= iw * ih * 4 { 4 } else { 1 };
+                // 字ごとに格子の位相をそろえる (どの字も同じ細かさに)
+                let (gx, gy) = (pg.x + img.placement.left, pg.y - img.placement.top);
+                for y in 0..ih {
+                    if (gy + y as i32).rem_euclid(step as i32) != 0 {
+                        continue;
+                    }
+                    for x in 0..iw {
+                        if (gx + x as i32).rem_euclid(step as i32) != 0 {
+                            continue;
+                        }
+                        let a = img.data[(y * iw + x) * bpp + bpp - 1];
+                        if a > 110 {
+                            dots.push([(gx + x as i32) as f32, (gy + y as i32) as f32]);
+                        }
+                    }
+                }
+            }
+        }
+        (dots, w, h)
+    }
+
     /// egui に渡す日本語 UI フォントを、システムに入っているものから探す (標準と太字)。
     pub fn ui_fonts(&self) -> (Option<FontBytes>, Option<FontBytes>) {
         use glyphon::fontdb::{Family as DbFamily, Query, Weight as DbWeight};

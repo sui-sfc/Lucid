@@ -109,6 +109,10 @@ pub struct VisualConfig {
     pub ring: String,
     /// スキャン都市の計器表示 (時刻・テンポなど。映像の一部として描く)
     pub scan_hud: bool,
+    /// スキャン都市: 今の歌詞をビルの壁面に光の点で刻む
+    pub scan_lyrics: bool,
+    /// スキャン都市: 一曲かけて街を横断し、最後は夜明けの郊外へ抜ける
+    pub scan_route: bool,
 }
 
 impl VisualConfig {
@@ -166,6 +170,8 @@ impl Default for VisualConfig {
             lyric_kinetic: true,
             show_hud: true,
             scan_hud: true,
+            scan_lyrics: true,
+            scan_route: true,
             show_lyrics: true,
             ui_theme: "standard".into(),
             scene_layer: true,
