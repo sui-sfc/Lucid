@@ -178,6 +178,9 @@ pub struct AudioConfig {
     pub shuffle: bool,
     /// 曲終了時にライブラリの次の曲へ自動遷移する
     pub auto_next: bool,
+    /// 出力バッファのフレーム数 (0 = デバイスの既定)。小さいほど遅れが減るが途切れやすい
+    #[serde(default)]
+    pub buffer_frames: u32,
     /// 出力デバイスの ID (None は Windows の既定のデバイス)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_device: Option<String>,
@@ -185,7 +188,7 @@ pub struct AudioConfig {
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        Self { volume: 0.85, repeat: "all".into(), shuffle: false, auto_next: true, output_device: None }
+        Self { volume: 0.85, repeat: "all".into(), shuffle: false, auto_next: true, buffer_frames: 0, output_device: None }
     }
 }
 
@@ -222,12 +225,49 @@ impl Default for LibraryConfig {
 pub struct GeneralConfig {
     /// 起動時に開く画面: "home" | "library" | "stage"
     pub default_view: String,
+    /// 起動時のウィンドウ: "remember" (前回の大きさ) | "maximized" | "fullscreen"
+    pub window_mode: String,
+    /// 前回のウィンドウの大きさ (論理ピクセル)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<[f64; 2]>,
+    /// 起動時に前回の曲を続きから開く (一時停止で)
+    pub resume_last: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_track: Option<PathBuf>,
+    pub last_position: f64,
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
-        Self { default_view: "home".into() }
+        Self { default_view: "home".into(), window_mode: "remember".into(), window_size: None, resume_last: false, last_track: None, last_position: 0.0 }
     }
+}
+
+/// 描画と性能の設定。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceConfig {
+    /// 1 秒あたりの描画回数の上限 (0 = 制限なし)
+    pub fps_limit: u32,
+    /// 垂直同期 (画面のリフレッシュに合わせる)
+    pub vsync: bool,
+    /// ブルーム (発光) の強さの倍率
+    pub bloom: f32,
+    /// 使う GPU の名前 ("" = 高性能な GPU を自動で選ぶ)。再起動後に反映
+    pub gpu: String,
+    /// 解析キャッシュの上限 (MB)。超えたら古いものから消す
+    pub cache_mb: u32,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self { fps_limit: 0, vsync: true, bloom: 1.0, gpu: String::new(), cache_mb: 1024 }
+    }
+}
+
+pub fn save_performance(p: &PerformanceConfig) {
+    let p = p.clone();
+    update(|c| c.performance = p);
 }
 
 /// 解析・ネットワーク歌詞取得の保存設定。
@@ -259,6 +299,9 @@ pub struct Config {
     /// AI (LLM) の使い方と送るデータ
     #[serde(default)]
     pub ai: AiConfig,
+    /// 描画と性能
+    #[serde(default)]
+    pub performance: PerformanceConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

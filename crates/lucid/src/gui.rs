@@ -7,7 +7,7 @@ use crate::art::ArtCache;
 #[path = "gui_score.rs"]
 mod score_view;
 pub use score_view::ScoreView;
-use crate::config::{AI_PROVIDERS, MotionLevel, RepeatMode, UiTheme};
+use crate::config::{AI_PROVIDERS, GeneralConfig, MotionLevel, PerformanceConfig, RepeatMode, UiTheme};
 use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
 use crate::library_db::Folder;
 use crate::render::GuiFrame;
@@ -53,6 +53,14 @@ pub struct GuiInput<'a> {
     pub lyrics_lang: &'a str,
     pub ai_provider: &'a str,
     pub ai_send_music: bool,
+    pub perf: &'a PerformanceConfig,
+    pub general: &'a GeneralConfig,
+    pub buffer_frames: u32,
+    /// 選べる GPU と、今使っている GPU
+    pub gpus: &'a [String],
+    pub gpu_in_use: &'a str,
+    /// 解析キャッシュの合計 (バイト)
+    pub cache_bytes: u64,
     /// 出力デバイスの一覧 (ID, 表示名) と選んでいるもの (None は既定)
     pub output_devices: &'a [(String, String)],
     pub output_device: Option<&'a str>,
@@ -745,6 +753,14 @@ impl Gui {
                 }
             }
         });
+        setting_row(ui, pal, "起動時のウィンドウ", |ui| {
+            for (k, l) in [("remember", "前回の大きさ"), ("maximized", "最大化"), ("fullscreen", "全画面")] {
+                if ui.selectable_label(input.general.window_mode == k, l).clicked() {
+                    out.push(UiAction::SetWindowMode(k.into()));
+                }
+            }
+        });
+        toggle_row(ui, pal, "起動時に前回の曲を続きから開く (一時停止で)", input.general.resume_last, UiAction::ToggleResumeLast, out);
 
         section(ui, pal, "再生");
         setting_row(ui, pal, "音量", |ui| {
@@ -825,6 +841,55 @@ impl Gui {
         toggle_row(ui, pal, "歌詞を表示", input.show_lyrics, UiAction::ToggleLyrics, out);
         toggle_row(ui, pal, "曲の展開に合わせた歌詞演出 (カットイン)", input.lyric_kinetic, UiAction::ToggleLyricKinetic, out);
         toggle_row(ui, pal, "ステージで解析情報 (HUD) を表示", input.show_hud, UiAction::ToggleHud, out);
+
+        section(ui, pal, "描画と性能");
+        setting_row(ui, pal, "FPS の上限", |ui| {
+            for (n, l) in [(0, "なし"), (30, "30"), (60, "60"), (120, "120"), (144, "144")] {
+                if ui.selectable_label(input.perf.fps_limit == n, l).clicked() {
+                    out.push(UiAction::SetFpsLimit(n));
+                }
+            }
+        });
+        toggle_row(ui, pal, "垂直同期 (画面のリフレッシュレートに合わせる。オフだとより多く描くがティアリングが出ることがある)", input.perf.vsync, UiAction::ToggleVsync, out);
+        setting_row(ui, pal, "ブルーム (発光)", |ui| {
+            let mut b = input.perf.bloom;
+            if ui.add(egui::Slider::new(&mut b, 0.0..=2.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
+                out.push(UiAction::SetBloom(b));
+            }
+        });
+        setting_row(ui, pal, "GPU", |ui| {
+            let selected = if input.perf.gpu.is_empty() { format!("自動 ({})", input.gpu_in_use) } else { input.perf.gpu.clone() };
+            egui::ComboBox::from_id_salt("gpu").width(320.0).selected_text(selected).show_ui(ui, |ui| {
+                if ui.selectable_label(input.perf.gpu.is_empty(), "自動 (高性能な GPU)").clicked() {
+                    out.push(UiAction::SetGpu(String::new()));
+                }
+                for g in input.gpus {
+                    if ui.selectable_label(input.perf.gpu == *g, g).clicked() {
+                        out.push(UiAction::SetGpu(g.clone()));
+                    }
+                }
+            });
+        });
+        setting_row(ui, pal, "音声バッファ", |ui| {
+            for (n, l) in [(0, "既定"), (256, "256"), (512, "512"), (1024, "1024"), (2048, "2048")] {
+                if ui.selectable_label(input.buffer_frames == n, l).on_hover_text("小さいほど映像との遅れが減り、大きいほど音が途切れにくい").clicked() {
+                    out.push(UiAction::SetBufferFrames(n));
+                }
+            }
+        });
+        setting_row(ui, pal, "解析キャッシュ", |ui| {
+            ui.label(RichText::new(format!("{:.1} MB 使用中 / 上限", input.cache_bytes as f64 / 1_048_576.0)).color(pal.text).size(13.0));
+            egui::ComboBox::from_id_salt("cache-limit").width(90.0).selected_text(format!("{} MB", input.perf.cache_mb)).show_ui(ui, |ui| {
+                for mb in [256, 512, 1024, 2048, 4096] {
+                    if ui.selectable_label(input.perf.cache_mb == mb, format!("{mb} MB")).clicked() {
+                        out.push(UiAction::SetCacheLimit(mb));
+                    }
+                }
+            });
+            if ui.small_button("すべて消す").on_hover_text("曲は次に再生したとき (または裏の解析で) 解析し直します").clicked() {
+                out.push(UiAction::ClearCache);
+            }
+        });
 
         section(ui, pal, "ライブラリ");
         if input.folders.is_empty() {

@@ -171,10 +171,56 @@ fn cache_path(path: &Path) -> Option<PathBuf> {
             }
         }
     }
-    Some(dirs::cache_dir()?.join("Lucid").join("scores").join(format!("{h:016x}.json")))
+    Some(cache_dir()?.join(format!("{h:016x}.json")))
 }
 
 /// この音声ファイルに対応する解析キャッシュが既に存在するか。
 pub fn has_cache(path: &Path) -> bool {
     cache_path(path).is_some_and(|p| p.is_file())
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("Lucid").join("scores"))
+}
+
+fn cache_files() -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let Some(dir) = cache_dir() else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            m.is_file().then(|| (e.path(), m.len(), m.accessed().or_else(|_| m.modified()).unwrap_or(std::time::UNIX_EPOCH)))
+        })
+        .collect()
+}
+
+/// 解析キャッシュの合計サイズ (バイト)。
+pub fn cache_usage() -> u64 {
+    cache_files().iter().map(|(_, n, _)| n).sum()
+}
+
+/// 解析キャッシュが `max_bytes` を超えていたら、長く使っていないものから消す。消した数を返す。
+pub fn prune_cache(max_bytes: u64) -> usize {
+    let mut files = cache_files();
+    let mut total: u64 = files.iter().map(|(_, n, _)| n).sum();
+    if total <= max_bytes {
+        return 0;
+    }
+    files.sort_by_key(|(_, _, t)| *t);
+    let mut removed = 0;
+    for (p, n, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(n);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 解析キャッシュをすべて消す。
+pub fn clear_cache() -> usize {
+    cache_files().into_iter().filter(|(p, ..)| std::fs::remove_file(p).is_ok()).count()
 }

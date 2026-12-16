@@ -487,22 +487,35 @@ pub struct Renderer {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     core: CoreRenderer,
+    /// 使っている GPU の名前と、選べる GPU の名前
+    pub adapter_name: String,
+    pub adapter_names: Vec<String>,
     // wgpu のサーフェスより後に破棄されるよう、ウィンドウは最後に置く
     window: Arc<Window>,
 }
 
 impl Renderer {
-    pub async fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle) -> Result<Self> {
+    /// `gpu` は GPU の名前 (空なら高性能な GPU を自動で選ぶ)。`vsync` は垂直同期。
+    pub async fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle, gpu: &str, vsync: bool) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display)));
         let surface = instance.create_surface(window.clone()).context("描画面を作れません")?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .context("GPU が見つかりません")?;
+        let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+        let usable: Vec<&wgpu::Adapter> = adapters.iter().filter(|a| a.is_surface_supported(&surface)).collect();
+        let mut adapter_names: Vec<String> = usable.iter().map(|a| a.get_info().name).collect();
+        adapter_names.dedup();
+        let chosen = (!gpu.is_empty()).then(|| usable.iter().find(|a| a.get_info().name == gpu)).flatten().map(|a| (*a).clone());
+        let adapter = match chosen {
+            Some(a) => a,
+            None => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    ..Default::default()
+                })
+                .await
+                .context("GPU が見つかりません")?,
+        };
+        let adapter_name = adapter.get_info().name;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor { label: Some("lucid"), ..Default::default() })
             .await
@@ -516,7 +529,7 @@ impl Renderer {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
@@ -524,7 +537,7 @@ impl Renderer {
         };
         surface.configure(&device, &config);
         let core = CoreRenderer::new(device, queue, format, config.width, config.height);
-        Ok(Self { instance, surface, config, core, window })
+        Ok(Self { instance, surface, config, core, adapter_name, adapter_names, window })
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -535,6 +548,12 @@ impl Renderer {
         self.config.height = h;
         self.surface.configure(&self.core.device, &self.config);
         self.core.resize(w, h);
+    }
+
+    /// 垂直同期を切り替える。
+    pub fn set_vsync(&mut self, on: bool) {
+        self.config.present_mode = if on { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+        self.surface.configure(&self.core.device, &self.config);
     }
 
     pub fn size(&self) -> (f32, f32) {
@@ -1134,6 +1153,12 @@ mod preview_tests {
                     lyrics_lang: "",
                     ai_provider: "auto",
                     ai_send_music: true,
+                    perf: &Default::default(),
+                    general: &Default::default(),
+                    buffer_frames: 0,
+                    gpus: &[],
+                    gpu_in_use: "lavapipe",
+                    cache_bytes: 12_345_678,
                     output_devices: &[],
                     output_device: None,
                     score_view: (view == ViewMode::Score).then(|| crate::gui::ScoreView {

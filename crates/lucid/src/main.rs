@@ -42,7 +42,7 @@ use visual::{FxLevel, Theme, VisualMode, VisualState};
 use wire::WireLayer;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -70,6 +70,13 @@ struct App {
     output_devices: Vec<(String, String)>,
     /// Visual Score 画面で開いた、再生中ではない曲
     score_other: Option<(PathBuf, VisualScore)>,
+    /// 次に読み込んだ曲を一時停止のまま開く (前回の続きから開くとき)
+    start_paused: bool,
+    resume: Option<(PathBuf, f64)>,
+    /// 解析キャッシュの合計 (Settings を開いたときに数える)
+    cache_bytes: u64,
+    /// 次のフレームを描く時刻 (FPS 上限があるとき)
+    next_frame_at: Instant,
     background_analysis: bool,
     offline: bool,
     llm_enabled: bool,
@@ -206,6 +213,7 @@ impl App {
         }
         if v == ViewMode::Settings {
             self.output_devices = player::output_devices();
+            self.cache_bytes = loader::cache_usage();
         }
         self.ui.set_view(v);
     }
@@ -398,7 +406,7 @@ impl App {
         // 記憶しているマスター音量を新しいトラックへ確実に引き継ぐ
         source.set_volume(self.effective_volume());
         source.seek(std::mem::take(&mut self.start_at));
-        source.set_playing(true);
+        source.set_playing(!std::mem::take(&mut self.start_paused));
         self.visual.reset_for(&l.score);
         self.status = None;
         let has_lyrics = loader::score_has_lyrics(&l.score);
@@ -423,6 +431,34 @@ impl App {
         if let Some(w) = &self.window {
             w.set_title(&self.title());
         }
+    }
+
+    /// キャッシュが消えた曲の解析状態を「未解析」に戻し、裏の解析に回す。
+    fn sync_analysis_with_cache(&mut self) {
+        let stale: Vec<PathBuf> = self
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.analysis, AnalysisState::Completed | AnalysisState::LyricsMissing) && !loader::has_cache(&t.path))
+            .map(|t| t.path.clone())
+            .collect();
+        for p in stale {
+            self.set_analysis(&p, AnalysisState::NotAnalyzed);
+        }
+        self.refresh_batch();
+    }
+
+    /// 終了時に、ウィンドウの大きさと再生中の曲を覚えておく。
+    fn save_session(&mut self) {
+        if let Some(w) = &self.window
+            && w.fullscreen().is_none()
+            && !w.is_maximized()
+        {
+            let s = w.inner_size().to_logical::<f64>(w.scale_factor());
+            self.cfg.general.window_size = Some([s.width, s.height]);
+        }
+        self.cfg.general.last_track = self.song.as_ref().map(|s| s.path.clone());
+        self.cfg.general.last_position = self.song.as_ref().map(|s| s.source.position()).unwrap_or(0.0);
+        config::save_general(&self.cfg.general);
     }
 
     /// 歌詞の探し方を保存して反映する。歌詞の有無が変わりうるのでフォルダを読み直す。
@@ -798,6 +834,58 @@ impl App {
                     LlmField::ApiKey => "API キーを保存しました",
                 });
             }
+            UiAction::SetFpsLimit(n) => {
+                self.cfg.performance.fps_limit = n;
+                config::save_performance(&self.cfg.performance);
+            }
+            UiAction::ToggleVsync => {
+                self.cfg.performance.vsync = !self.cfg.performance.vsync;
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_vsync(self.cfg.performance.vsync);
+                }
+                config::save_performance(&self.cfg.performance);
+            }
+            UiAction::SetBloom(b) => {
+                self.cfg.performance.bloom = b.clamp(0.0, 2.0);
+                self.visual.bloom_scale = self.cfg.performance.bloom;
+                config::save_performance(&self.cfg.performance);
+            }
+            UiAction::SetGpu(name) => {
+                self.cfg.performance.gpu = name;
+                config::save_performance(&self.cfg.performance);
+                self.ui.notify("GPU の変更は次に起動したときに反映されます");
+            }
+            UiAction::SetCacheLimit(mb) => {
+                self.cfg.performance.cache_mb = mb;
+                config::save_performance(&self.cfg.performance);
+                if loader::prune_cache(mb as u64 * 1024 * 1024) > 0 {
+                    self.sync_analysis_with_cache();
+                }
+                self.cache_bytes = loader::cache_usage();
+            }
+            UiAction::ClearCache => {
+                let n = loader::clear_cache();
+                self.sync_analysis_with_cache();
+                self.cache_bytes = loader::cache_usage();
+                self.ui.notify(format!("解析キャッシュを {n} 件消しました"));
+            }
+            UiAction::SetBufferFrames(n) => {
+                self.cfg.audio.buffer_frames = n;
+                player::set_buffer_frames(n);
+                config::save_audio(&self.cfg.audio);
+                // 再生中の曲は出力を開き直して反映する
+                if let Some(s) = self.song.as_mut() {
+                    s.source.set_output_device(self.cfg.audio.output_device.as_deref());
+                }
+            }
+            UiAction::SetWindowMode(m) => {
+                self.cfg.general.window_mode = m;
+                config::save_general(&self.cfg.general);
+            }
+            UiAction::ToggleResumeLast => {
+                self.cfg.general.resume_last = !self.cfg.general.resume_last;
+                config::save_general(&self.cfg.general);
+            }
             UiAction::SetAiProvider(key) => {
                 if let Some((_, label, endpoint)) = config::AI_PROVIDERS.iter().find(|(k, ..)| *k == key) {
                     // 「その他」以外は既定の URL を入れる (自動なら空にして手元を探す)
@@ -1121,6 +1209,12 @@ impl App {
                     lyrics_lang: &self.cfg.lyrics.lang,
                     ai_provider: &self.cfg.ai.provider,
                     ai_send_music: self.cfg.ai.send_music,
+                    perf: &self.cfg.performance,
+                    general: &self.cfg.general,
+                    buffer_frames: self.cfg.audio.buffer_frames,
+                    gpus: self.renderer.as_ref().map(|r| r.adapter_names.as_slice()).unwrap_or(&[]),
+                    gpu_in_use: self.renderer.as_ref().map(|r| r.adapter_name.as_str()).unwrap_or(""),
+                    cache_bytes: self.cache_bytes,
                     output_devices: &self.output_devices,
                     output_device: self.cfg.audio.output_device.as_deref(),
                     score_view: if view == ViewMode::Score { self.score_view_input(song_t) } else { None },
@@ -1320,12 +1414,20 @@ impl ApplicationHandler<AppEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let g = &self.cfg.general;
+        let [w, h] = g.window_size.filter(|_| g.window_mode == "remember").unwrap_or([1280.0, 760.0]);
+        let mut attrs = Window::default_attributes()
             .with_title("Lucid")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 760.0))
+            .with_inner_size(winit::dpi::LogicalSize::new(w.max(720.0), h.max(480.0)))
             .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 480.0));
+        match g.window_mode.as_str() {
+            "maximized" => attrs = attrs.with_maximized(true),
+            "fullscreen" => attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None))),
+            _ => {}
+        }
         let window = Arc::new(el.create_window(attrs).expect("ウィンドウを作れません"));
-        match pollster::block_on(Renderer::new(window.clone(), el.owned_display_handle())) {
+        let perf = &self.cfg.performance;
+        match pollster::block_on(Renderer::new(window.clone(), el.owned_display_handle(), &perf.gpu, perf.vsync)) {
             Ok(r) => {
                 self.gui = Some(Gui::new(&window, r.ui_fonts()));
                 self.renderer = Some(r);
@@ -1341,6 +1443,11 @@ impl ApplicationHandler<AppEvent> for App {
         // 登録フォルダを起動直後に読み直す (一覧は DB から先に出ている)
         self.scan_all();
         self.refresh_batch();
+        if let Some((p, pos)) = self.resume.take() {
+            self.start_at = pos;
+            self.start_paused = true;
+            self.open(p, false);
+        }
         if let Some((p, force)) = self.initial.take() {
             if p.is_dir() {
                 self.add_folder(p);
@@ -1398,6 +1505,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if self.volume_dirty {
                     self.flush_audio_prefs();
                 }
+                self.save_session();
                 el.exit();
             }
             WindowEvent::Resized(s) => {
@@ -1438,10 +1546,22 @@ impl ApplicationHandler<AppEvent> for App {
         }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(w) = &self.window {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(w) = &self.window else { return };
+        let limit = self.cfg.performance.fps_limit;
+        if limit == 0 {
+            el.set_control_flow(ControlFlow::Poll);
+            w.request_redraw();
+            return;
+        }
+        // FPS 上限: 次の描画時刻まで待つ
+        let now = Instant::now();
+        if now >= self.next_frame_at {
+            let step = Duration::from_secs_f64(1.0 / limit as f64);
+            self.next_frame_at = (self.next_frame_at + step).max(now);
             w.request_redraw();
         }
+        el.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
     }
 }
 
@@ -1488,6 +1608,15 @@ fn main() -> anyhow::Result<()> {
     visual.set_mode(mode);
     visual.set_theme(theme);
     visual.set_fx_level(fx_level);
+    visual.bloom_scale = cfg.performance.bloom;
+    player::set_buffer_frames(cfg.audio.buffer_frames);
+    // 解析キャッシュが上限を超えていたら古いものから消す (起動を待たせないよう裏で)
+    let cache_limit = cfg.performance.cache_mb as u64 * 1024 * 1024;
+    std::thread::spawn(move || loader::prune_cache(cache_limit));
+    // 前回の曲を続きから (一時停止で) 開く
+    let resume = (cfg.general.resume_last && initial.is_none())
+        .then(|| cfg.general.last_track.clone().filter(|p| p.is_file()).map(|p| (p, cfg.general.last_position)))
+        .flatten();
 
     // ライブラリ DB を開き、v0.1 の単一フォルダ設定があれば移す
     let db = match library_db::default_path().map(|p| LibraryDb::open(&p)) {
@@ -1520,6 +1649,10 @@ fn main() -> anyhow::Result<()> {
         batch,
         output_devices: Vec::new(),
         score_other: None,
+        start_paused: false,
+        resume,
+        cache_bytes: 0,
+        next_frame_at: Instant::now(),
         background_analysis: cfg.library.background_analysis,
         offline,
         llm_enabled,
