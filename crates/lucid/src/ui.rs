@@ -16,6 +16,8 @@ pub enum ViewMode {
     Library,
     /// 全画面ビジュアライザー (UI は操作時だけ表示)
     Stage,
+    /// 曲の演出構成 (Visual Score) のタイムライン
+    Score,
     /// アプリケーション設定
     Settings,
 }
@@ -33,6 +35,8 @@ pub enum UiAction {
     /// Stage を閉じて直前の画面に戻る
     ExitStage,
     PlayTrack(PathBuf),
+    /// その曲の Visual Score 画面を開く
+    OpenScore(PathBuf),
     /// Library の表示順を前後の曲の順番にして再生する
     PlayInContext(PathBuf),
     TogglePlay,
@@ -50,6 +54,7 @@ pub enum UiAction {
     ToggleFilterLyrics,
     SetGridLayout(bool),
     ToggleRecursive,
+    ToggleImportLyricsOnly,
     ToggleBackgroundAnalysis,
     SetOutputDevice(Option<String>),
     RefreshOutputDevices,

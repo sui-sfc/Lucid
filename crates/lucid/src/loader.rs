@@ -126,6 +126,11 @@ fn analyze_and_cache(path: &Path, audio: &decode::DecodedAudio, offline: bool, c
     Ok(score)
 }
 
+/// 解析済みのキャッシュがあれば読む (Visual Score 画面で、再生していない曲を開くとき)。
+pub fn cached_score(path: &Path) -> Option<VisualScore> {
+    read_cache(cache_path(path).as_deref())
+}
+
 /// 歌詞の演出が付いたか (無ければ「歌詞なし」)。
 pub fn score_has_lyrics(score: &VisualScore) -> bool {
     score.lyrics.as_ref().is_some_and(|ly| !ly.lines.is_empty() || !ly.origin.is_empty())

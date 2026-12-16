@@ -68,6 +68,8 @@ struct App {
     batch: batch::BatchAnalyzer,
     /// 出力デバイスの一覧 (Settings を開いたときに読み直す)
     output_devices: Vec<(String, String)>,
+    /// Visual Score 画面で開いた、再生中ではない曲
+    score_other: Option<(PathBuf, VisualScore)>,
     background_analysis: bool,
     offline: bool,
     llm_enabled: bool,
@@ -266,7 +268,7 @@ impl App {
         self.scans_in_flight += 1;
         self.scan_error = None;
         let proxy = self.proxy.clone();
-        library::spawn_scan(folder, recursive, Arc::new(AtomicU64::new(0)), move |res| {
+        library::spawn_scan(folder, recursive, self.cfg.library.import_lyrics_only, Arc::new(AtomicU64::new(0)), move |res| {
             let _ = proxy.send_event(AppEvent::Library(res));
         });
     }
@@ -387,6 +389,9 @@ impl App {
 
     fn on_loaded(&mut self, l: Loaded) {
         self.loading = false;
+        if self.score_other.as_ref().is_some_and(|(p, _)| *p == l.path) {
+            self.score_other = None;
+        }
         self.batch.set_paused(false);
         self.pending_path = None;
         let source: Box<dyn AudioSource> = Box::new(LocalAudioSource::new(l.samples.clone(), l.channels, l.sample_rate, self.cfg.audio.output_device.as_deref()));
@@ -418,6 +423,36 @@ impl App {
         if let Some(w) = &self.window {
             w.set_title(&self.title());
         }
+    }
+
+    /// Visual Score 画面に出す曲。開いた曲があればそれ、無ければ再生中の曲。
+    fn score_view_input(&self, t: f64) -> Option<gui::ScoreView<'_>> {
+        let (path, score, playing) = match (&self.score_other, &self.song) {
+            (Some((p, sc)), _) => (p.as_path(), sc, false),
+            (None, Some(s)) => (s.path.as_path(), &s.score, true),
+            _ => return None,
+        };
+        let track = self.tracks.iter().find(|t| t.path == path);
+        Some(gui::ScoreView {
+            path,
+            title: track.map(|t| t.title.as_str()).or(score.meta.title.as_deref()).unwrap_or_else(|| file_stem(path)),
+            artist: track.map(|t| t.artist.as_str()).or(score.meta.artist.as_deref()).unwrap_or(""),
+            score,
+            is_playing_track: playing,
+            t,
+        })
+    }
+
+    fn open_score(&mut self, p: PathBuf) {
+        if self.song.as_ref().is_some_and(|s| s.path == p) {
+            self.score_other = None;
+        } else if let Some(sc) = loader::cached_score(&p) {
+            self.score_other = Some((p, sc));
+        } else {
+            self.ui.notify("まだ解析されていない曲です。再生すると解析します");
+            return;
+        }
+        self.switch_view(ViewMode::Score);
     }
 
     fn current_path(&self) -> Option<&Path> {
@@ -487,6 +522,7 @@ impl App {
         match act {
             UiAction::SwitchView(v) => self.switch_view(v),
             UiAction::ExitStage => self.exit_stage(),
+            UiAction::OpenScore(p) => self.open_score(p),
             UiAction::PlayTrack(p) => {
                 if self.song.as_ref().is_some_and(|s| s.path == p) {
                     if let Some(s) = &self.song {
@@ -580,6 +616,16 @@ impl App {
                 }
             }
             UiAction::RefreshOutputDevices => self.output_devices = player::output_devices(),
+            UiAction::ToggleImportLyricsOnly => {
+                self.cfg.library.import_lyrics_only = !self.cfg.library.import_lyrics_only;
+                self.save_library_prefs();
+                self.scan_all();
+                self.ui.notify(if self.cfg.library.import_lyrics_only {
+                    "歌詞ファイルがある曲だけを取り込み直します"
+                } else {
+                    "すべての曲を取り込み直します"
+                });
+            }
             UiAction::ToggleBackgroundAnalysis => {
                 self.background_analysis = !self.background_analysis;
                 self.save_library_prefs();
@@ -770,6 +816,7 @@ impl App {
                     "1" => self.switch_view(ViewMode::Home),
                     "2" => self.switch_view(ViewMode::Library),
                     "3" => self.switch_view(ViewMode::Stage),
+                    "4" => self.switch_view(ViewMode::Score),
                     "," => self.switch_view(ViewMode::Settings),
                     "f" => {
                         self.switch_view(ViewMode::Library);
@@ -990,8 +1037,10 @@ impl App {
                     batch_current: self.batch.current(),
                     batch_progress: self.batch.progress(),
                     background_analysis: self.background_analysis,
+                    import_lyrics_only: self.cfg.library.import_lyrics_only,
                     output_devices: &self.output_devices,
                     output_device: self.cfg.audio.output_device.as_deref(),
+                    score_view: if view == ViewMode::Score { self.score_view_input(song_t) } else { None },
                     scan_error: self.scan_error.as_deref(),
                     volume: self.volume,
                     muted: self.muted,
@@ -1037,7 +1086,7 @@ impl App {
         let (view_offset, view_scale) = self.ui.wire_viewport_transform();
         let g = &self.visual.globals;
         let wire_alpha = match view {
-            ViewMode::Library | ViewMode::Settings => self.visual.wire_mode * 0.28,
+            ViewMode::Library | ViewMode::Settings | ViewMode::Score => self.visual.wire_mode * 0.28,
             _ => self.visual.wire_mode,
         };
         let frame = wire::Frame {
@@ -1386,6 +1435,7 @@ fn main() -> anyhow::Result<()> {
         proxy: event_loop.create_proxy(),
         batch,
         output_devices: Vec::new(),
+        score_other: None,
         background_analysis: cfg.library.background_analysis,
         offline,
         llm_enabled,

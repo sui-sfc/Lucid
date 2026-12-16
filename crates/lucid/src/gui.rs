@@ -4,6 +4,9 @@
 //! この画面は状態を持たない描画関数の集まりで、操作はすべて `UiAction` としてアプリに返す。
 
 use crate::art::ArtCache;
+#[path = "gui_score.rs"]
+mod score_view;
+pub use score_view::ScoreView;
 use crate::config::{MotionLevel, RepeatMode, UiTheme};
 use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
 use crate::library_db::Folder;
@@ -45,9 +48,12 @@ pub struct GuiInput<'a> {
     pub batch_current: Option<&'a Path>,
     pub batch_progress: Option<(usize, usize)>,
     pub background_analysis: bool,
+    pub import_lyrics_only: bool,
     /// 出力デバイスの一覧 (ID, 表示名) と選んでいるもの (None は既定)
     pub output_devices: &'a [(String, String)],
     pub output_device: Option<&'a str>,
+    /// Visual Score 画面に出す曲 (再生中の曲、または開いた曲)
+    pub score_view: Option<ScoreView<'a>>,
     pub scan_error: Option<&'a str>,
     pub volume: f32,
     pub muted: bool,
@@ -205,6 +211,7 @@ pub struct Gui {
     last_move: f64,
     /// 画面の書き出しで Stage の操作 UI を出す / 消すを固定する
     stage_chrome_override: Option<bool>,
+    score: score_view::ScoreState,
 }
 
 const BOLD: &str = "bold";
@@ -244,6 +251,7 @@ impl Gui {
             last_pointer: None,
             last_move: 0.0,
             stage_chrome_override: None,
+            score: Default::default(),
         }
     }
 
@@ -326,6 +334,7 @@ impl Gui {
             ViewMode::Home => *visual_rect = Some(self.home(ui, input, &pal, out)),
             ViewMode::Library => self.library(ui, input, &pal, out),
             ViewMode::Settings => self.settings(ui, input, &pal, out),
+            ViewMode::Score => score_view::score_page(ui, &mut self.score, input.score_view.as_ref(), &pal, out),
             ViewMode::Stage => {}
         }
         self.confirm_dialog(ui, &pal, out);
@@ -680,6 +689,10 @@ impl Gui {
                 out.push(UiAction::QueueAdd(t.path.clone()));
                 ui.close();
             }
+            if ui.button("Visual Score を開く").clicked() {
+                out.push(UiAction::OpenScore(t.path.clone()));
+                ui.close();
+            }
             ui.separator();
             if ui.button("ライブラリから外す…").clicked() {
                 self.confirm = Some(Confirm::RemoveTrack(t.path.clone(), t.title.clone()));
@@ -823,6 +836,7 @@ impl Gui {
             }
         });
         toggle_row(ui, pal, "サブフォルダも読み込む", input.recursive, UiAction::ToggleRecursive, out);
+        toggle_row(ui, pal, "歌詞ファイル (.lrc / .txt) がある曲だけを取り込む", input.import_lyrics_only, UiAction::ToggleImportLyricsOnly, out);
         toggle_row(ui, pal, "未解析の曲を裏で解析しておく", input.background_analysis, UiAction::ToggleBackgroundAnalysis, out);
 
         section(ui, pal, "歌詞");
@@ -953,6 +967,7 @@ fn nav_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiAct
                 (ViewMode::Home, "🏠", "ホーム"),
                 (ViewMode::Library, "♫", "ライブラリ"),
                 (ViewMode::Stage, "◉", "ステージ"),
+                (ViewMode::Score, "📊", "Visual Score"),
                 (ViewMode::Settings, "⚙", "設定"),
             ];
             for (v, icon, label) in items {

@@ -202,6 +202,9 @@ pub struct LibraryConfig {
     pub recursive: bool,
     /// 一覧の表示形式: "list" | "grid"
     pub layout: String,
+    /// 同名の歌詞ファイルがある曲だけをライブラリに取り込む (既定 false)
+    #[serde(default)]
+    pub import_lyrics_only: bool,
     /// 未解析の曲を裏で順に解析しておく (既定 true)
     #[serde(default = "default_true")]
     pub background_analysis: bool,
@@ -209,7 +212,7 @@ pub struct LibraryConfig {
 
 impl Default for LibraryConfig {
     fn default() -> Self {
-        Self { folder: None, filter_lyrics: false, recursive: true, layout: "list".into(), background_analysis: true }
+        Self { folder: None, filter_lyrics: false, recursive: true, layout: "list".into(), import_lyrics_only: false, background_analysis: true }
     }
 }
 
