@@ -24,6 +24,7 @@ egui-wgpu = { version = "0.38", default-features = false }
 egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "wayland", "x11"] }
 # ライブラリ (楽曲・解析状態・再生履歴)
 rusqlite = { version = "0.44", features = ["bundled"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [dev-dependencies]
 # シェーダー (WGSL) の文法・型をテストで検証する。wgpu が内部で使うものと同じ版

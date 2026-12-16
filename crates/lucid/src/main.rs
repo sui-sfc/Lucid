@@ -6,6 +6,7 @@
 // リリースビルドでは Windows のコンソール窓を出さない
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod art;
 mod audio_source;
 mod config;
 mod gui;

@@ -3,6 +3,7 @@
 //! 要件定義書の不変条件 4: 操作画面は「使いやすさ」を優先し、Visual Stage (`ui.rs`) とは明確に分ける。
 //! この画面は状態を持たない描画関数の集まりで、操作はすべて `UiAction` としてアプリに返す。
 
+use crate::art::ArtCache;
 use crate::config::{MotionLevel, RepeatMode, UiTheme};
 use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
 use crate::library_db::Folder;
@@ -187,6 +188,7 @@ pub struct Gui {
     llm_loaded: bool,
     /// Library に今表示している曲順 (前後の曲・連続再生の順番に使う)
     visible: Vec<PathBuf>,
+    art: ArtCache,
 }
 
 const BOLD: &str = "bold";
@@ -221,6 +223,7 @@ impl Gui {
             llm_edit: Default::default(),
             llm_loaded: false,
             visible: Vec::new(),
+            art: ArtCache::new(),
         }
     }
 
@@ -268,6 +271,7 @@ impl Gui {
         let mut actions = Vec::new();
         let mut visual_rect = None;
         let ctx = self.ctx.clone();
+        self.art.begin_frame(&ctx);
         let full = ctx.run_ui(raw, |ui| {
             self.build(ui, input, &mut actions, &mut visual_rect);
         });
@@ -281,7 +285,7 @@ impl Gui {
     fn build(&mut self, ui: &mut egui::Ui, input: &GuiInput, out: &mut Vec<UiAction>, visual_rect: &mut Option<egui::Rect>) {
         let pal = Pal::of(input.ui_theme);
         nav_panel(ui, input, &pal, out);
-        mini_player(ui, input, &pal, out);
+        mini_player(ui, input, &pal, &mut self.art, out);
         match input.view {
             ViewMode::Home => *visual_rect = Some(self.home(ui, input, &pal, out)),
             ViewMode::Library => self.library(ui, input, &pal, out),
@@ -534,7 +538,7 @@ impl Gui {
                     p.rect_filled(rect.shrink(1.0), CornerRadius::same(pal.radius.min(6)), pal.panel_hi);
                 }
                 let y = rect.center().y;
-                art_placeholder(&p, egui::Rect::from_center_size(egui::pos2(rect.min.x + 18.0, y), Vec2::splat(28.0)), t, pal);
+                art_or_placeholder(&p, &mut self.art, egui::Rect::from_center_size(egui::pos2(rect.min.x + 18.0, y), Vec2::splat(28.0)), t, pal);
                 let tc = if playing { pal.accent } else { pal.text };
                 let font = FontId::proportional(14.0);
                 clip_text(&p, egui::pos2(rect.min.x + cols.title, y), &t.title, font.clone(), tc, cols.artist - cols.title - 12.0);
@@ -574,7 +578,7 @@ impl Gui {
                         p.rect_filled(rect, CornerRadius::same(pal.radius), pal.panel_hi);
                     }
                     let art = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::splat(CARD_W - 16.0));
-                    art_placeholder(&p, art, t, pal);
+                    art_or_placeholder(&p, &mut self.art, art, t, pal);
                     let playing = input.now.as_ref().is_some_and(|n| n.path == t.path);
                     clip_text(&p, egui::pos2(art.min.x, art.max.y + 16.0), &t.title, FontId::proportional(14.0), if playing { pal.accent } else { pal.text }, art.width());
                     clip_text(&p, egui::pos2(art.min.x, art.max.y + 36.0), &t.artist, FontId::proportional(12.5), pal.dim, art.width());
@@ -880,7 +884,7 @@ fn nav_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiAct
     ui.ctx().data_mut(|d| d.insert_temp(id, over));
 }
 
-fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiAction>) {
+fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, arts: &mut ArtCache, out: &mut Vec<UiAction>) {
     egui::Panel::bottom("mini_player")
         .exact_size(76.0)
         .resizable(false)
@@ -895,8 +899,12 @@ fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiA
             ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)), |ui| {
                 let (art, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
                 if let Some(now) = &input.now {
-                    let seed = hash_str(now.album).wrapping_add(hash_str(now.artist));
-                    art_seeded(ui.painter(), art, seed, now.title, pal);
+                    if let Some(tex) = arts.get(now.path) {
+                        paint_texture(ui.painter(), art, tex, pal);
+                    } else {
+                        let seed = hash_str(now.album).wrapping_add(hash_str(now.artist));
+                        art_seeded(ui.painter(), art, seed, now.title, pal);
+                    }
                     ui.vertical(|ui| {
                         ui.add_space(6.0);
                         ui.add(egui::Label::new(RichText::new(now.title).family(bold()).color(pal.text).size(15.0)).truncate());
@@ -1121,6 +1129,29 @@ fn state_badge(p: &egui::Painter, left_center: egui::Pos2, s: AnalysisState, pal
     let c = pal.state_color(s);
     p.circle_filled(left_center + Vec2::new(4.0, 0.0), 3.5, c);
     p.text(left_center + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER, s.label(), FontId::proportional(12.0), c);
+}
+
+/// アルバムアート。まだ読めていないか無い曲は色と頭文字の代用表示。
+fn art_or_placeholder(p: &egui::Painter, arts: &mut ArtCache, rect: egui::Rect, t: &LibraryTrack, pal: &Pal) {
+    match arts.get(&t.path) {
+        Some(tex) => paint_texture(p, rect, tex, pal),
+        None => art_placeholder(p, rect, t, pal),
+    }
+}
+
+/// 正方形の枠に画像を中央で切り抜いて貼る。
+fn paint_texture(p: &egui::Painter, rect: egui::Rect, tex: egui::TextureId, pal: &Pal) {
+    let size = p.ctx().tex_manager().read().meta(tex).map(|m| m.resolution).unwrap_or([1, 1]);
+    let (w, h) = (size[0].max(1) as f32, size[1].max(1) as f32);
+    let uv = if w > h {
+        let m = (1.0 - h / w) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(m, 0.0), egui::pos2(1.0 - m, 1.0))
+    } else {
+        let m = (1.0 - w / h) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(0.0, m), egui::pos2(1.0, 1.0 - m))
+    };
+    let radius = CornerRadius::same(pal.radius.min(8));
+    p.add(egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(tex, uv));
 }
 
 /// アルバムアートの代わり: アルバム (なければアーティスト) ごとに決まる色のグラデーションと頭文字。

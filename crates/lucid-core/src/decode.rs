@@ -8,7 +8,7 @@ use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::{MetadataOptions, StandardTag};
+use symphonia::core::meta::{MetadataOptions, StandardTag, StandardVisualKey};
 
 /// 曲のタグ情報。歌詞の検索 (LRCLIB) と画面表示に使う。
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -98,6 +98,27 @@ pub fn probe_meta(path: &Path) -> Result<(TrackMeta, Option<f64>)> {
             (rate > 0).then(|| n_frames as f64 / rate as f64)
         });
     Ok((meta, duration))
+}
+
+/// 埋め込みのジャケット画像 (エンコードされたまま) を取り出す。表紙 (FrontCover) を優先する。
+pub fn probe_cover(path: &Path) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .ok()?;
+    let mut md = format.metadata();
+    let rev = md.skip_to_latest()?;
+    let visuals = &rev.media.visuals;
+    visuals
+        .iter()
+        .find(|v| v.usage == Some(StandardVisualKey::FrontCover))
+        .or_else(|| visuals.first())
+        .map(|v| v.data.to_vec())
 }
 
 pub fn decode_file(path: &Path) -> Result<DecodedAudio> {
