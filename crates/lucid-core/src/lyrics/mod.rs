@@ -1,9 +1,10 @@
 //! 歌詞の取得と解析。
 //!
 //! 取得の優先順位:
-//! 1. 音声ファイルと同じ名前の `.lrc` (タイムスタンプ付き)
+//! 1. 音声ファイルと同じ名前の `.lrc` (タイムスタンプ付き)。言語の好みがあれば `曲名.ja.lrc` を先に
 //! 2. 同じ名前の `.txt` (タイムスタンプなし: 表示はせず、曲全体のムード判定にだけ使う)
-//! 3. LRCLIB (無料・登録不要の歌詞データベース) から曲名・アーティスト・長さで検索
+//! 3. 設定した歌詞フォルダの同じ名前のファイル
+//! 4. LRCLIB (無料・登録不要の歌詞データベース) から曲名・アーティスト・長さで検索
 
 pub mod lexicon;
 #[cfg(feature = "llm")]
@@ -19,7 +20,8 @@ use crate::sketch::WirePrim;
 use lexicon::{Action, Emotion, Hit, Motif, Person, Tag};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 /// 見つかった歌詞の生データ。
 #[derive(Debug, Clone)]
@@ -184,7 +186,8 @@ impl Analyzer for LexiconAnalyzer {
 }
 
 /// 歌詞ファイルを読む。UTF-8 でなければ Shift_JIS とみなす (日本語の古い LRC に多い)。
-fn read_text(path: &Path) -> Option<String> {
+/// 歌詞ファイルを読む (UTF-8 / BOM 付き / Shift_JIS)。
+pub fn read_text(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     match std::str::from_utf8(bytes) {
@@ -193,22 +196,53 @@ fn read_text(path: &Path) -> Option<String> {
     }
 }
 
+/// 歌詞ファイルの探し方 (アプリの設定から入れる)。
+#[derive(Debug, Clone, Default)]
+pub struct LyricsSearch {
+    /// 音声ファイルの隣に無いときに探す歌詞フォルダ
+    pub dirs: Vec<PathBuf>,
+    /// 言語の好み ("ja" なら `曲名.ja.lrc` を先に探す)
+    pub lang: Option<String>,
+}
+
+static SEARCH: RwLock<Option<LyricsSearch>> = RwLock::new(None);
+
+/// 歌詞ファイルの探し方を設定する (全スレッド共通)。
+pub fn set_search(s: LyricsSearch) {
+    *SEARCH.write().unwrap_or_else(|e| e.into_inner()) = Some(s);
+}
+
+/// この曲の歌詞ファイルの候補 (探す順)。存在しないものも含む。
+pub fn lyric_candidates(audio_path: &Path) -> Vec<PathBuf> {
+    let search = SEARCH.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    let stem = audio_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut names = Vec::new();
+    if let Some(lang) = search.lang.as_deref().filter(|l| !l.is_empty()) {
+        names.push(format!("{stem}.{lang}.lrc"));
+        names.push(format!("{stem}.{lang}.txt"));
+    }
+    names.push(format!("{stem}.lrc"));
+    names.push(format!("{stem}.txt"));
+    let mut out = Vec::new();
+    if let Some(dir) = audio_path.parent() {
+        out.extend(names.iter().map(|n| dir.join(n)));
+    }
+    for d in &search.dirs {
+        out.extend(names.iter().map(|n| d.join(n)));
+    }
+    out
+}
+
 pub fn find_lyrics(audio_path: &Path, meta: &TrackMeta, duration: f64, offline: bool) -> Option<LyricsSource> {
-    let lrc_path = audio_path.with_extension("lrc");
-    if let Some(text) = read_text(&lrc_path) {
-        let origin = format!("file:{}", lrc_path.file_name()?.to_string_lossy());
+    for p in lyric_candidates(audio_path) {
+        let Some(text) = read_text(&p) else { continue };
+        let origin = format!("file:{}", p.file_name()?.to_string_lossy());
+        let is_lrc = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lrc"));
         return Some(match lrc::parse(&text) {
             Some(lines) => LyricsSource::Synced { lines, origin },
-            None => LyricsSource::Plain { text, origin },
+            None if is_lrc || !text.trim().is_empty() => LyricsSource::Plain { text, origin },
+            None => continue,
         });
-    }
-    let txt_path = audio_path.with_extension("txt");
-    if let Some(text) = read_text(&txt_path) {
-        let origin = format!("file:{}", txt_path.file_name()?.to_string_lossy());
-        if let Some(lines) = lrc::parse(&text) {
-            return Some(LyricsSource::Synced { lines, origin });
-        }
-        return Some(LyricsSource::Plain { text, origin });
     }
     #[cfg(feature = "lrclib")]
     if !offline {

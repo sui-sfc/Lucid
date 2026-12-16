@@ -121,6 +121,20 @@ pub fn probe_cover(path: &Path) -> Option<Vec<u8>> {
         .map(|v| v.data.to_vec())
 }
 
+/// Symphonia の既定のデコーダーに、Opus (純 Rust の `symphonia-opus`) を足した一覧。
+/// Symphonia 本体が Opus に対応したらそちらを優先するよう、低い優先度で登録する。
+fn codecs() -> &'static symphonia::core::codecs::registry::CodecRegistry {
+    use symphonia::core::codecs::registry::CodecRegistry;
+    use symphonia::core::common::Tier;
+    static REG: std::sync::OnceLock<CodecRegistry> = std::sync::OnceLock::new();
+    REG.get_or_init(|| {
+        let mut r = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut r);
+        r.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        r
+    })
+}
+
 pub fn decode_file(path: &Path) -> Result<DecodedAudio> {
     let file = File::open(path).with_context(|| format!("ファイルを開けません: {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -145,7 +159,7 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio> {
         .as_ref()
         .and_then(|p| p.audio())
         .ok_or_else(|| anyhow!("音声トラックの情報が読めません"))?;
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .context("デコーダーを作れません")?;
 

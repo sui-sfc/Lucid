@@ -529,7 +529,9 @@ impl MusicContext {
                     SectionKind::Intro => "Intro",
                     SectionKind::Verse => "Verse",
                     SectionKind::Build => "BuildUp",
-                    SectionKind::Climax => "Chorus",
+                    SectionKind::Climax => "Climax",
+                    SectionKind::Chorus => "Chorus",
+                    SectionKind::Bridge => "Bridge",
                     SectionKind::Break => "Break",
                     SectionKind::Outro => "Outro",
                 });

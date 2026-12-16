@@ -13,6 +13,13 @@ use std::time::Instant;
 
 const NO_SEEK: u64 = u64::MAX;
 
+/// 出力バッファのフレーム数 (0 = デバイスの既定)。設定から変える
+static BUFFER_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_buffer_frames(frames: u32) {
+    BUFFER_FRAMES.store(frames, Ordering::Relaxed);
+}
+
 struct Shared {
     samples: Arc<Vec<f32>>,
     channels: usize,
@@ -181,7 +188,17 @@ fn open_stream(shared: Arc<Shared>, sample_rate: u32, device: Option<&str>) -> R
     let device = chosen.or_else(|| host.default_output_device()).ok_or_else(|| anyhow!("音声出力デバイスが見つかりません"))?;
     let supported = device.default_output_config().context("出力設定を取得できません")?;
     let format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
+    let range = *supported.buffer_size();
+    let mut config: cpal::StreamConfig = supported.into();
+    let want = BUFFER_FRAMES.load(Ordering::Relaxed);
+    if want > 0 {
+        // デバイスが受け付ける範囲に丸める (範囲が分からなければそのまま頼む)
+        let frames = match range {
+            cpal::SupportedBufferSize::Range { min, max } => want.clamp(min, max),
+            cpal::SupportedBufferSize::Unknown => want,
+        };
+        config.buffer_size = cpal::BufferSize::Fixed(frames);
+    }
     use cpal::SampleFormat as F;
     let stream = match format {
         F::F32 => build::<f32>(&device, config, shared, sample_rate),

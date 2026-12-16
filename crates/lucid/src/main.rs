@@ -42,12 +42,13 @@ use visual::{FxLevel, Theme, VisualMode, VisualState};
 use wire::WireLayer;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 enum AppEvent {
-    Load(LoadEvent),
+    /// 読み込みの番号 (キャンセル・別の曲を開いた後に届いた古い結果を捨てる) と出来事
+    Load(u64, LoadEvent),
     Library(ScanResult),
     LlmTestDone(Result<String, String>),
     Batch(batch::BatchEvent),
@@ -68,6 +69,15 @@ struct App {
     batch: batch::BatchAnalyzer,
     /// 出力デバイスの一覧 (Settings を開いたときに読み直す)
     output_devices: Vec<(String, String)>,
+    /// Visual Score 画面で開いた、再生中ではない曲
+    score_other: Option<(PathBuf, VisualScore)>,
+    /// 次に読み込んだ曲を一時停止のまま開く (前回の続きから開くとき)
+    start_paused: bool,
+    resume: Option<(PathBuf, f64)>,
+    /// 解析キャッシュの合計 (Settings を開いたときに数える)
+    cache_bytes: u64,
+    /// 次のフレームを描く時刻 (FPS 上限があるとき)
+    next_frame_at: Instant,
     background_analysis: bool,
     offline: bool,
     llm_enabled: bool,
@@ -132,6 +142,18 @@ struct App {
     last_input: Instant,
     last_frame: Instant,
     rng_state: u64,
+    /// Desktop モードに入る前のウィンドウの状態 (戻すときに使う)
+    desktop_restore: Option<WindowRestore>,
+    /// GPU を作り直すときに使う
+    display: Option<winit::event_loop::OwnedDisplayHandle>,
+    gpu_retry_at: Option<Instant>,
+}
+
+/// Desktop モード (小型の常時最前面ウィンドウ) から戻すための、元のウィンドウの状態。
+struct WindowRestore {
+    pos: Option<winit::dpi::PhysicalPosition<i32>>,
+    size: winit::dpi::PhysicalSize<u32>,
+    maximized: bool,
 }
 
 impl App {
@@ -204,8 +226,17 @@ impl App {
         }
         if v == ViewMode::Settings {
             self.output_devices = player::output_devices();
+            self.cache_bytes = loader::cache_usage();
+        }
+        let leaving_stage = self.ui.view == ViewMode::Stage;
+        if leaving_stage
+            && let Some(w) = &self.window
+            && w.fullscreen().is_some()
+        {
+            w.set_fullscreen(None);
         }
         self.ui.set_view(v);
+        self.apply_stage_window();
     }
 
     fn exit_stage(&mut self) {
@@ -216,6 +247,60 @@ impl App {
         }
         let back = if self.prev_view == ViewMode::Stage { ViewMode::Home } else { self.prev_view };
         self.ui.set_view(back);
+        self.apply_stage_window();
+    }
+
+    /// Stage の表示モードに合わせてウィンドウを変える (要件定義書 8.6)。
+    /// Fullscreen は全画面に、Desktop は枠のない小さな常時最前面の窓にする。Stage を出たら元に戻す。
+    fn apply_stage_window(&mut self) {
+        use winit::dpi::{LogicalSize, PhysicalPosition};
+        use winit::window::WindowLevel;
+        let Some(w) = self.window.clone() else { return };
+        let in_stage = self.ui.view == ViewMode::Stage;
+        let display = self.cfg.stage.display.as_str();
+        let want_desktop = in_stage && display == "desktop";
+        if want_desktop && self.desktop_restore.is_none() {
+            self.desktop_restore = Some(WindowRestore { pos: w.outer_position().ok(), size: w.inner_size(), maximized: w.is_maximized() });
+            w.set_fullscreen(None);
+            w.set_maximized(false);
+            w.set_decorations(false);
+            w.set_min_inner_size(Some(LogicalSize::new(240.0, 135.0)));
+            w.set_window_level(WindowLevel::AlwaysOnTop);
+            let [dw, dh] = self.cfg.stage.desktop_size;
+            let _ = w.request_inner_size(LogicalSize::new(dw.clamp(240.0, 1600.0), dh.clamp(135.0, 900.0)));
+            let pos = self.cfg.stage.desktop_pos.map(|[x, y]| PhysicalPosition::new(x, y)).or_else(|| {
+                // 既定は今のモニターの右下
+                let m = w.current_monitor()?;
+                let (mp, ms, sf) = (m.position(), m.size(), m.scale_factor());
+                let (pw, ph) = ((dw * sf) as i32, (dh * sf) as i32);
+                let margin = (32.0 * sf) as i32;
+                Some(PhysicalPosition::new(mp.x + ms.width as i32 - pw - margin, mp.y + ms.height as i32 - ph - margin * 2))
+            });
+            if let Some(p) = pos {
+                w.set_outer_position(p);
+            }
+        } else if !want_desktop && let Some(r) = self.desktop_restore.take() {
+            // 小窓の位置と大きさを覚えておく
+            if let Ok(p) = w.outer_position() {
+                self.cfg.stage.desktop_pos = Some([p.x, p.y]);
+            }
+            let s = w.inner_size().to_logical::<f64>(w.scale_factor());
+            self.cfg.stage.desktop_size = [s.width, s.height];
+            config::save_stage(&self.cfg.stage);
+            w.set_window_level(WindowLevel::Normal);
+            w.set_decorations(true);
+            w.set_min_inner_size(Some(LogicalSize::new(720.0, 480.0)));
+            let _ = w.request_inner_size(r.size);
+            if let Some(p) = r.pos {
+                w.set_outer_position(p);
+            }
+            if r.maximized {
+                w.set_maximized(true);
+            }
+        }
+        if in_stage && display == "fullscreen" && w.fullscreen().is_none() {
+            w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
     }
 
     // ───────────── ライブラリ ─────────────
@@ -266,7 +351,7 @@ impl App {
         self.scans_in_flight += 1;
         self.scan_error = None;
         let proxy = self.proxy.clone();
-        library::spawn_scan(folder, recursive, Arc::new(AtomicU64::new(0)), move |res| {
+        library::spawn_scan(folder, recursive, self.cfg.library.import_lyrics_only, Arc::new(AtomicU64::new(0)), move |res| {
             let _ = proxy.send_event(AppEvent::Library(res));
         });
     }
@@ -363,10 +448,21 @@ impl App {
 
     // ───────────── 再生 ─────────────
 
-    fn open(&mut self, path: PathBuf, force: bool) {
-        if self.loading {
+    /// 読み込み・解析をやめる (要件定義書 12.2)。裏のスレッドは次の段階に進まずに終わる。
+    fn cancel_load(&mut self) {
+        if !self.loading {
             return;
         }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.loading = false;
+        self.pending_path = None;
+        self.status = None;
+        self.batch.set_paused(false);
+    }
+
+    fn open(&mut self, path: PathBuf, force: bool) {
+        // 読み込み中に別の曲を選んだら、前の読み込みをやめて新しい曲を開く
+        self.cancel_load();
         if let Some(s) = &self.song {
             s.source.set_playing(false);
         }
@@ -375,25 +471,28 @@ impl App {
         self.pending_path = Some(path.clone());
         self.status = Some("解析の準備中…".into());
         self.llm_status = None;
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.batch.set_paused(true);
         let proxy = self.proxy.clone();
         let llm = self.llm_enabled.then(|| self.llm_override.clone());
-        let opts = LoadOptions { offline: self.offline, force, llm, generation: self.generation.clone() };
+        let opts = LoadOptions { offline: self.offline, force, llm, send_music: self.cfg.ai.send_music, generation: self.generation.clone() };
         loader::spawn(path, opts, move |ev| {
-            let _ = proxy.send_event(AppEvent::Load(ev));
+            let _ = proxy.send_event(AppEvent::Load(my_gen, ev));
         });
     }
 
     fn on_loaded(&mut self, l: Loaded) {
         self.loading = false;
+        if self.score_other.as_ref().is_some_and(|(p, _)| *p == l.path) {
+            self.score_other = None;
+        }
         self.batch.set_paused(false);
         self.pending_path = None;
         let source: Box<dyn AudioSource> = Box::new(LocalAudioSource::new(l.samples.clone(), l.channels, l.sample_rate, self.cfg.audio.output_device.as_deref()));
         // 記憶しているマスター音量を新しいトラックへ確実に引き継ぐ
         source.set_volume(self.effective_volume());
         source.seek(std::mem::take(&mut self.start_at));
-        source.set_playing(true);
+        source.set_playing(!std::mem::take(&mut self.start_paused));
         self.visual.reset_for(&l.score);
         self.status = None;
         let has_lyrics = loader::score_has_lyrics(&l.score);
@@ -418,6 +517,113 @@ impl App {
         if let Some(w) = &self.window {
             w.set_title(&self.title());
         }
+    }
+
+    /// キャッシュが消えた曲の解析状態を「未解析」に戻し、裏の解析に回す。
+    fn sync_analysis_with_cache(&mut self) {
+        let stale: Vec<PathBuf> = self
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.analysis, AnalysisState::Completed | AnalysisState::LyricsMissing) && !loader::has_cache(&t.path))
+            .map(|t| t.path.clone())
+            .collect();
+        for p in stale {
+            self.set_analysis(&p, AnalysisState::NotAnalyzed);
+        }
+        self.refresh_batch();
+    }
+
+    /// 終了時に、ウィンドウの大きさと再生中の曲を覚えておく。
+    fn save_session(&mut self) {
+        if self.desktop_restore.is_some() {
+            // Desktop の小窓のまま閉じたときは、小窓の位置を覚えて元の大きさは変えない
+            if let Some(w) = &self.window
+                && let Ok(p) = w.outer_position()
+            {
+                self.cfg.stage.desktop_pos = Some([p.x, p.y]);
+                config::save_stage(&self.cfg.stage);
+            }
+        } else if let Some(w) = &self.window
+            && w.fullscreen().is_none()
+            && !w.is_maximized()
+        {
+            let s = w.inner_size().to_logical::<f64>(w.scale_factor());
+            self.cfg.general.window_size = Some([s.width, s.height]);
+        }
+        self.cfg.general.last_track = self.song.as_ref().map(|s| s.path.clone());
+        self.cfg.general.last_position = self.song.as_ref().map(|s| s.source.position()).unwrap_or(0.0);
+        config::save_general(&self.cfg.general);
+    }
+
+    /// 歌詞の探し方を保存して反映する。歌詞の有無が変わりうるのでフォルダを読み直す。
+    fn apply_lyrics_prefs(&mut self) {
+        lucid_core::lyrics::set_search(self.cfg.lyrics.search());
+        config::save_lyrics(&self.cfg.lyrics);
+        self.scan_all();
+    }
+
+    /// 手入力した歌詞を保存する。既に歌詞ファイルがあればそれを書き換え、
+    /// 無ければ音声ファイルの隣に (時刻付きなら .lrc、無ければ .txt)、書けなければアプリの歌詞フォルダに書く。
+    fn save_lyrics(&mut self, audio: &Path, text: &str) {
+        let ext = if lucid_core::lyrics::lrc::parse(text).is_some() { "lrc" } else { "txt" };
+        let stem = audio.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let target = lucid_core::lyrics::lyric_candidates(audio).into_iter().find(|p| p.is_file()).unwrap_or_else(|| audio.with_extension(ext));
+        let written = std::fs::write(&target, text).map(|_| target.clone()).or_else(|_| {
+            let dir = config::app_lyrics_dir().ok_or_else(|| std::io::Error::other("保存先がありません"))?;
+            std::fs::create_dir_all(&dir)?;
+            let p = dir.join(format!("{stem}.{ext}"));
+            std::fs::write(&p, text).map(|_| p)
+        });
+        match written {
+            Ok(p) => {
+                let t = library::read_single(audio);
+                if let Some(db) = &self.db {
+                    let _ = db.add_track(&t);
+                    let _ = db.set_analysis(audio, AnalysisState::NotAnalyzed);
+                }
+                if let Some(old) = self.tracks.iter_mut().find(|x| x.path == audio) {
+                    *old = LibraryTrack { analysis: AnalysisState::NotAnalyzed, ..t };
+                }
+                self.ui.notify(format!("歌詞を保存しました ({})", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
+                if self.song.as_ref().is_some_and(|s| s.path == audio) {
+                    self.start_at = self.song.as_ref().map(|s| s.source.position()).unwrap_or(0.0);
+                    self.open(audio.to_path_buf(), true);
+                } else {
+                    self.refresh_batch();
+                }
+            }
+            Err(e) => self.ui.notify(format!("歌詞を保存できません: {e}")),
+        }
+    }
+
+    /// Visual Score 画面に出す曲。開いた曲があればそれ、無ければ再生中の曲。
+    fn score_view_input(&self, t: f64) -> Option<gui::ScoreView<'_>> {
+        let (path, score, playing) = match (&self.score_other, &self.song) {
+            (Some((p, sc)), _) => (p.as_path(), sc, false),
+            (None, Some(s)) => (s.path.as_path(), &s.score, true),
+            _ => return None,
+        };
+        let track = self.tracks.iter().find(|t| t.path == path);
+        Some(gui::ScoreView {
+            path,
+            title: track.map(|t| t.title.as_str()).or(score.meta.title.as_deref()).unwrap_or_else(|| file_stem(path)),
+            artist: track.map(|t| t.artist.as_str()).or(score.meta.artist.as_deref()).unwrap_or(""),
+            score,
+            is_playing_track: playing,
+            t,
+        })
+    }
+
+    fn open_score(&mut self, p: PathBuf) {
+        if self.song.as_ref().is_some_and(|s| s.path == p) {
+            self.score_other = None;
+        } else if let Some(sc) = loader::cached_score(&p) {
+            self.score_other = Some((p, sc));
+        } else {
+            self.ui.notify("まだ解析されていない曲です。再生すると解析します");
+            return;
+        }
+        self.switch_view(ViewMode::Score);
     }
 
     fn current_path(&self) -> Option<&Path> {
@@ -487,6 +693,7 @@ impl App {
         match act {
             UiAction::SwitchView(v) => self.switch_view(v),
             UiAction::ExitStage => self.exit_stage(),
+            UiAction::OpenScore(p) => self.open_score(p),
             UiAction::PlayTrack(p) => {
                 if self.song.as_ref().is_some_and(|s| s.path == p) {
                     if let Some(s) = &self.song {
@@ -507,6 +714,12 @@ impl App {
                     s.source.set_playing(!s.source.is_playing());
                 } else if let Some(first) = self.play_list().first().cloned() {
                     self.open(first, false);
+                }
+            }
+            UiAction::Stop => {
+                if let Some(s) = &self.song {
+                    s.source.set_playing(false);
+                    s.source.seek(0.0);
                 }
             }
             UiAction::PrevTrack => {
@@ -580,6 +793,31 @@ impl App {
                 }
             }
             UiAction::RefreshOutputDevices => self.output_devices = player::output_devices(),
+            UiAction::ToggleImportLyricsOnly => {
+                self.cfg.library.import_lyrics_only = !self.cfg.library.import_lyrics_only;
+                self.save_library_prefs();
+                self.scan_all();
+                self.ui.notify(if self.cfg.library.import_lyrics_only {
+                    "歌詞ファイルがある曲だけを取り込み直します"
+                } else {
+                    "すべての曲を取り込み直します"
+                });
+            }
+            UiAction::SaveLyrics(p, text) => self.save_lyrics(&p, &text),
+            UiAction::PickLyricsDir => {
+                if let Some(d) = rfd::FileDialog::new().set_title("歌詞フォルダを選ぶ").pick_folder() {
+                    self.cfg.lyrics.dir = Some(d);
+                    self.apply_lyrics_prefs();
+                }
+            }
+            UiAction::ClearLyricsDir => {
+                self.cfg.lyrics.dir = None;
+                self.apply_lyrics_prefs();
+            }
+            UiAction::SetLyricsLang(l) => {
+                self.cfg.lyrics.lang = l;
+                self.apply_lyrics_prefs();
+            }
             UiAction::ToggleBackgroundAnalysis => {
                 self.background_analysis = !self.background_analysis;
                 self.save_library_prefs();
@@ -690,6 +928,100 @@ impl App {
                     LlmField::ApiKey => "API キーを保存しました",
                 });
             }
+            UiAction::SetFpsLimit(n) => {
+                self.cfg.performance.fps_limit = n;
+                config::save_performance(&self.cfg.performance);
+            }
+            UiAction::ToggleVsync => {
+                self.cfg.performance.vsync = !self.cfg.performance.vsync;
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_vsync(self.cfg.performance.vsync);
+                }
+                config::save_performance(&self.cfg.performance);
+            }
+            UiAction::SetBloom(b) => {
+                self.cfg.performance.bloom = b.clamp(0.0, 2.0);
+                self.visual.bloom_scale = self.cfg.performance.bloom;
+                config::save_performance(&self.cfg.performance);
+            }
+            UiAction::SetGpu(name) => {
+                self.cfg.performance.gpu = name;
+                config::save_performance(&self.cfg.performance);
+                self.ui.notify("GPU の変更は次に起動したときに反映されます");
+            }
+            UiAction::SetCacheLimit(mb) => {
+                self.cfg.performance.cache_mb = mb;
+                config::save_performance(&self.cfg.performance);
+                if loader::prune_cache(mb as u64 * 1024 * 1024) > 0 {
+                    self.sync_analysis_with_cache();
+                }
+                self.cache_bytes = loader::cache_usage();
+            }
+            UiAction::ClearCache => {
+                let n = loader::clear_cache();
+                self.sync_analysis_with_cache();
+                self.cache_bytes = loader::cache_usage();
+                self.ui.notify(format!("解析キャッシュを {n} 件消しました"));
+            }
+            UiAction::SetBufferFrames(n) => {
+                self.cfg.audio.buffer_frames = n;
+                player::set_buffer_frames(n);
+                config::save_audio(&self.cfg.audio);
+                // 再生中の曲は出力を開き直して反映する
+                if let Some(s) = self.song.as_mut() {
+                    s.source.set_output_device(self.cfg.audio.output_device.as_deref());
+                }
+            }
+            UiAction::SetWindowMode(m) => {
+                self.cfg.general.window_mode = m;
+                config::save_general(&self.cfg.general);
+            }
+            UiAction::ToggleResumeLast => {
+                self.cfg.general.resume_last = !self.cfg.general.resume_last;
+                config::save_general(&self.cfg.general);
+            }
+            UiAction::SetAiProvider(key) => {
+                if let Some((_, label, endpoint)) = config::AI_PROVIDERS.iter().find(|(k, ..)| *k == key) {
+                    // 「その他」以外は既定の URL を入れる (自動なら空にして手元を探す)
+                    if key != "custom" {
+                        self.set_llm_field_value(LlmField::Endpoint, endpoint.unwrap_or("").to_string());
+                        self.persist_llm_settings();
+                    }
+                    self.llm_test_status = None;
+                    self.ui.notify(format!("AI の接続先: {label}"));
+                }
+                self.cfg.ai.provider = key;
+                config::save_ai(&self.cfg.ai);
+            }
+            UiAction::SetStageDisplay(k) => {
+                let was_full = self.cfg.stage.display == "fullscreen";
+                self.cfg.stage.display = k;
+                config::save_stage(&self.cfg.stage);
+                if was_full
+                    && self.ui.view == ViewMode::Stage
+                    && let Some(w) = &self.window
+                {
+                    w.set_fullscreen(None);
+                }
+                self.apply_stage_window();
+            }
+            UiAction::SetLyricsPosition(k) => {
+                self.cfg.stage.lyrics_position = k;
+                config::save_stage(&self.cfg.stage);
+            }
+            UiAction::CancelLoad => {
+                self.cancel_load();
+                self.ui.notify("読み込みをやめました");
+            }
+            UiAction::DragWindow => {
+                if let Some(w) = &self.window {
+                    let _ = w.drag_window();
+                }
+            }
+            UiAction::ToggleSendMusic => {
+                self.cfg.ai.send_music = !self.cfg.ai.send_music;
+                config::save_ai(&self.cfg.ai);
+            }
             UiAction::TestLlmConnection => {
                 self.persist_llm_settings();
                 self.spawn_llm_test();
@@ -770,6 +1102,7 @@ impl App {
                     "1" => self.switch_view(ViewMode::Home),
                     "2" => self.switch_view(ViewMode::Library),
                     "3" => self.switch_view(ViewMode::Stage),
+                    "4" => self.switch_view(ViewMode::Score),
                     "," => self.switch_view(ViewMode::Settings),
                     "f" => {
                         self.switch_view(ViewMode::Library);
@@ -852,7 +1185,34 @@ impl App {
         }
     }
 
+    /// GPU デバイスを失ったら、描画とその上の egui を作り直す。
+    fn recover_gpu(&mut self) {
+        // 作り直しに失敗したときは 1 秒おきにやり直す
+        let need = match &self.renderer {
+            Some(r) => r.is_lost(),
+            None => self.window.is_some() && self.gpu_retry_at.is_none_or(|t| t.elapsed() > Duration::from_secs(1)),
+        };
+        if !need {
+            return;
+        }
+        self.gpu_retry_at = Some(Instant::now());
+        let (Some(window), Some(display)) = (self.window.clone(), self.display.clone()) else { return };
+        // 古いデバイスの資源を先に捨てる
+        self.gui = None;
+        self.renderer = None;
+        let perf = &self.cfg.performance;
+        match pollster::block_on(Renderer::new(window.clone(), display, &perf.gpu, perf.vsync)) {
+            Ok(r) => {
+                self.gui = Some(Gui::new(&window, r.ui_fonts()));
+                self.renderer = Some(r);
+                self.ui.notify("GPU をリセットしたので描画を作り直しました");
+            }
+            Err(e) => eprintln!("GPU を作り直せません: {e:#}"),
+        }
+    }
+
     fn frame(&mut self) {
+        self.recover_gpu();
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
@@ -910,13 +1270,18 @@ impl App {
                 self.visual.update(Some(&s.score), t, dt, size, playing, &spectrum);
 
                 if in_stage {
-                    let (lyric, next) = lyric_at(&s.score, t, self.lyric_kinetic);
+                    let (mut lyric, next) = lyric_at(&s.score, t, self.lyric_kinetic);
+                    if let Some(l) = &mut lyric {
+                        l.center = self.cfg.stage.lyrics_position == "center";
+                    }
                     if self.show_lyrics {
                         text.lyric = lyric;
                         text.next_line = next;
                     }
                     let idle = self.last_input.elapsed() > Duration::from_secs(5);
-                    if self.show_hud && (!idle || !playing) {
+                    // Immersive と Desktop は UI を最小にするので解析情報も出さない
+                    let minimal = matches!(self.cfg.stage.display.as_str(), "immersive" | "desktop");
+                    if self.show_hud && !minimal && (!idle || !playing) {
                         let feats = s.spectrum.features;
                         text.hud = Some(hud(s, t, playing, self.mode, self.theme, self.fx_level, &self.visual.globals, feats, self.llm_status.as_deref()));
                         // 左のナビゲーションが出ている間は HUD をその右へずらす
@@ -990,8 +1355,20 @@ impl App {
                     batch_current: self.batch.current(),
                     batch_progress: self.batch.progress(),
                     background_analysis: self.background_analysis,
+                    import_lyrics_only: self.cfg.library.import_lyrics_only,
+                    lyrics_dir: self.cfg.lyrics.dir.as_deref(),
+                    lyrics_lang: &self.cfg.lyrics.lang,
+                    ai_provider: &self.cfg.ai.provider,
+                    ai_send_music: self.cfg.ai.send_music,
+                    perf: &self.cfg.performance,
+                    general: &self.cfg.general,
+                    buffer_frames: self.cfg.audio.buffer_frames,
+                    gpus: self.renderer.as_ref().map(|r| r.adapter_names.as_slice()).unwrap_or(&[]),
+                    gpu_in_use: self.renderer.as_ref().map(|r| r.adapter_name.as_str()).unwrap_or(""),
+                    cache_bytes: self.cache_bytes,
                     output_devices: &self.output_devices,
                     output_device: self.cfg.audio.output_device.as_deref(),
+                    score_view: if view == ViewMode::Score { self.score_view_input(song_t) } else { None },
                     scan_error: self.scan_error.as_deref(),
                     volume: self.volume,
                     muted: self.muted,
@@ -1005,6 +1382,7 @@ impl App {
                     lyric_kinetic: self.lyric_kinetic,
                     show_lyrics: self.show_lyrics,
                     show_hud: self.show_hud,
+                    stage: &self.cfg.stage,
                     llm_enabled: self.llm_enabled,
                     llm_endpoint: self.llm_override.endpoint.as_deref().unwrap_or(""),
                     llm_model: self.llm_override.model.as_deref().unwrap_or(""),
@@ -1037,7 +1415,7 @@ impl App {
         let (view_offset, view_scale) = self.ui.wire_viewport_transform();
         let g = &self.visual.globals;
         let wire_alpha = match view {
-            ViewMode::Library | ViewMode::Settings => self.visual.wire_mode * 0.28,
+            ViewMode::Library | ViewMode::Settings | ViewMode::Score => self.visual.wire_mode * 0.28,
             _ => self.visual.wire_mode,
         };
         let frame = wire::Frame {
@@ -1047,7 +1425,10 @@ impl App {
             aspect: size.0 / size.1.max(1.0),
             spectrum: &spectrum,
             wire_alpha,
-            show_hud_frame: in_stage && self.show_hud && self.ui.stage_chrome_alpha < 0.25,
+            show_hud_frame: in_stage
+                && self.show_hud
+                && !matches!(self.cfg.stage.display.as_str(), "immersive" | "desktop")
+                && self.ui.stage_chrome_alpha < 0.25,
             motion_scale: self.motion.scale(),
             view_offset,
             view_scale,
@@ -1188,12 +1569,21 @@ impl ApplicationHandler<AppEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let g = &self.cfg.general;
+        let [w, h] = g.window_size.filter(|_| g.window_mode == "remember").unwrap_or([1280.0, 760.0]);
+        let mut attrs = Window::default_attributes()
             .with_title("Lucid")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 760.0))
+            .with_inner_size(winit::dpi::LogicalSize::new(w.max(720.0), h.max(480.0)))
             .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 480.0));
+        match g.window_mode.as_str() {
+            "maximized" => attrs = attrs.with_maximized(true),
+            "fullscreen" => attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None))),
+            _ => {}
+        }
         let window = Arc::new(el.create_window(attrs).expect("ウィンドウを作れません"));
-        match pollster::block_on(Renderer::new(window.clone(), el.owned_display_handle())) {
+        self.display = Some(el.owned_display_handle());
+        let perf = &self.cfg.performance;
+        match pollster::block_on(Renderer::new(window.clone(), el.owned_display_handle(), &perf.gpu, perf.vsync)) {
             Ok(mut r) => {
                 r.set_scene_scale(self.cfg.visual.scene_scale());
                 self.gui = Some(Gui::new(&window, r.ui_fonts()));
@@ -1206,10 +1596,17 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
         self.window = Some(window);
+        // 起動時の画面が Stage なら、表示モード (全画面・小窓) も合わせる
+        self.apply_stage_window();
 
         // 登録フォルダを起動直後に読み直す (一覧は DB から先に出ている)
         self.scan_all();
         self.refresh_batch();
+        if let Some((p, pos)) = self.resume.take() {
+            self.start_at = pos;
+            self.start_paused = true;
+            self.open(p, false);
+        }
         if let Some((p, force)) = self.initial.take() {
             if p.is_dir() {
                 self.add_folder(p);
@@ -1222,7 +1619,9 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn user_event(&mut self, _el: &ActiveEventLoop, ev: AppEvent) {
         match ev {
-            AppEvent::Load(lev) => match lev {
+            AppEvent::Load(gen_, lev)
+                if gen_ != self.generation.load(Ordering::SeqCst) && matches!(lev, LoadEvent::Progress(_) | LoadEvent::Done(_) | LoadEvent::Failed(_)) => {}
+            AppEvent::Load(_, lev) => match lev {
                 LoadEvent::Progress(msg) => self.status = Some(msg),
                 LoadEvent::Done(l) => self.on_loaded(*l),
                 LoadEvent::LlmStatus(path, msg) => {
@@ -1267,6 +1666,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if self.volume_dirty {
                     self.flush_audio_prefs();
                 }
+                self.save_session();
                 el.exit();
             }
             WindowEvent::Resized(s) => {
@@ -1307,10 +1707,22 @@ impl ApplicationHandler<AppEvent> for App {
         }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(w) = &self.window {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(w) = &self.window else { return };
+        let limit = self.cfg.performance.fps_limit;
+        if limit == 0 {
+            el.set_control_flow(ControlFlow::Poll);
+            w.request_redraw();
+            return;
+        }
+        // FPS 上限: 次の描画時刻まで待つ
+        let now = Instant::now();
+        if now >= self.next_frame_at {
+            let step = Duration::from_secs_f64(1.0 / limit as f64);
+            self.next_frame_at = (self.next_frame_at + step).max(now);
             w.request_redraw();
         }
+        el.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
     }
 }
 
@@ -1323,6 +1735,7 @@ fn main() -> anyhow::Result<()> {
     let takes_value = ["--start", "--llm-model", "--llm-endpoint", "--llm-api-key", "--mode", "--theme", "--fx"];
 
     let cfg = config::load();
+    lucid_core::lyrics::set_search(cfg.lyrics.search());
     let mut llm_override = cfg.llm.clone();
     if let Some(m) = value("--llm-model") {
         llm_override.model = Some(m);
@@ -1357,6 +1770,15 @@ fn main() -> anyhow::Result<()> {
     visual.set_theme(theme);
     visual.set_fx_level(fx_level);
     visual.scene_settings = cfg.visual.scene_settings();
+    visual.bloom_scale = cfg.performance.bloom;
+    player::set_buffer_frames(cfg.audio.buffer_frames);
+    // 解析キャッシュが上限を超えていたら古いものから消す (起動を待たせないよう裏で)
+    let cache_limit = cfg.performance.cache_mb as u64 * 1024 * 1024;
+    std::thread::spawn(move || loader::prune_cache(cache_limit));
+    // 前回の曲を続きから (一時停止で) 開く
+    let resume = (cfg.general.resume_last && initial.is_none())
+        .then(|| cfg.general.last_track.clone().filter(|p| p.is_file()).map(|p| (p, cfg.general.last_position)))
+        .flatten();
 
     // ライブラリ DB を開き、v0.1 の単一フォルダ設定があれば移す
     let db = match library_db::default_path().map(|p| LibraryDb::open(&p)) {
@@ -1388,6 +1810,11 @@ fn main() -> anyhow::Result<()> {
         proxy: event_loop.create_proxy(),
         batch,
         output_devices: Vec::new(),
+        score_other: None,
+        start_paused: false,
+        resume,
+        cache_bytes: 0,
+        next_frame_at: Instant::now(),
         background_analysis: cfg.library.background_analysis,
         offline,
         llm_enabled,
@@ -1440,6 +1867,9 @@ fn main() -> anyhow::Result<()> {
         last_input: Instant::now(),
         last_frame: Instant::now(),
         rng_state: seed,
+        desktop_restore: None,
+        display: None,
+        gpu_retry_at: None,
         cfg,
     };
     event_loop.run_app(&mut app)?;

@@ -412,6 +412,8 @@ pub struct VisualState {
     pub mode: VisualMode,
     pub theme: Theme,
     pub fx_level: FxLevel,
+    /// 設定のブルーム (発光) の強さの倍率 (既定 1)
+    pub bloom_scale: f32,
     /// ワイヤー表示のなめらかな遷移 (0..1)
     pub wire_mode: f32,
     wire_target: f32,
@@ -452,6 +454,7 @@ impl VisualState {
             mode: VisualMode::CyberWire,
             theme: Theme::Cyberpunk,
             fx_level: FxLevel::Normal,
+            bloom_scale: 1.0,
             wire_mode: 1.0,
             wire_target: 1.0,
             song_motif: None,
@@ -603,7 +606,7 @@ impl VisualState {
         self.wire_mode += (self.wire_target - self.wire_mode) * (1.0 - (-dt / 0.35).exp());
         let wire_mode = self.wire_mode;
         let mode_id = self.mode.shader_id();
-        let fx_vec = [mode_id, self.fx_level.glitch_scale(), self.theme as u8 as f32, self.fx_level.bloom_strength()];
+        let fx_vec = [mode_id, self.fx_level.glitch_scale(), self.theme as u8 as f32, self.fx_level.bloom_strength() * self.bloom_scale];
 
         let Some(score) = score else {
             // 待機画面: スタイリッシュなサイバーパンク・アイドリング

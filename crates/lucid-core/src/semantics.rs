@@ -707,7 +707,7 @@ pub fn split_at_turning_points(sections: Vec<Section>, lyrics: Option<&LyricsAna
 pub fn scene_events(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, seed: u32) -> Vec<SceneEvent> {
     let duration = music.duration.max(0.1);
     let sections: Vec<Section> = if music.sections.is_empty() {
-        vec![Section { start: 0.0, end: duration, label: "A".into(), kind: SectionKind::Verse, energy: 0.5 }]
+        vec![Section { start: 0.0, end: duration, label: "A".into(), kind: SectionKind::Verse, energy: 0.5, confidence: 1.0 }]
     } else {
         music.sections.clone()
     };
@@ -749,8 +749,9 @@ pub fn scene_events(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, seed
 
         let e = info.emotion;
         let energy = sec.energy;
-        let climax = sec.kind == SectionKind::Climax;
-        let quiet = matches!(sec.kind, SectionKind::Break | SectionKind::Intro | SectionKind::Outro);
+        let kind = sec.staged_kind();
+        let climax = kind.is_peak();
+        let quiet = matches!(kind, SectionKind::Break | SectionKind::Intro | SectionKind::Outro);
         let has = |m: Motif| info.motifs.contains(&m);
         let environment = match scene {
             SceneId::RainyCity => SceneEnv {
@@ -793,11 +794,11 @@ pub fn scene_events(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, seed
         }
         .clamped();
         let camera = Camera {
-            movement: match sec.kind {
+            movement: match kind {
                 SectionKind::Build => CameraMove::SlowForward,
-                SectionKind::Climax => CameraMove::Rise,
+                SectionKind::Climax | SectionKind::Chorus => CameraMove::Rise,
                 SectionKind::Break | SectionKind::Intro | SectionKind::Outro => CameraMove::Still,
-                SectionKind::Verse => CameraMove::Drift,
+                SectionKind::Verse | SectionKind::Bridge => CameraMove::Drift,
             },
             intensity: (0.15 + 0.6 * energy).clamp(0.0, 1.0),
         };
@@ -939,7 +940,7 @@ mod tests {
             snare: vec![],
             novelty: vec![],
         };
-        let sec = |s: f64, e: f64, label: &str, kind, energy| Section { start: s, end: e, label: label.into(), kind, energy };
+        let sec = |s: f64, e: f64, label: &str, kind, energy| Section { start: s, end: e, label: label.into(), kind, energy, confidence: 1.0 };
         MusicFeatures {
             duration: 60.0,
             bpm,
@@ -1055,7 +1056,7 @@ mod tests {
 
     #[test]
     fn emotional_turning_point_splits_long_section() {
-        let sec = vec![Section { start: 0.0, end: 40.0, label: "A".into(), kind: SectionKind::Verse, energy: 0.5 }];
+        let sec = vec![Section { start: 0.0, end: 40.0, label: "A".into(), kind: SectionKind::Verse, energy: 0.5, confidence: 1.0 }];
         let l = lyrics_of("[00:01.00]悲しい涙 泣いている 寂しい
 [00:08.00]涙がこぼれる 悲しみ
 [00:20.00]嬉しい 笑顔 楽しい 幸せ

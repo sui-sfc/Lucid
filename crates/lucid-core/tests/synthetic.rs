@@ -3,7 +3,7 @@
 
 use lucid_core::analysis::analyze;
 use lucid_core::decode::{DecodedAudio, TrackMeta};
-use lucid_core::score::{Mode, SectionKind};
+use lucid_core::score::Mode;
 
 const SR: u32 = 44100;
 
@@ -68,7 +68,7 @@ fn analyzes_synthetic_song() {
     let median = { let mut g = gaps.clone(); g.sort_by(|a, b| a.total_cmp(b)); g[g.len() / 2] };
     assert!((median - 0.5).abs() < 0.03, "beat gap = {median}");
     // サビ (32〜64 秒付近) が Climax と判定される
-    let climax = m.sections.iter().find(|s| s.kind == SectionKind::Climax).expect("climax がない");
+    let climax = m.sections.iter().find(|s| s.kind.is_peak()).expect("climax がない");
     assert!((climax.start - 48.0).abs() < 4.0, "climax start = {}", climax.start);
     // コードは C, Am, F, G のいずれか
     let names: Vec<String> = m.chords.iter().map(|c| c.name()).collect();

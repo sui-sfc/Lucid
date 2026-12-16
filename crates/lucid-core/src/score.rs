@@ -11,7 +11,7 @@ use crate::sketch::WirePrim;
 use serde::{Deserialize, Serialize};
 
 /// 形式を変えたら上げる。古いキャッシュは読み捨てて再解析する。
-pub const SCORE_VERSION: u32 = 6;
+pub const SCORE_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualScore {
@@ -181,11 +181,22 @@ pub enum SectionKind {
     Intro,
     Verse,
     Build,
-    /// サビ・ドロップなど曲の山場
+    /// 曲の山場 (一度しか現れない、または繰り返しが確かめられないもの。ドロップなど)
     Climax,
+    /// 繰り返し現れる山場 (サビ)
+    Chorus,
+    /// 一度しか現れず、サビとサビの間にある展開部 (C メロ)
+    Bridge,
     /// 曲の途中の静かな部分 (間奏・ブレイク)
     Break,
     Outro,
+}
+
+impl SectionKind {
+    /// 山場 (Climax / Chorus) か。
+    pub fn is_peak(self) -> bool {
+        matches!(self, SectionKind::Climax | SectionKind::Chorus)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +208,30 @@ pub struct Section {
     pub kind: SectionKind,
     /// 曲内での相対的な盛り上がり (0..1)
     pub energy: f32,
+    /// 役割 (`kind`) の推定の確からしさ (0..1)。低いときは役割に頼った演出を控える
+    #[serde(default = "full_confidence")]
+    pub confidence: f32,
+}
+
+fn full_confidence() -> f32 {
+    1.0
+}
+
+/// これより確からしさが低い区間は、役割に応じた大きな演出をせず音の特徴だけで演出する。
+pub const SECTION_CONFIDENCE_MIN: f32 = 0.45;
+
+impl Section {
+    /// 演出に使う役割。確からしさが低い山場・展開部・溜めは Verse (音の特徴だけで演出) として扱う。
+    pub fn staged_kind(&self) -> SectionKind {
+        match self.kind {
+            SectionKind::Climax | SectionKind::Chorus | SectionKind::Bridge | SectionKind::Build
+                if self.confidence < SECTION_CONFIDENCE_MIN =>
+            {
+                SectionKind::Verse
+            }
+            k => k,
+        }
+    }
 }
 
 /// 一定間隔でサンプリングした連続値の特徴量。容量節約のため 0..255 に量子化して持つ。

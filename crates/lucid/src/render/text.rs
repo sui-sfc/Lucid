@@ -56,6 +56,8 @@ pub struct LyricView {
     pub emphasis: f32,
     /// 行開始からの経過時間 (秒)
     pub age: f32,
+    /// 下部表示の行を画面中央に置く (設定「歌詞の位置」)
+    pub center: bool,
     /// 行内の進行度 (0..1)
     pub life: f32,
     /// 退場フェード度 (0=通常 .. 1=消滅)
@@ -137,6 +139,7 @@ pub fn lyric_at(score: &VisualScore, t: f64, kinetic: bool) -> (Option<LyricView
             life,
             exit: 1.0 - fade_out,
             seed,
+            center: false,
         }),
         next,
     )
@@ -221,7 +224,7 @@ fn compute_placement(l: &LyricView, wf: f32, hf: f32, beat_pulse: f32, beat_phas
         }
         LyricStyle::Bottom => {
             let bw = wf * 0.90;
-            (Align::Center, bw, wf * 0.05, hf * 0.69)
+            (Align::Center, bw, wf * 0.05, hf * if l.center { 0.45 } else { 0.69 })
         }
     };
 

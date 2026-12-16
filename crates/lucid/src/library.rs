@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const AUDIO_EXTS: [&str; 9] = ["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "aiff", "caf"];
+pub const AUDIO_EXTS: [&str; 11] = ["mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "opus", "aiff", "aif", "caf"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LyricsKind {
@@ -139,12 +139,13 @@ pub fn is_audio_file(path: &Path) -> bool {
 pub fn spawn_scan(
     folder: PathBuf,
     recursive: bool,
+    lyrics_only: bool,
     gen_counter: Arc<AtomicU64>,
     send: impl FnOnce(ScanResult) + Send + 'static,
 ) -> u64 {
     let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        let result = scan_folder_sync(&folder, recursive, &gen_counter, my_gen);
+        let result = scan_folder_sync(&folder, recursive, lyrics_only, &gen_counter, my_gen);
         if gen_counter.load(Ordering::SeqCst) == my_gen {
             send(result);
         }
@@ -152,7 +153,8 @@ pub fn spawn_scan(
     my_gen
 }
 
-pub fn scan_folder_sync(root: &Path, recursive: bool, gen_counter: &AtomicU64, my_gen: u64) -> ScanResult {
+/// `lyrics_only` なら同名の歌詞ファイル (.lrc / .txt) がある曲だけを取り込む (タグも読まないので速い)。
+pub fn scan_folder_sync(root: &Path, recursive: bool, lyrics_only: bool, gen_counter: &AtomicU64, my_gen: u64) -> ScanResult {
     let mut res = ScanResult { folder: root.to_path_buf(), tracks: Vec::new(), error: None };
     if !root.is_dir() {
         res.error = Some(format!("フォルダが見つかりません: {}", root.display()));
@@ -211,6 +213,15 @@ pub fn scan_folder_sync(root: &Path, recursive: bool, gen_counter: &AtomicU64, m
                 .get(&stem_key)
                 .map(|p| (LyricsKind::Lrc, p.as_path()))
                 .or_else(|| txt_map.get(&stem_key).map(|p| (LyricsKind::Txt, p.as_path())));
+            // 隣に無ければ歌詞フォルダ (設定) や言語付きの名前も探す
+            let elsewhere = match lyrics_file {
+                Some(_) => None,
+                None => lucid_core::lyrics::lyric_candidates(&audio_path).into_iter().find(|p| p.is_file()),
+            };
+            let lyrics_file = lyrics_file.or_else(|| elsewhere.as_deref().map(|p| (lyrics_kind_of(p), p)));
+            if lyrics_only && lyrics_file.is_none() {
+                continue;
+            }
             res.tracks.push(read_track(&audio_path, &subdir, lyrics_file));
         }
     }
@@ -225,13 +236,15 @@ pub fn scan_folder_sync(root: &Path, recursive: bool, gen_counter: &AtomicU64, m
     res
 }
 
-/// 単独のファイルをライブラリに追加するときの読み取り (同じフォルダの同名歌詞ファイルも探す)。
+fn lyrics_kind_of(p: &Path) -> LyricsKind {
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lrc")) { LyricsKind::Lrc } else { LyricsKind::Txt }
+}
+
+/// 単独のファイルをライブラリに追加するときの読み取り (同名の歌詞ファイルも探す)。
 pub fn read_single(audio_path: &Path) -> LibraryTrack {
-    let lyric = ["lrc", "LRC", "txt", "TXT"].iter().find_map(|ext| {
-        let p = audio_path.with_extension(ext);
-        p.is_file().then(|| (if ext.eq_ignore_ascii_case("lrc") { LyricsKind::Lrc } else { LyricsKind::Txt }, p))
-    });
-    read_track(audio_path, "", lyric.as_ref().map(|(k, p)| (*k, p.as_path())))
+    let upper = ["LRC", "TXT"].map(|e| audio_path.with_extension(e));
+    let lyric = lucid_core::lyrics::lyric_candidates(audio_path).into_iter().chain(upper).find(|p| p.is_file());
+    read_track(audio_path, "", lyric.as_deref().map(|p| (lyrics_kind_of(p), p)))
 }
 
 fn read_track(audio_path: &Path, subdir: &str, lyrics_file: Option<(LyricsKind, &Path)>) -> LibraryTrack {
@@ -371,7 +384,7 @@ mod tests {
 
         let scan_gen = AtomicU64::new(1);
 
-        let all = scan_folder_sync(&tmp, true, &scan_gen, 1);
+        let all = scan_folder_sync(&tmp, true, false, &scan_gen, 1);
         assert_eq!(all.tracks.len(), 3);
         let neon = all.tracks.iter().find(|t| t.lyrics == LyricsKind::Lrc).unwrap();
         assert_eq!(neon.title, "Neon Blade");
@@ -387,8 +400,13 @@ mod tests {
         assert!(all.tracks.iter().any(|t| t.lyrics == LyricsKind::None));
 
         // recursive = false: サブフォルダは含めない
-        let shallow = scan_folder_sync(&tmp, false, &scan_gen, 1);
+        let shallow = scan_folder_sync(&tmp, false, false, &scan_gen, 1);
         assert_eq!(shallow.tracks.len(), 2);
+
+        // 歌詞ファイルがある曲だけ
+        let with_lyrics = scan_folder_sync(&tmp, true, true, &scan_gen, 1);
+        assert_eq!(with_lyrics.tracks.len(), 2);
+        assert!(with_lyrics.tracks.iter().all(|t| t.lyrics != LyricsKind::None));
 
         let single = read_single(&sub.join("Artist - Starlight.wav"));
         assert_eq!(single.lyrics, LyricsKind::Txt);

@@ -618,26 +618,50 @@ pub struct Renderer {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     core: CoreRenderer,
+    /// 使っている GPU の名前と、選べる GPU の名前
+    pub adapter_name: String,
+    pub adapter_names: Vec<String>,
+    /// GPU デバイスを失った (ドライバーのリセットなど)。作り直しが要る
+    lost: Arc<std::sync::atomic::AtomicBool>,
     // wgpu のサーフェスより後に破棄されるよう、ウィンドウは最後に置く
     window: Arc<Window>,
 }
 
 impl Renderer {
-    pub async fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle) -> Result<Self> {
+    /// `gpu` は GPU の名前 (空なら高性能な GPU を自動で選ぶ)。`vsync` は垂直同期。
+    pub async fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle, gpu: &str, vsync: bool) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display)));
         let surface = instance.create_surface(window.clone()).context("描画面を作れません")?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .context("GPU が見つかりません")?;
+        let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+        let usable: Vec<&wgpu::Adapter> = adapters.iter().filter(|a| a.is_surface_supported(&surface)).collect();
+        let mut adapter_names: Vec<String> = usable.iter().map(|a| a.get_info().name).collect();
+        adapter_names.dedup();
+        let chosen = (!gpu.is_empty()).then(|| usable.iter().find(|a| a.get_info().name == gpu)).flatten().map(|a| (*a).clone());
+        let adapter = match chosen {
+            Some(a) => a,
+            None => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    ..Default::default()
+                })
+                .await
+                .context("GPU が見つかりません")?,
+        };
+        let adapter_name = adapter.get_info().name;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor { label: Some("lucid"), ..Default::default() })
             .await
             .context("GPU を初期化できません")?;
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |reason, msg| {
+            // Destroyed は自分で破棄したとき (作り直し・終了) なので無視する
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                eprintln!("GPU デバイスを失いました: {msg}");
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
@@ -647,7 +671,7 @@ impl Renderer {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
@@ -655,7 +679,12 @@ impl Renderer {
         };
         surface.configure(&device, &config);
         let core = CoreRenderer::new(device, queue, format, config.width, config.height);
-        Ok(Self { instance, surface, config, core, window })
+        Ok(Self { instance, surface, config, core, adapter_name, adapter_names, lost, window })
+    }
+
+    /// GPU デバイスを失ったか (要件定義書 12.2: 描画を作り直して復帰する)。
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -671,6 +700,12 @@ impl Renderer {
     /// Scene Layer の内部解像度 (Settings の Scene Resolution Scale)。
     pub fn set_scene_scale(&mut self, scale: f32) {
         self.core.set_scene_scale(scale);
+    }
+
+    /// 垂直同期を切り替える。
+    pub fn set_vsync(&mut self, on: bool) {
+        self.config.present_mode = if on { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+        self.surface.configure(&self.core.device, &self.config);
     }
 
     pub fn size(&self) -> (f32, f32) {
@@ -1205,11 +1240,12 @@ mod preview_tests {
 
         // (名前, 画面, UI テーマ, グリッド, 映像モード, 映像テーマ, 時刻, Stage の操作 UI)
         #[allow(clippy::type_complexity)]
-        let shots: [(&str, ViewMode, UiTheme, bool, VisualMode, Theme, f64, bool); 7] = [
+        let shots: [(&str, ViewMode, UiTheme, bool, VisualMode, Theme, f64, bool); 8] = [
             ("20_home", ViewMode::Home, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 13.45, false),
             ("21_library_list", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
             ("22_library_grid_cyberpunk", ViewMode::Library, UiTheme::Cyberpunk, true, VisualMode::CyberGrid, Theme::Cyberpunk, 9.8, false),
             ("23_settings", ViewMode::Settings, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+            ("24_score", ViewMode::Score, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
             ("11_cutin_left", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Cyberpunk, 2.2, false),
             ("12_stage_dock", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberGrid, Theme::Cyberpunk, 8.6, true),
             ("13_center_impact_blade", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberWire, Theme::NeonTokyo, 13.45, false),
@@ -1280,8 +1316,27 @@ mod preview_tests {
                     batch_current: None,
                     batch_progress: Some((12, 340)),
                     background_analysis: true,
+                    import_lyrics_only: false,
+                    lyrics_dir: None,
+                    lyrics_lang: "",
+                    ai_provider: "auto",
+                    ai_send_music: true,
+                    perf: &Default::default(),
+                    general: &Default::default(),
+                    buffer_frames: 0,
+                    gpus: &[],
+                    gpu_in_use: "lavapipe",
+                    cache_bytes: 12_345_678,
                     output_devices: &[],
                     output_device: None,
+                    score_view: (view == ViewMode::Score).then(|| crate::gui::ScoreView {
+                        path: &tracks[4].path,
+                        title: "紅蓮の刃 -Crimson Slash-",
+                        artist: "KAIRO feat. MIRA",
+                        score: &score,
+                        is_playing_track: true,
+                        t: target_t,
+                    }),
                     scan_error: None,
                     volume: 0.85,
                     muted: false,
@@ -1295,6 +1350,7 @@ mod preview_tests {
                     lyric_kinetic: true,
                     show_lyrics: true,
                     show_hud: true,
+                    stage: &Default::default(),
                     llm_enabled: true,
                     llm_endpoint: "http://localhost:11434",
                     llm_model: "qwen3:8b",

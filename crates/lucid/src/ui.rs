@@ -16,6 +16,8 @@ pub enum ViewMode {
     Library,
     /// 全画面ビジュアライザー (UI は操作時だけ表示)
     Stage,
+    /// 曲の演出構成 (Visual Score) のタイムライン
+    Score,
     /// アプリケーション設定
     Settings,
 }
@@ -33,9 +35,13 @@ pub enum UiAction {
     /// Stage を閉じて直前の画面に戻る
     ExitStage,
     PlayTrack(PathBuf),
+    /// その曲の Visual Score 画面を開く
+    OpenScore(PathBuf),
     /// Library の表示順を前後の曲の順番にして再生する
     PlayInContext(PathBuf),
     TogglePlay,
+    /// 再生を止めて先頭に戻す
+    Stop,
     PrevTrack,
     NextTrack,
     SeekTo(f64),
@@ -50,6 +56,12 @@ pub enum UiAction {
     ToggleFilterLyrics,
     SetGridLayout(bool),
     ToggleRecursive,
+    ToggleImportLyricsOnly,
+    /// 手入力した歌詞を保存する (曲, 本文)
+    SaveLyrics(PathBuf, String),
+    PickLyricsDir,
+    ClearLyricsDir,
+    SetLyricsLang(String),
     ToggleBackgroundAnalysis,
     SetOutputDevice(Option<String>),
     RefreshOutputDevices,
@@ -73,6 +85,25 @@ pub enum UiAction {
     ToggleLlm,
     SetLlmField(LlmField, String),
     TestLlmConnection,
+    SetAiProvider(String),
+    SetFpsLimit(u32),
+    ToggleVsync,
+    SetBloom(f32),
+    SetGpu(String),
+    SetCacheLimit(u32),
+    ClearCache,
+    SetBufferFrames(u32),
+    SetWindowMode(String),
+    ToggleResumeLast,
+    ToggleSendMusic,
+    /// Stage の表示モード ("standard" | "immersive" | "fullscreen" | "desktop")
+    SetStageDisplay(String),
+    /// 歌詞の位置 ("bottom" | "center")
+    SetLyricsPosition(String),
+    /// 曲の読み込み・解析をやめる
+    CancelLoad,
+    /// 枠のないウィンドウをドラッグで動かす
+    DragWindow,
     ToggleOffline,
     Reanalyze,
 }

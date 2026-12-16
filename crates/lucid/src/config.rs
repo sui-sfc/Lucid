@@ -225,6 +225,9 @@ pub struct AudioConfig {
     pub shuffle: bool,
     /// 曲終了時にライブラリの次の曲へ自動遷移する
     pub auto_next: bool,
+    /// 出力バッファのフレーム数 (0 = デバイスの既定)。小さいほど遅れが減るが途切れやすい
+    #[serde(default)]
+    pub buffer_frames: u32,
     /// 出力デバイスの ID (None は Windows の既定のデバイス)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_device: Option<String>,
@@ -232,7 +235,7 @@ pub struct AudioConfig {
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        Self { volume: 0.85, repeat: "all".into(), shuffle: false, auto_next: true, output_device: None }
+        Self { volume: 0.85, repeat: "all".into(), shuffle: false, auto_next: true, buffer_frames: 0, output_device: None }
     }
 }
 
@@ -249,6 +252,9 @@ pub struct LibraryConfig {
     pub recursive: bool,
     /// 一覧の表示形式: "list" | "grid"
     pub layout: String,
+    /// 同名の歌詞ファイルがある曲だけをライブラリに取り込む (既定 false)
+    #[serde(default)]
+    pub import_lyrics_only: bool,
     /// 未解析の曲を裏で順に解析しておく (既定 true)
     #[serde(default = "default_true")]
     pub background_analysis: bool,
@@ -256,7 +262,7 @@ pub struct LibraryConfig {
 
 impl Default for LibraryConfig {
     fn default() -> Self {
-        Self { folder: None, filter_lyrics: false, recursive: true, layout: "list".into(), background_analysis: true }
+        Self { folder: None, filter_lyrics: false, recursive: true, layout: "list".into(), import_lyrics_only: false, background_analysis: true }
     }
 }
 
@@ -266,12 +272,77 @@ impl Default for LibraryConfig {
 pub struct GeneralConfig {
     /// 起動時に開く画面: "home" | "library" | "stage"
     pub default_view: String,
+    /// 起動時のウィンドウ: "remember" (前回の大きさ) | "maximized" | "fullscreen"
+    pub window_mode: String,
+    /// 前回のウィンドウの大きさ (論理ピクセル)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<[f64; 2]>,
+    /// 起動時に前回の曲を続きから開く (一時停止で)
+    pub resume_last: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_track: Option<PathBuf>,
+    pub last_position: f64,
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
-        Self { default_view: "home".into() }
+        Self { default_view: "home".into(), window_mode: "remember".into(), window_size: None, resume_last: false, last_track: None, last_position: 0.0 }
     }
+}
+
+/// 描画と性能の設定。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceConfig {
+    /// 1 秒あたりの描画回数の上限 (0 = 制限なし)
+    pub fps_limit: u32,
+    /// 垂直同期 (画面のリフレッシュに合わせる)
+    pub vsync: bool,
+    /// ブルーム (発光) の強さの倍率
+    pub bloom: f32,
+    /// 使う GPU の名前 ("" = 高性能な GPU を自動で選ぶ)。再起動後に反映
+    pub gpu: String,
+    /// 解析キャッシュの上限 (MB)。超えたら古いものから消す
+    pub cache_mb: u32,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self { fps_limit: 0, vsync: true, bloom: 1.0, gpu: String::new(), cache_mb: 1024 }
+    }
+}
+
+pub fn save_performance(p: &PerformanceConfig) {
+    let p = p.clone();
+    update(|c| c.performance = p);
+}
+
+/// Visual Stage の表示 (要件定義書 8.6)。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StageConfig {
+    /// 表示モード: "standard" | "immersive" | "fullscreen" | "desktop"
+    pub display: String,
+    /// 歌詞の位置: "bottom" | "center"
+    pub lyrics_position: String,
+    /// Desktop モードの小窓の大きさ (論理ピクセル)
+    pub desktop_size: [f64; 2],
+    /// Desktop モードの小窓の位置 (物理ピクセル)。None は右下
+    pub desktop_pos: Option<[i32; 2]>,
+}
+
+impl Default for StageConfig {
+    fn default() -> Self {
+        Self { display: "standard".into(), lyrics_position: "bottom".into(), desktop_size: [480.0, 270.0], desktop_pos: None }
+    }
+}
+
+pub const STAGE_DISPLAYS: [(&str, &str); 4] =
+    [("standard", "Standard"), ("immersive", "Immersive"), ("fullscreen", "Fullscreen"), ("desktop", "Desktop")];
+
+pub fn save_stage(s: &StageConfig) {
+    let s = s.clone();
+    update(|c| c.stage = s);
 }
 
 /// 解析・ネットワーク歌詞取得の保存設定。
@@ -297,6 +368,77 @@ pub struct Config {
     pub library: LibraryConfig,
     /// 音楽・歌詞解析設定
     pub analysis: AnalysisConfig,
+    /// 歌詞ファイルの探し方
+    #[serde(default)]
+    pub lyrics: LyricsConfig,
+    /// AI (LLM) の使い方と送るデータ
+    #[serde(default)]
+    pub ai: AiConfig,
+    /// 描画と性能
+    #[serde(default)]
+    pub performance: PerformanceConfig,
+    /// Visual Stage の表示
+    #[serde(default)]
+    pub stage: StageConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// 選んだ Provider ("auto" | "ollama" | "lmstudio" | "llamacpp" | "openai" | "anthropic" | "custom")
+    pub provider: String,
+    /// 歌詞に加えて曲の解析結果 (BPM・キー・コード・区間・エネルギー) も送る
+    pub send_music: bool,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self { provider: "auto".into(), send_music: true }
+    }
+}
+
+/// Provider の一覧 (キー, 表示名, 既定のエンドポイント)。エンドポイントが None なら手元を自動で探す。
+pub const AI_PROVIDERS: [(&str, &str, Option<&str>); 7] = [
+    ("auto", "自動 (手元の LLM を探す)", None),
+    ("ollama", "Ollama", Some("http://localhost:11434")),
+    ("lmstudio", "LM Studio", Some("http://localhost:1234/v1")),
+    ("llamacpp", "llama.cpp server", Some("http://localhost:8080/v1")),
+    ("openai", "OpenAI 互換 API", Some("https://api.openai.com/v1")),
+    ("anthropic", "Anthropic API", Some("https://api.anthropic.com")),
+    ("custom", "その他 (URL を入力)", None),
+];
+
+pub fn save_ai(a: &AiConfig) {
+    let a = a.clone();
+    update(|c| c.ai = a);
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsConfig {
+    /// 音声ファイルの隣に無いときに探す歌詞フォルダ
+    pub dir: Option<PathBuf>,
+    /// 言語の好み ("" = 指定なし、"ja" なら `曲名.ja.lrc` を先に探す)
+    pub lang: String,
+}
+
+impl LyricsConfig {
+    /// 探す設定 (手入力した歌詞を保存するアプリ側の歌詞フォルダも必ず含める)。
+    pub fn search(&self) -> lucid_core::lyrics::LyricsSearch {
+        let mut dirs: Vec<PathBuf> = self.dir.iter().cloned().collect();
+        dirs.extend(app_lyrics_dir());
+        lucid_core::lyrics::LyricsSearch { dirs, lang: (!self.lang.is_empty()).then(|| self.lang.clone()) }
+    }
+}
+
+/// 手入力した歌詞の保存先 (音楽フォルダに書けないとき)。
+pub fn app_lyrics_dir() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("Lucid").join("lyrics"))
+}
+
+pub fn save_lyrics(l: &LyricsConfig) {
+    let l = l.clone();
+    update(|c| c.lyrics = l);
 }
 
 pub fn path() -> Option<PathBuf> {
