@@ -1,0 +1,1030 @@
+//! スキャン都市 (Scene Layer のシーン `scan_city`)。
+//!
+//! - 曲ごとの種から、線画の街 (街区・ビル・道路・線路・人と車) を自動で組み立てる (`CityGeometry`)
+//! - Visual Score から、カメラのカット (小節頭) と走査の起点 (セクションの頭) を前もって決める (`CityPlan`)
+//! - 再生位置 `t` だけからその瞬間のカメラ・走査の前線・HUD の値を計算する (`CityPlan::frame`)。
+//!   シークしても同じ絵になる
+//!
+//! 描画は `render` の 3D 線画パス (city.wgsl)。ここは CPU 側の材料と演出だけを持つ。
+
+use bytemuck::{Pod, Zeroable};
+use lucid_core::VisualScore;
+use lucid_core::score::SectionKind;
+
+/// 街の半径 (ワールド単位。1 単位 ≒ 10m)。
+pub const WORLD: f32 = 62.0;
+/// 走査の距離の測り方: 水平距離 + 高さ × この値 (前線が壁を登り、屋上を渡る)
+pub const HEIGHT_WEIGHT: f32 = 2.5;
+/// 層の番号 (線路 → 道路 → 建物 → 人と車 の順に組み上がる)
+pub const LAYER_RAIL: f32 = 0.0;
+pub const LAYER_ROAD: f32 = 1.0;
+pub const LAYER_BUILDING: f32 = 2.0;
+
+/// 線分 1 本 (インスタンス)。a.w = 層, b.w = 種類 (0 建物の稜線 / 1 階の線 / 2 道路 / 3 線路 / 4 地図の格子)
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+pub struct CitySeg {
+    pub a: [f32; 4],
+    pub b: [f32; 4],
+}
+
+/// 点 1 つ (インスタンス)。p.w = 種類 (0 壁面 / 1 屋上 / 2 人 / 3 車 / 4 路面)。
+/// 壁面・屋上・路面: v = [法線 x, 法線 z, 乱数, 層]。人と車: v = [終点 x, 終点 z, 速さ, 位相]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+pub struct CityPoint {
+    pub p: [f32; 4],
+    pub v: [f32; 4],
+}
+
+/// 建物の面の頂点 (三角形リスト)。p.w = 建物ごとの乱数
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+pub struct CityVert {
+    pub p: [f32; 4],
+}
+
+/// city.wgsl に渡す値。
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+pub struct CityUniform {
+    pub view_proj: [[f32; 4]; 4],
+    /// カメラ位置 xyz, 線の太さ (px)
+    pub cam: [f32; 4],
+    /// 走査の起点 x, z, 前線の半径, 前線の帯の幅
+    pub scan: [f32; 4],
+    /// 最初の走査の半径 (街が組み上がる範囲), 層ごとの遅れ, 時間, 2 コマごとに変わる種
+    pub reveal: [f32; 4],
+    /// 小節頭のピン: 起点 x, z, 半径, 強さ
+    pub ping: [f32; 4],
+    /// 見せる量, キック, サーモ表示 (0..1), 霞の距離
+    pub look: [f32; 4],
+    /// アルバムアートの投影: 強さ, 中心 x, z, 半分の大きさ
+    pub art: [f32; 4],
+    /// 線の色 (linear rgb), 明るさ
+    pub col_line: [f32; 4],
+    /// 走査光の色 (linear rgb), 強さ
+    pub col_scan: [f32; 4],
+    /// 画面の幅, 高さ, 点の大きさ (px), 走査の進み (0..1)
+    pub res: [f32; 4],
+}
+
+impl Default for CityUniform {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// 道路 1 本 (中心線と幅)。
+#[derive(Clone, Copy, Debug)]
+pub struct Street {
+    pub a: [f32; 2],
+    pub b: [f32; 2],
+    pub width: f32,
+}
+
+/// 目印になる高い建物 (走査の起点・ドローンの上昇に使う)。
+#[derive(Clone, Copy, Debug)]
+pub struct Landmark {
+    pub pos: [f32; 3],
+    pub id: u32,
+}
+
+pub struct CityGeometry {
+    pub seed: u32,
+    pub segs: Vec<CitySeg>,
+    pub points: Vec<CityPoint>,
+    pub faces: Vec<CityVert>,
+    pub streets: Vec<Street>,
+    pub landmarks: Vec<Landmark>,
+}
+
+struct Rng(u32);
+
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 >> 8) as f32 / (1u32 << 24) as f32
+    }
+    fn range(&mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.next()
+    }
+}
+
+fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+fn hash01(a: u32, b: u32) -> f32 {
+    (hash_u32(a.wrapping_mul(0x9e37_79b9) ^ hash_u32(b)) >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// 線路の中心線 (x を -WORLD..WORLD で動かしたときの z、またはその逆)。
+fn rail_curve(i: usize, s: f32, p: [f32; 4]) -> [f32; 2] {
+    let w = p[0] + p[1] * (s * p[2] + p[3]).sin() + 0.08 * s;
+    if i == 0 { [s, w] } else { [w, s] }
+}
+
+/// 点から線分までの距離。
+fn dist_seg(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = (dx * dx + dz * dz).max(1e-6);
+    let k = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / l2).clamp(0.0, 1.0);
+    let (qx, qz) = (a[0] + dx * k - p[0], a[1] + dz * k - p[1]);
+    (qx * qx + qz * qz).sqrt()
+}
+
+/// 点群の上限 (壁面・屋上・路面)。GPU の負担を抑える
+const MAX_POINTS: usize = 170_000;
+const AGENTS: usize = 2600;
+
+impl CityGeometry {
+    /// 曲の種から街を組み立てる。同じ種なら毎回同じ街。
+    pub fn generate(seed: u32) -> Self {
+        let mut rng = Rng(hash_u32(seed) | 1);
+        let mut segs: Vec<CitySeg> = Vec::with_capacity(48_000);
+        let mut points: Vec<CityPoint> = Vec::with_capacity(MAX_POINTS + AGENTS);
+        let mut faces: Vec<CityVert> = Vec::with_capacity(40_000);
+        let mut streets: Vec<Street> = Vec::new();
+        let seg = |segs: &mut Vec<CitySeg>, a: [f32; 3], b: [f32; 3], layer: f32, kind: f32| {
+            segs.push(CitySeg { a: [a[0], a[1], a[2], layer], b: [b[0], b[1], b[2], kind] });
+        };
+
+        // ── 街路の格子 (間隔に揺らぎ。何本かに 1 本は大通り) ──
+        let grid = |rng: &mut Rng| {
+            let mut v = vec![-WORLD];
+            let mut x = -WORLD;
+            loop {
+                x += rng.range(8.5, 15.0);
+                if x > WORLD - 6.0 {
+                    break;
+                }
+                v.push(x);
+            }
+            v.push(WORLD);
+            v
+        };
+        let xs = grid(&mut rng);
+        let zs = grid(&mut rng);
+        let wide_x: Vec<f32> = xs.iter().enumerate().map(|(i, _)| if i % 3 == 1 || rng.next() < 0.15 { 3.0 } else { 1.6 }).collect();
+        let wide_z: Vec<f32> = zs.iter().enumerate().map(|(i, _)| if i % 3 == 2 || rng.next() < 0.15 { 3.0 } else { 1.6 }).collect();
+        for (i, &x) in xs.iter().enumerate() {
+            streets.push(Street { a: [x, -WORLD], b: [x, WORLD], width: wide_x[i] });
+        }
+        for (i, &z) in zs.iter().enumerate() {
+            streets.push(Street { a: [-WORLD, z], b: [WORLD, z], width: wide_z[i] });
+        }
+        // 斜めに街を横切る幹線道路
+        let diag_a = [-WORLD, rng.range(-0.7, -0.2) * WORLD];
+        let diag_b = [WORLD, rng.range(0.2, 0.7) * WORLD];
+        streets.push(Street { a: diag_a, b: diag_b, width: 3.4 });
+
+        // ── 線路 2 本 (ゆるい曲線、複線) ──
+        let rail_params: [[f32; 4]; 2] = [
+            [rng.range(-0.4, 0.4) * WORLD, rng.range(4.0, 12.0), rng.range(0.02, 0.05), rng.range(0.0, std::f32::consts::TAU)],
+            [rng.range(-0.4, 0.4) * WORLD, rng.range(4.0, 12.0), rng.range(0.02, 0.05), rng.range(0.0, std::f32::consts::TAU)],
+        ];
+        let mut rail_pts: Vec<[f32; 2]> = Vec::new();
+        for (ri, rp) in rail_params.iter().enumerate() {
+            let n = 96;
+            let mut prev: Option<[f32; 2]> = None;
+            for k in 0..=n {
+                let s = -WORLD + 2.0 * WORLD * k as f32 / n as f32;
+                let c = rail_curve(ri, s, *rp);
+                rail_pts.push(c);
+                if let Some(p) = prev {
+                    let (dx, dz) = (c[0] - p[0], c[1] - p[1]);
+                    let l = (dx * dx + dz * dz).sqrt().max(1e-4);
+                    let (nx, nz) = (-dz / l, dx / l);
+                    for off in [-0.55f32, -0.25, 0.25, 0.55] {
+                        seg(&mut segs, [p[0] + nx * off, 0.05, p[1] + nz * off], [c[0] + nx * off, 0.05, c[1] + nz * off], LAYER_RAIL, 3.0);
+                    }
+                    // 枕木の代わりに細かい横線
+                    if k % 2 == 0 {
+                        seg(&mut segs, [c[0] - nx * 0.7, 0.04, c[1] - nz * 0.7], [c[0] + nx * 0.7, 0.04, c[1] + nz * 0.7], LAYER_RAIL, 3.0);
+                    }
+                }
+                prev = Some(c);
+            }
+        }
+        let near_rail = |p: [f32; 2], r: f32| rail_pts.iter().any(|q| (q[0] - p[0]).abs() < r && (q[1] - p[1]).abs() < r);
+
+        // ── 道路 (縁石の 2 本線) と地図の格子 ──
+        for st in &streets {
+            let (dx, dz) = (st.b[0] - st.a[0], st.b[1] - st.a[1]);
+            let l = (dx * dx + dz * dz).sqrt().max(1e-4);
+            let (nx, nz) = (-dz / l, dx / l);
+            let n = (l / 6.0).ceil() as usize;
+            for k in 0..n {
+                let (u0, u1) = (k as f32 / n as f32, (k + 1) as f32 / n as f32);
+                let p0 = [st.a[0] + dx * u0, st.a[1] + dz * u0];
+                let p1 = [st.a[0] + dx * u1, st.a[1] + dz * u1];
+                for side in [-1.0f32, 1.0] {
+                    let o = side * st.width * 0.5;
+                    seg(&mut segs, [p0[0] + nx * o, 0.02, p0[1] + nz * o], [p1[0] + nx * o, 0.02, p1[1] + nz * o], LAYER_ROAD, 2.0);
+                }
+                // 大通りの中央の破線
+                if st.width > 2.5 && k % 2 == 0 {
+                    seg(&mut segs, [p0[0], 0.02, p0[1]], [(p0[0] + p1[0]) * 0.5, 0.02, (p0[1] + p1[1]) * 0.5], LAYER_ROAD, 2.0);
+                }
+            }
+        }
+        let gstep = 20.0;
+        let mut g = -WORLD * 1.6;
+        while g <= WORLD * 1.6 + 0.01 {
+            seg(&mut segs, [g, 0.0, -WORLD * 1.6], [g, 0.0, WORLD * 1.6], LAYER_ROAD, 4.0);
+            seg(&mut segs, [-WORLD * 1.6, 0.0, g], [WORLD * 1.6, 0.0, g], LAYER_ROAD, 4.0);
+            g += gstep;
+        }
+
+        // ── 建物 ──
+        // 高層が集まる中心 (2〜3 か所)
+        let n_centers = 2 + (rng.next() * 2.0) as usize;
+        let centers: Vec<([f32; 2], f32, f32)> =
+            (0..n_centers).map(|_| ([rng.range(-0.6, 0.6) * WORLD, rng.range(-0.6, 0.6) * WORLD], rng.range(10.0, 22.0), rng.range(0.6, 1.0))).collect();
+        let density =
+            |p: [f32; 2]| centers.iter().map(|(c, r, k)| k * (-((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)) / (2.0 * r * r)).exp()).sum::<f32>().min(1.2);
+        struct Bld {
+            x0: f32,
+            x1: f32,
+            z0: f32,
+            z1: f32,
+            y0: f32,
+            y1: f32,
+            id: u32,
+        }
+        let mut blds: Vec<Bld> = Vec::new();
+        let mut id = 0u32;
+        for i in 0..xs.len() - 1 {
+            for j in 0..zs.len() - 1 {
+                let bx0 = xs[i] + wide_x[i] * 0.5 + 0.4;
+                let bx1 = xs[i + 1] - wide_x[i + 1] * 0.5 - 0.4;
+                let bz0 = zs[j] + wide_z[j] * 0.5 + 0.4;
+                let bz1 = zs[j + 1] - wide_z[j + 1] * 0.5 - 0.4;
+                if bx1 - bx0 < 2.0 || bz1 - bz0 < 2.0 {
+                    continue;
+                }
+                // 公園・広場 (建物を置かない)
+                if rng.next() < 0.06 {
+                    continue;
+                }
+                let nx = ((bx1 - bx0) / rng.range(3.5, 7.0)).round().max(1.0) as usize;
+                let nz = ((bz1 - bz0) / rng.range(3.5, 7.0)).round().max(1.0) as usize;
+                for a in 0..nx {
+                    for b in 0..nz {
+                        let lx0 = bx0 + (bx1 - bx0) * a as f32 / nx as f32;
+                        let lx1 = bx0 + (bx1 - bx0) * (a + 1) as f32 / nx as f32;
+                        let lz0 = bz0 + (bz1 - bz0) * b as f32 / nz as f32;
+                        let lz1 = bz0 + (bz1 - bz0) * (b + 1) as f32 / nz as f32;
+                        let ins = rng.range(0.18, 0.55);
+                        let (x0, x1, z0, z1) = (lx0 + ins, lx1 - ins, lz0 + ins, lz1 - ins);
+                        if x1 - x0 < 0.8 || z1 - z0 < 0.8 {
+                            continue;
+                        }
+                        let c = [(x0 + x1) * 0.5, (z0 + z1) * 0.5];
+                        if dist_seg(c, diag_a, diag_b) < 3.0 || near_rail(c, 2.6) {
+                            continue;
+                        }
+                        let d = density(c);
+                        let r = rng.next();
+                        let h = 0.6 + 2.2 * rng.next() + d * 30.0 * r.powf(1.6) + if r > 0.985 { 12.0 } else { 0.0 };
+                        blds.push(Bld { x0, x1, z0, z1, y0: 0.0, y1: h, id });
+                        // 高い建物は上に細い塔を載せる
+                        if h > 9.0 && rng.next() < 0.55 {
+                            let k = rng.range(0.15, 0.32);
+                            let (w, dd) = ((x1 - x0) * k, (z1 - z0) * k);
+                            blds.push(Bld { x0: x0 + w, x1: x1 - w, z0: z0 + dd, z1: z1 - dd, y0: h, y1: h + h * rng.range(0.15, 0.45), id });
+                        }
+                        id += 1;
+                    }
+                }
+            }
+        }
+
+        // 建物の稜線・階の線・面
+        let floor = 1.1f32;
+        for bd in &blds {
+            let (x0, x1, z0, z1, y0, y1) = (bd.x0, bd.x1, bd.z0, bd.z1, bd.y0, bd.y1);
+            let c = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]];
+            for k in 0..4 {
+                let (p, q) = (c[k], c[(k + 1) % 4]);
+                seg(&mut segs, [p[0], y0, p[1]], [q[0], y0, q[1]], LAYER_BUILDING, 0.0);
+                seg(&mut segs, [p[0], y1, p[1]], [q[0], y1, q[1]], LAYER_BUILDING, 0.0);
+                seg(&mut segs, [p[0], y0, p[1]], [p[0], y1, p[1]], LAYER_BUILDING, 0.0);
+            }
+            let h = y1 - y0;
+            let n_floor = ((h / floor).floor() as usize).min(18);
+            if n_floor >= 2 {
+                let step = h / (n_floor as f32);
+                for f in 1..n_floor {
+                    let y = y0 + step * f as f32;
+                    for k in 0..4 {
+                        let (p, q) = (c[k], c[(k + 1) % 4]);
+                        seg(&mut segs, [p[0], y, p[1]], [q[0], y, q[1]], LAYER_BUILDING, 1.0);
+                    }
+                }
+            }
+            let r = hash01(bd.id, 7);
+            let mut quad = |a: [f32; 3], b: [f32; 3], cc: [f32; 3], d: [f32; 3]| {
+                for v in [a, b, cc, a, cc, d] {
+                    faces.push(CityVert { p: [v[0], v[1], v[2], r] });
+                }
+            };
+            quad([x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]);
+            quad([x1, y0, z0], [x1, y0, z1], [x1, y1, z1], [x1, y1, z0]);
+            quad([x1, y0, z1], [x0, y0, z1], [x0, y1, z1], [x1, y1, z1]);
+            quad([x0, y0, z1], [x0, y0, z0], [x0, y1, z0], [x0, y1, z1]);
+            quad([x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]);
+        }
+
+        // 壁面・屋上の点 (走査が通った直後に光の粒として見せる)。上限に収まるよう間隔を決める
+        let area: f32 = blds.iter().map(|b| 2.0 * ((b.x1 - b.x0) + (b.z1 - b.z0)) * (b.y1 - b.y0) + (b.x1 - b.x0) * (b.z1 - b.z0)).sum();
+        let street_len: f32 = streets.iter().map(|s| ((s.b[0] - s.a[0]).powi(2) + (s.b[1] - s.a[1]).powi(2)).sqrt() * s.width).sum();
+        let sp = ((area + street_len) / (MAX_POINTS as f32 * 0.92)).sqrt().max(0.32);
+        for bd in &blds {
+            let faces4 = [
+                ([bd.x0, bd.z0], [bd.x1, bd.z0], [0.0, -1.0]),
+                ([bd.x1, bd.z0], [bd.x1, bd.z1], [1.0, 0.0]),
+                ([bd.x1, bd.z1], [bd.x0, bd.z1], [0.0, 1.0]),
+                ([bd.x0, bd.z1], [bd.x0, bd.z0], [-1.0, 0.0]),
+            ];
+            let h = bd.y1 - bd.y0;
+            for (a, b, n) in faces4 {
+                let w = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+                let (nc, nr) = ((w / sp).ceil() as usize, (h / sp).ceil() as usize);
+                for ci in 0..nc {
+                    for ri in 0..nr {
+                        if points.len() >= MAX_POINTS {
+                            break;
+                        }
+                        let u = (ci as f32 + rng.range(0.2, 0.8)) / nc as f32;
+                        let y = bd.y0 + (ri as f32 + rng.range(0.2, 0.8)) / nr as f32 * h;
+                        let x = a[0] + (b[0] - a[0]) * u + n[0] * 0.03;
+                        let z = a[1] + (b[1] - a[1]) * u + n[1] * 0.03;
+                        points.push(CityPoint { p: [x, y, z, 0.0], v: [n[0], n[1], rng.next(), LAYER_BUILDING] });
+                    }
+                }
+            }
+            let (nc, nr) = (((bd.x1 - bd.x0) / sp).ceil() as usize, ((bd.z1 - bd.z0) / sp).ceil() as usize);
+            for ci in 0..nc {
+                for ri in 0..nr {
+                    if points.len() >= MAX_POINTS {
+                        break;
+                    }
+                    let x = bd.x0 + (ci as f32 + rng.range(0.2, 0.8)) / nc as f32 * (bd.x1 - bd.x0);
+                    let z = bd.z0 + (ri as f32 + rng.range(0.2, 0.8)) / nr as f32 * (bd.z1 - bd.z0);
+                    points.push(CityPoint { p: [x, bd.y1 + 0.02, z, 1.0], v: [0.0, 0.0, rng.next(), LAYER_BUILDING] });
+                }
+            }
+        }
+        // 路面の点
+        for st in &streets {
+            let (dx, dz) = (st.b[0] - st.a[0], st.b[1] - st.a[1]);
+            let l = (dx * dx + dz * dz).sqrt().max(1e-4);
+            let (nx, nz) = (-dz / l, dx / l);
+            let n = (l * st.width / (sp * sp)) as usize;
+            for _ in 0..n {
+                if points.len() >= MAX_POINTS {
+                    break;
+                }
+                let u = rng.next();
+                let o = (rng.next() - 0.5) * st.width;
+                points.push(CityPoint { p: [st.a[0] + dx * u + nx * o, 0.03, st.a[1] + dz * u + nz * o, 4.0], v: [0.0, 0.0, rng.next(), LAYER_ROAD] });
+            }
+        }
+
+        // 人と車 (道路に沿って行き来する)
+        for _ in 0..AGENTS {
+            let st = streets[(rng.next() * streets.len() as f32) as usize % streets.len()];
+            let car = rng.next() < 0.3;
+            let (dx, dz) = (st.b[0] - st.a[0], st.b[1] - st.a[1]);
+            let l = (dx * dx + dz * dz).sqrt().max(1e-4);
+            let (nx, nz) = (-dz / l, dx / l);
+            // 人は歩道 (縁の近く)、車は車道
+            let o = if car { (rng.next() - 0.5) * st.width * 0.7 } else { (if rng.next() < 0.5 { -0.5 } else { 0.5 }) * st.width * rng.range(0.8, 1.15) };
+            let u0 = rng.next();
+            let span = rng.range(0.08, 0.35);
+            let u1 = (u0 + span * if rng.next() < 0.5 { -1.0 } else { 1.0 }).clamp(0.0, 1.0);
+            let a = [st.a[0] + dx * u0 + nx * o, st.a[1] + dz * u0 + nz * o];
+            let b = [st.a[0] + dx * u1 + nx * o, st.a[1] + dz * u1 + nz * o];
+            let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(0.5);
+            let speed = if car { rng.range(2.5, 5.5) } else { rng.range(0.25, 0.6) } / len;
+            points.push(CityPoint { p: [a[0], 0.12, a[1], if car { 3.0 } else { 2.0 }], v: [b[0], b[1], speed, rng.next()] });
+        }
+
+        // 目印: 高い建物の屋上
+        let mut tall: Vec<&Bld> = blds.iter().filter(|b| b.y0 == 0.0).collect();
+        tall.sort_by(|a, b| b.y1.total_cmp(&a.y1));
+        let mut landmarks: Vec<Landmark> = Vec::new();
+        for b in tall {
+            let c = [(b.x0 + b.x1) * 0.5, (b.z0 + b.z1) * 0.5];
+            // 近すぎる目印は省く (起点がばらけるように)
+            if landmarks.iter().any(|l| (l.pos[0] - c[0]).powi(2) + (l.pos[2] - c[1]).powi(2) < 18.0 * 18.0) {
+                continue;
+            }
+            let top = blds.iter().filter(|x| x.id == b.id).map(|x| x.y1).fold(b.y1, f32::max);
+            landmarks.push(Landmark { pos: [c[0], top, c[1]], id: b.id });
+            if landmarks.len() >= 12 {
+                break;
+            }
+        }
+        if landmarks.is_empty() {
+            landmarks.push(Landmark { pos: [0.0, 4.0, 0.0], id: 0 });
+        }
+
+        Self { seed, segs, points, faces, streets, landmarks }
+    }
+}
+
+// ───────────────────────── 演出の計画 ─────────────────────────
+
+/// カメラの撮り方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShotKind {
+    /// 高く遠くから街全体をゆっくり寄る
+    Establish,
+    /// 真上から見下ろして回る (ブリーフィングの地図)
+    Overhead,
+    /// 斜め上から目標の周りを回る
+    Orbit,
+    /// ドローン: ビルの間の通りを低く飛ぶ
+    DroneLow,
+    /// ドローン: 高い建物の壁に沿って回りながら上昇する
+    DroneRise,
+    /// ドローン: 中くらいの高さで街を速く横切る
+    DroneFlyover,
+}
+
+impl ShotKind {
+    pub fn hud_label(self) -> &'static str {
+        match self {
+            ShotKind::Establish => "WIDE / ESTABLISH",
+            ShotKind::Overhead => "OVERHEAD / MAP",
+            ShotKind::Orbit => "ORBIT / TARGET",
+            ShotKind::DroneLow => "DRONE / LOW PASS",
+            ShotKind::DroneRise => "DRONE / ASCENT",
+            ShotKind::DroneFlyover => "DRONE / FLYOVER",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Shot {
+    start: f64,
+    end: f64,
+    kind: ShotKind,
+    seed: u32,
+    /// 走査の番号 (どの目標を撮るか)
+    scan: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Scan {
+    start: f64,
+    end: f64,
+    /// 前線が街を渡りきるまでの秒数
+    sweep: f64,
+    origin: [f32; 3],
+    landmark: u32,
+    kind: SectionKind,
+    label: String,
+    energy: f32,
+}
+
+/// 1 曲ぶんの演出の計画 (Visual Score と街から決まる)。
+pub struct CityPlan {
+    pub seed: u32,
+    shots: Vec<Shot>,
+    scans: Vec<Scan>,
+    downbeats: Vec<(f64, f32)>,
+    bar_len: f64,
+    beats_per_bar: u8,
+    beat_times: Vec<f64>,
+}
+
+/// その瞬間の街の見え方。
+pub struct CityFrame {
+    pub uniform: CityUniform,
+    pub shot: ShotKind,
+    pub cam_pos: [f32; 3],
+    /// 目標 (走査の起点) の画面上の位置 (px)。画面外なら None
+    pub target_px: Option<[f32; 2]>,
+    pub target_id: u32,
+    pub target_height: f32,
+    pub scan_progress: f32,
+    pub scan_index: usize,
+    pub section_label: String,
+    pub section_kind: SectionKind,
+    /// 小節番号 (1 始まり) と拍 (1 始まり)
+    pub bar_beat: (usize, usize),
+}
+
+fn shot_bars(kind: SectionKind, energy: f32) -> f64 {
+    match kind {
+        SectionKind::Intro | SectionKind::Outro | SectionKind::Break => 8.0,
+        SectionKind::Verse | SectionKind::Bridge => 4.0,
+        SectionKind::Build => 2.0,
+        SectionKind::Chorus | SectionKind::Climax => {
+            if energy > 0.75 {
+                1.0
+            } else {
+                2.0
+            }
+        }
+    }
+}
+
+fn pick_shot(kind: SectionKind, h: f32, prev: [Option<ShotKind>; 2]) -> ShotKind {
+    use ShotKind::*;
+    let table: &[(ShotKind, f32)] = match kind {
+        SectionKind::Intro | SectionKind::Outro => &[(Establish, 0.45), (Overhead, 0.35), (Orbit, 0.2)],
+        SectionKind::Break => &[(Overhead, 0.45), (Establish, 0.3), (DroneLow, 0.25)],
+        SectionKind::Verse | SectionKind::Bridge => &[(Orbit, 0.3), (Overhead, 0.25), (DroneLow, 0.3), (DroneFlyover, 0.15)],
+        SectionKind::Build => &[(DroneLow, 0.55), (DroneRise, 0.25), (Orbit, 0.2)],
+        SectionKind::Chorus | SectionKind::Climax => &[(DroneRise, 0.3), (DroneFlyover, 0.3), (DroneLow, 0.25), (Orbit, 0.15)],
+    };
+    // 直前の 2 つとは違う撮り方に (候補が足りなければ直前だけ避ける)
+    let avoid = |k: ShotKind| prev[0] == Some(k) || (table.len() > 2 && prev[1] == Some(k));
+    let total: f32 = table.iter().filter(|x| !avoid(x.0)).map(|x| x.1).sum();
+    let mut acc = 0.0;
+    for &(k, w) in table.iter().filter(|x| !avoid(x.0)) {
+        acc += w / total;
+        if h <= acc {
+            return k;
+        }
+    }
+    table[0].0
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn scale(a: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn norm(a: [f32; 3]) -> [f32; 3] {
+    let l = dot(a, a).sqrt().max(1e-6);
+    scale(a, 1.0 / l)
+}
+
+/// 右手系・深度 0..1 の透視投影 (列優先)。
+fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4]; 4] {
+    let f = 1.0 / (fovy * 0.5).tan();
+    [[f / aspect, 0.0, 0.0, 0.0], [0.0, f, 0.0, 0.0], [0.0, 0.0, far / (near - far), -1.0], [0.0, 0.0, near * far / (near - far), 0.0]]
+}
+
+fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [[f32; 4]; 4] {
+    let f = norm(sub(target, eye));
+    let s = norm(cross(f, up));
+    let u = cross(s, f);
+    [[s[0], u[0], -f[0], 0.0], [s[1], u[1], -f[1], 0.0], [s[2], u[2], -f[2], 0.0], [-dot(s, eye), -dot(u, eye), dot(f, eye), 1.0]]
+}
+
+fn mat_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut c = [[0.0; 4]; 4];
+    for j in 0..4 {
+        for i in 0..4 {
+            c[j][i] = (0..4).map(|k| a[k][i] * b[j][k]).sum();
+        }
+    }
+    c
+}
+
+/// ワールド座標を画面 (px) へ。カメラの後ろなら None
+pub fn project(m: &[[f32; 4]; 4], p: [f32; 3], w: f32, h: f32) -> Option<[f32; 2]> {
+    let v = [p[0], p[1], p[2], 1.0];
+    let c: Vec<f32> = (0..4).map(|i| (0..4).map(|k| m[k][i] * v[k]).sum()).collect();
+    if c[3] < 0.1 {
+        return None;
+    }
+    let (x, y) = (c[0] / c[3], c[1] / c[3]);
+    Some([(x * 0.5 + 0.5) * w, (0.5 - y * 0.5) * h])
+}
+
+fn smooth(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+impl CityPlan {
+    pub fn new(score: &VisualScore, geo: &CityGeometry) -> Self {
+        let m = &score.music;
+        let dur = m.duration.max(1.0);
+        let bpb = m.beats_per_bar.max(1);
+        let bar_len = if m.bpm > 0.0 { 60.0 / m.bpm as f64 * bpb as f64 } else { 2.0 };
+        let downbeats: Vec<(f64, f32)> = m.beats.iter().filter(|b| b.downbeat).map(|b| (b.t, b.strength)).collect();
+        let beat_times: Vec<f64> = m.beats.iter().map(|b| b.t).collect();
+        let seed = geo.seed;
+
+        // 走査: セクションごとに 1 回。山場はいちばん高い建物から、それ以外は目印を順に巡る
+        let mut sections: Vec<(f64, f64, SectionKind, String, f32)> =
+            m.sections.iter().map(|s| (s.start, s.end, s.staged_kind(), s.label.clone(), s.energy)).collect();
+        if sections.is_empty() {
+            sections.push((0.0, dur, SectionKind::Verse, "A".into(), 0.5));
+        }
+        let n_lm = geo.landmarks.len();
+        let mut scans: Vec<Scan> = Vec::new();
+        for (i, (start, end, kind, label, energy)) in sections.iter().enumerate() {
+            let li = if kind.is_peak() { (hash_u32(seed ^ i as u32) as usize) % n_lm.min(3) } else { (i * 5 + (seed as usize % 7)) % n_lm };
+            let lm = geo.landmarks[li];
+            // 静かな区間はゆっくり、山場は 2 小節で街を渡る
+            let bars = match kind {
+                SectionKind::Intro | SectionKind::Outro | SectionKind::Break => 8.0,
+                SectionKind::Chorus | SectionKind::Climax => 2.0,
+                SectionKind::Build => 3.0,
+                _ => 4.0,
+            };
+            let sweep = (bar_len * bars).clamp(3.0, 16.0).min((end - start).max(2.0));
+            scans.push(Scan { start: *start, end: *end, sweep, origin: lm.pos, landmark: lm.id, kind: *kind, label: label.clone(), energy: *energy });
+        }
+
+        // カット: 小節頭にそろえる。セクションの頭では必ず切り替える
+        let snap = |t: f64| -> f64 {
+            if downbeats.is_empty() {
+                return t;
+            }
+            let i = downbeats.partition_point(|d| d.0 < t);
+            let cand = [i.checked_sub(1).map(|k| downbeats[k].0), downbeats.get(i).map(|d| d.0)];
+            cand.into_iter().flatten().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).unwrap_or(t)
+        };
+        let mut shots: Vec<Shot> = Vec::new();
+        let mut prev: [Option<ShotKind>; 2] = [None, None];
+        for (si, sc) in scans.iter().enumerate() {
+            let mut t = if si == 0 { 0.0 } else { sc.start };
+            let end = if si + 1 == scans.len() { dur.max(sc.end) + 1.0 } else { sc.end };
+            let mut k = 0u32;
+            while t < end - 0.05 {
+                let step = bar_len * shot_bars(sc.kind, sc.energy);
+                let mut next = snap(t + step);
+                if next <= t + bar_len * 0.5 {
+                    next = t + step;
+                }
+                // 残りが短ければ区間の終わりまで伸ばす
+                if next > end - bar_len * 0.75 {
+                    next = end;
+                }
+                let h = hash01(seed ^ (si as u32).wrapping_mul(977), k);
+                let kind = pick_shot(sc.kind, h, prev);
+                shots.push(Shot { start: t, end: next, kind, seed: hash_u32(seed ^ (si as u32) << 8 ^ k), scan: si });
+                prev = [Some(kind), prev[0]];
+                t = next;
+                k += 1;
+            }
+        }
+        Self { seed, shots, scans, downbeats, bar_len, beats_per_bar: bpb, beat_times }
+    }
+
+    fn scan_at(&self, t: f64) -> usize {
+        self.scans.partition_point(|s| s.start <= t).saturating_sub(1)
+    }
+
+    /// カメラの位置・注視点・上方向・画角
+    fn camera(&self, geo: &CityGeometry, shot: &Shot, t: f64, motion: f32) -> ([f32; 3], [f32; 3], [f32; 3], f32) {
+        let sc = &self.scans[shot.scan];
+        let ts = (t - shot.start).max(0.0) as f32;
+        let dur = (shot.end - shot.start).max(0.5) as f32;
+        let u = (ts / dur).clamp(0.0, 1.0);
+        let r = |k: u32| hash01(shot.seed, k);
+        let mv = 0.35 + 0.9 * motion;
+        let target = sc.origin;
+        let a0 = r(1) * std::f32::consts::TAU;
+        let up = [0.0, 1.0, 0.0];
+        match shot.kind {
+            ShotKind::Establish => {
+                let a = a0 + ts * 0.02 * mv;
+                let dist = 95.0 - 18.0 * u * mv;
+                let eye = [target[0] + a.cos() * dist, 55.0 + 10.0 * r(2), target[2] + a.sin() * dist];
+                (eye, [target[0], target[1] * 0.3, target[2]], up, 0.75)
+            }
+            ShotKind::Overhead => {
+                let a = a0 + ts * 0.04 * mv;
+                let hgt = 80.0 - 14.0 * u * mv + 18.0 * r(2);
+                let eye = [target[0] + 0.01, hgt, target[2]];
+                (eye, [target[0], 0.0, target[2]], [a.cos(), 0.0, a.sin()], 0.85)
+            }
+            ShotKind::Orbit => {
+                let a = a0 + ts * (0.06 + 0.06 * r(3)) * mv * if r(4) < 0.5 { 1.0 } else { -1.0 };
+                let dist = 34.0 + 14.0 * r(2) - 5.0 * u;
+                let eye = [target[0] + a.cos() * dist, 22.0 + 14.0 * r(5) + target[1] * 0.4, target[2] + a.sin() * dist];
+                (eye, [target[0], target[1] * 0.45, target[2]], up, 0.9)
+            }
+            ShotKind::DroneLow => {
+                // 目標に近い通りを選び、その上を目標へ向かって低く飛ぶ
+                let st = geo
+                    .streets
+                    .iter()
+                    .filter(|s| s.width > 1.5)
+                    .min_by(|a, b| {
+                        dist_seg([target[0], target[2]], a.a, a.b).total_cmp(&(dist_seg([target[0], target[2]], b.a, b.b) + 3.0 * hash01(shot.seed, 9)))
+                    })
+                    .copied()
+                    .unwrap_or(Street { a: [-WORLD, 0.0], b: [WORLD, 0.0], width: 3.0 });
+                let (dx, dz) = (st.b[0] - st.a[0], st.b[1] - st.a[1]);
+                let l = (dx * dx + dz * dz).sqrt().max(1e-4);
+                let mut dir = [dx / l, 0.0, dz / l];
+                // 目標の手前から近づく向きに
+                let k = ((target[0] - st.a[0]) * dir[0] + (target[2] - st.a[1]) * dir[2]).clamp(0.0, l);
+                if r(6) < 0.5 {
+                    dir = scale(dir, -1.0);
+                }
+                let center = [st.a[0] + dx / l * k, 0.0, st.a[1] + dz / l * k];
+                let speed = (4.0 + 5.0 * r(2)) * mv;
+                let along = -speed * dur * 0.55 + speed * ts;
+                let side = [-dir[2], 0.0, dir[0]];
+                let sway = (st.width * 0.22) * (ts * 0.9 + r(7) * 6.0).sin();
+                let alt = 2.6 + 1.4 * r(8) + 0.8 * (ts * 0.6).sin();
+                let eye = add(add(add(center, scale(dir, along)), scale(side, sway)), [0.0, alt, 0.0]);
+                let look = add(add(eye, scale(dir, 18.0)), [0.0, -2.2 + 1.5 * r(9), 0.0]);
+                // 旋回に合わせて少し傾ける (バンク)
+                let bank = 0.09 * (ts * 0.9 + r(7) * 6.0).cos();
+                (eye, look, norm(add(up, scale(side, bank))), 1.15)
+            }
+            ShotKind::DroneRise => {
+                let a = a0 + ts * (0.18 + 0.1 * r(3)) * mv;
+                let radius = 7.0 + 0.6 * sc.origin[1].sqrt() + 4.0 * u;
+                let top = target[1] + 10.0;
+                let alt = 1.5 + (top - 1.5) * smooth(u * 1.1);
+                let eye = [target[0] + a.cos() * radius, alt, target[2] + a.sin() * radius];
+                let look = [target[0], (alt + 2.0).min(target[1] * 0.8), target[2]];
+                (eye, look, up, 1.05)
+            }
+            ShotKind::DroneFlyover => {
+                let dir = [a0.cos(), 0.0, a0.sin()];
+                let speed = (9.0 + 6.0 * r(2)) * mv;
+                let start = sub(target, scale(dir, speed * dur * 0.5));
+                let alt = 16.0 + 10.0 * r(3);
+                let eye = add(add(start, scale(dir, speed * ts)), [0.0, alt - start[1], 0.0]);
+                let look = add(add(eye, scale(dir, 22.0)), [0.0, -alt * 0.75, 0.0]);
+                (eye, look, up, 1.0)
+            }
+        }
+    }
+
+    /// 再生位置 `t` の街の見え方。
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame(&self, geo: &CityGeometry, t: f64, size: (f32, f32), motion: f32, light: f32, kick: f32, art_on: bool) -> CityFrame {
+        let (w, h) = (size.0.max(1.0), size.1.max(1.0));
+        let si = self.scan_at(t);
+        let sc = &self.scans[si];
+        let shot_i = self.shots.partition_point(|s| s.start <= t).saturating_sub(1);
+        let shot = self.shots.get(shot_i).cloned().unwrap_or(Shot { start: 0.0, end: 8.0, kind: ShotKind::Establish, seed: self.seed, scan: si });
+        let (eye, look, up, fov) = self.camera(geo, &shot, t, motion);
+        let proj = perspective(fov, w / h, 0.25, 600.0);
+        let view = look_at(eye, look, up);
+        let vp = mat_mul(&proj, &view);
+
+        // 走査の前線 (セクションの頭から広がる)
+        let max_r = WORLD * 1.5 + HEIGHT_WEIGHT * 45.0;
+        let ts = (t - sc.start).max(0.0);
+        let u = (ts / sc.sweep).clamp(0.0, 1.0) as f32;
+        let radius = max_r * (1.0 - (1.0 - u).powi(2));
+        let band = 3.5 + 5.0 * light + 2.5 * kick;
+        // 最初の走査の前線が街を組み上げていく (層ごとに少し遅れて: 線路 → 道路 → 建物 → 人と車)
+        let reveal = if si > 0 { 1e4 } else { radius + band * 1.5 + if u >= 1.0 { 1e4 } else { 0.0 } };
+        // 小節頭のピン
+        let ping = match self.downbeats.partition_point(|d| d.0 <= t).checked_sub(1) {
+            Some(i) => {
+                let (tb, s) = self.downbeats[i];
+                let age = (t - tb) as f32;
+                [sc.origin[0], sc.origin[2], age * 55.0, (-age * 1.6).exp() * s.clamp(0.3, 1.0)]
+            }
+            None => [0.0, 0.0, 0.0, 0.0],
+        };
+        // サーモ表示と投影は山場だけ
+        let peak = sc.kind.is_peak();
+        let edge = (smooth((ts / 0.6) as f32) * smooth(((sc.end - t) / 0.6) as f32)).clamp(0.0, 1.0);
+        let thermal = if peak && sc.energy > 0.55 { edge } else { 0.0 };
+        let art = if peak && art_on {
+            let bars = ts / self.bar_len.max(0.3);
+            let s = if bars < 0.08 {
+                bars / 0.08
+            } else if bars < 1.0 {
+                1.0
+            } else {
+                (2.0 - bars).max(0.0)
+            };
+            s as f32
+        } else {
+            0.0
+        };
+        let flick = (t * 15.0).floor() as f32;
+        let uniform = CityUniform {
+            view_proj: vp,
+            cam: [eye[0], eye[1], eye[2], (h / 720.0).clamp(0.8, 2.4)],
+            scan: [sc.origin[0], sc.origin[2], radius, band],
+            reveal: [reveal, 28.0, t as f32, flick],
+            ping,
+            look: [1.0, kick, thermal, 140.0],
+            art: [art, sc.origin[0], sc.origin[2], 34.0],
+            col_line: [0.0; 4],
+            col_scan: [0.0; 4],
+            res: [w, h, (h / 720.0).clamp(0.8, 2.4) * 1.6, u],
+        };
+        let target_px = project(&vp, [sc.origin[0], sc.origin[1] * 0.5, sc.origin[2]], w, h).filter(|p| p[0] > 0.0 && p[1] > 0.0 && p[0] < w && p[1] < h);
+        let bi = self.beat_times.partition_point(|&b| b <= t);
+        let bpb = self.beats_per_bar.max(1) as usize;
+        let bar_beat = if bi == 0 { (0, 0) } else { ((bi - 1) / bpb + 1, (bi - 1) % bpb + 1) };
+        CityFrame {
+            uniform,
+            shot: shot.kind,
+            cam_pos: eye,
+            target_px,
+            target_id: geo.landmarks.iter().position(|l| l.id == sc.landmark).unwrap_or(0) as u32,
+            target_height: sc.origin[1],
+            scan_progress: u,
+            scan_index: si,
+            section_label: sc.label.clone(),
+            section_kind: sc.kind,
+            bar_beat,
+        }
+    }
+
+    /// カットの時刻 (テスト用)
+    #[cfg(test)]
+    pub fn cut_times(&self) -> Vec<f64> {
+        self.shots.iter().map(|s| s.start).collect()
+    }
+
+    #[cfg(test)]
+    pub fn shot_kinds(&self) -> Vec<ShotKind> {
+        self.shots.iter().map(|s| s.kind).collect()
+    }
+}
+
+// ───────────────────────── HUD ─────────────────────────
+
+/// HUD に出す値 (曲の実際の値)。
+pub struct HudInput<'a> {
+    pub score: &'a VisualScore,
+    pub t: f64,
+    pub title: &'a str,
+    /// 今の音量 (0..1)
+    pub level: f32,
+    /// 画面左の余白 (Stage のナビゲーションが出ている間は右へずらす)
+    pub left: f32,
+    /// 左上が空いているか (解析 HUD を出していないとき)
+    pub top_left_free: bool,
+    /// 見せる量 (0..1)
+    pub alpha: f32,
+}
+
+fn kind_label(k: SectionKind) -> &'static str {
+    match k {
+        SectionKind::Intro => "INTRO",
+        SectionKind::Verse => "VERSE",
+        SectionKind::Build => "BUILD",
+        SectionKind::Climax => "CLIMAX",
+        SectionKind::Chorus => "CHORUS",
+        SectionKind::Bridge => "BRIDGE",
+        SectionKind::Break => "BREAK",
+        SectionKind::Outro => "OUTRO",
+    }
+}
+
+/// スキャン都市の HUD (文字と枠)。値はすべて曲の解析結果と再生位置から。
+pub fn hud(f: &CityFrame, inp: &HudInput, size: (f32, f32)) -> (Vec<crate::render::text::HudLabel>, Vec<crate::render::UiRect>) {
+    use crate::render::UiRect;
+    use crate::render::text::HudLabel;
+    let (w, h) = size;
+    let k = (h / 1080.0).clamp(0.7, 2.2);
+    let a = (inp.alpha.clamp(0.0, 1.0) * 255.0) as u8;
+    let fa = |x: f32| (x * a as f32) as u8;
+    let white = [222u8, 236, 246, fa(0.85)];
+    let dim = [170u8, 190, 205, fa(0.6)];
+    let accent = [255u8, 138, 58, fa(0.95)];
+    let m = 30.0 * k;
+    let left = inp.left.max(m);
+    let mut labels = Vec::new();
+    let mut lab = |text: String, x: f32, y: f32, size: f32, color: [u8; 4], right: bool| labels.push(HudLabel { text, x, y, size, color, right });
+    let music = &inp.score.music;
+    let t = inp.t.max(0.0);
+
+    // 左上: 区間と目標
+    if inp.top_left_free {
+        lab(format!("SCAN // {} {}", kind_label(f.section_kind), f.section_label), left, m, 17.0 * k, accent, false);
+        lab(
+            format!("SEC-{:02}   TGT-{:02}   PASS {:03}%", f.scan_index + 1, f.target_id + 1, (f.scan_progress * 100.0).round() as u32),
+            left,
+            m + 24.0 * k,
+            12.5 * k,
+            white,
+            false,
+        );
+    }
+    // 右上: 経過時間・テンポ・小節
+    let cs = ((t * 100.0) as u64) % 100;
+    lab(format!("{:02}:{:02}.{:02}", (t as u64) / 60, (t as u64) % 60, cs), w - m, m - 4.0 * k, 28.0 * k, white, true);
+    let bpm = if music.bpm > 0.0 { format!("{:.1} BPM", music.bpm) } else { "-- BPM".into() };
+    lab(format!("{bpm}  ·  {}", music.key.name()), w - m, m + 32.0 * k, 12.5 * k, dim, true);
+    lab(format!("BAR {:03}.{}", f.bar_beat.0, f.bar_beat.1), w - m, m + 50.0 * k, 12.5 * k, accent, true);
+
+    // 左下: 解析値
+    let chord = inp.score.chord_at(t).map(|(_, c)| c.name()).unwrap_or_else(|| "--".into());
+    let n = (inp.level.clamp(0.0, 1.0) * 10.0).round() as usize;
+    let meter = format!("{}{}", "▮".repeat(n), "▯".repeat(10 - n));
+    let rows = [
+        format!("KEY    {}", music.key.name()),
+        format!("CHORD  {chord}"),
+        format!("LEVEL  {meter}"),
+        format!("SHOT   {}", f.shot.hud_label()),
+        format!("ALT    {:05.1} M", (f.cam_pos[1] * 10.0).max(0.0)),
+    ];
+    let lh = 17.0 * k;
+    let base = h - m - lh * rows.len() as f32;
+    for (i, r) in rows.into_iter().enumerate() {
+        lab(r, left, base + lh * i as f32, 12.0 * k, if i == 3 { accent } else { white }, false);
+    }
+
+    // 右下: 曲名と進み
+    let dur = music.duration.max(1.0);
+    let title: String = inp.title.chars().take(36).collect::<String>().to_uppercase();
+    lab(format!("SRC  {title}"), w - m, h - m - 30.0 * k, 12.0 * k, dim, true);
+    lab(format!("{} / {}", mmss(t), mmss(dur)), w - m, h - m - 13.0 * k, 12.0 * k, white, true);
+
+    let mut rects = Vec::new();
+    let clip = [0.0, 0.0, w, h];
+    let rgba = |c: [u8; 4]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0];
+    // 画面の四隅の枠
+    let fm = 16.0 * k;
+    rects.push(UiRect {
+        rect: [fm, fm, w - 2.0 * fm, h - 2.0 * fm],
+        clip,
+        fill: [0.0; 4],
+        border: rgba([200, 220, 235, fa(0.35)]),
+        params: [0.0, 1.2 * k, -1.0, 0.0],
+    });
+    // 進みのバー
+    let bw = 220.0 * k;
+    let (bx, by) = (w - m - bw, h - m + 6.0 * k);
+    rects.push(UiRect { rect: [bx, by, bw, 2.0 * k], clip, fill: rgba([200, 220, 235, fa(0.25)]), border: [0.0; 4], params: [0.0; 4] });
+    rects.push(UiRect { rect: [bx, by, bw * (t / dur).clamp(0.0, 1.0) as f32, 2.0 * k], clip, fill: rgba(accent), border: [0.0; 4], params: [0.0; 4] });
+    // 目標の照準
+    if let Some(p) = f.target_px {
+        let s = 64.0 * k;
+        rects.push(UiRect { rect: [p[0] - s * 0.5, p[1] - s * 0.5, s, s], clip, fill: [0.0; 4], border: rgba(accent), params: [0.0, 1.5 * k, -1.0, 0.0] });
+        labels.push(HudLabel {
+            text: format!("TGT-{:02}  H {:.0}M", f.target_id + 1, f.target_height * 10.0),
+            x: p[0] + s * 0.5 + 8.0 * k,
+            y: p[1] - s * 0.5,
+            size: 11.5 * k,
+            color: accent,
+            right: false,
+        });
+    }
+    (labels, rects)
+}
+
+fn mmss(t: f64) -> String {
+    let s = t.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_seed_same_city() {
+        let a = CityGeometry::generate(42);
+        let b = CityGeometry::generate(42);
+        assert_eq!(a.segs.len(), b.segs.len());
+        assert_eq!(a.points.len(), b.points.len());
+        let c = CityGeometry::generate(43);
+        assert_ne!(a.segs.len() + a.points.len(), c.segs.len() + c.points.len());
+    }
+
+    #[test]
+    fn city_fits_budget() {
+        for s in [1u32, 7, 1234, 99999] {
+            let g = CityGeometry::generate(s);
+            assert!(g.segs.len() > 5_000 && g.segs.len() < 120_000, "segs {}", g.segs.len());
+            assert!(g.points.len() <= MAX_POINTS + AGENTS);
+            assert!(!g.landmarks.is_empty());
+            assert!(g.faces.len().is_multiple_of(3));
+        }
+    }
+
+    #[test]
+    fn projection_puts_target_in_view() {
+        let vp = mat_mul(&perspective(1.0, 16.0 / 9.0, 0.25, 600.0), &look_at([0.0, 50.0, 50.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+        let p = project(&vp, [0.0, 0.0, 0.0], 1280.0, 720.0).unwrap();
+        assert!((p[0] - 640.0).abs() < 1.0 && (p[1] - 360.0).abs() < 1.0, "{p:?}");
+        assert!(project(&vp, [0.0, 50.0, 120.0], 1280.0, 720.0).is_none());
+    }
+}

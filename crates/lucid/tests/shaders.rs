@@ -56,3 +56,8 @@ fn ring_shader_is_valid() {
 fn foreground_shader_is_valid() {
     validate("foreground.wgsl", include_str!("../src/shaders/foreground.wgsl"));
 }
+
+#[test]
+fn city_shader_is_valid() {
+    validate("city.wgsl", include_str!("../src/shaders/city.wgsl"));
+}

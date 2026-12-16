@@ -1051,6 +1051,7 @@ impl Gui {
                 }
             });
         }
+        toggle_row(ui, pal, tr("スキャン都市の計器表示 (時刻・テンポ・目標など)"), vc.scan_hud, UiAction::ToggleScanHud, out);
         setting_row(ui, pal, tr("カラーテーマ"), |ui| {
             for t in [Theme::Original, Theme::Cyberpunk, Theme::NeonTokyo, Theme::Matrix] {
                 if ui.selectable_label(input.theme == t, t.label()).clicked() {

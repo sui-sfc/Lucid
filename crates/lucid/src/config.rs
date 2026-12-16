@@ -107,6 +107,8 @@ pub struct VisualConfig {
     pub foreground: String,
     /// 背景の円形リング: "auto" | "off" | "spectrum" | "twin" | "wave" | "dots" | "corona" | "geometric"
     pub ring: String,
+    /// スキャン都市の計器表示 (時刻・テンポ・目標の照準など。映像の一部として描く)
+    pub scan_hud: bool,
 }
 
 impl VisualConfig {
@@ -163,6 +165,7 @@ impl Default for VisualConfig {
             motion: "balanced".into(),
             lyric_kinetic: true,
             show_hud: true,
+            scan_hud: true,
             show_lyrics: true,
             ui_theme: "standard".into(),
             scene_layer: true,

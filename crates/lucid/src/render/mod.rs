@@ -9,6 +9,7 @@
 //! 3. ポストプロセス合成 (sRGB): 色収差・グリッチ・2 段階ブルーム・スキャンライン・ACES トーンマップ
 //! 4. 歌詞とテレメトリ HUD (glyphon): トーンマップ後にくっきり重ねる
 
+mod city_pass;
 pub mod text;
 
 use crate::visual::{Globals, Particle, SceneUniform, VisualState};
@@ -106,6 +107,8 @@ struct CoreRenderer {
     pub text: TextLayer,
     /// 操作画面 (egui) の描画
     gui: egui_wgpu::Renderer,
+    /// スキャン都市の 3D 線画
+    city: city_pass::CityPass,
 }
 
 impl CoreRenderer {
@@ -379,6 +382,7 @@ impl CoreRenderer {
         );
         let text = TextLayer::new(&device, &queue, format);
         let gui = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        let city = city_pass::CityPass::new(&device, &queue, width, height);
         Self {
             device,
             queue,
@@ -419,6 +423,7 @@ impl CoreRenderer {
             targets,
             text,
             gui,
+            city,
         }
     }
 
@@ -491,6 +496,12 @@ impl CoreRenderer {
             self.width,
             self.height,
         );
+        self.city.resize(&self.device, self.width, self.height);
+    }
+
+    /// スキャン都市に投影するアルバムアート (RGBA, 幅, 高さ)。
+    fn set_city_art(&mut self, art: Option<(&[u8], u32, u32)>) {
+        self.city.set_art(&self.device, &self.queue, art);
     }
 
     fn encode_frame(&mut self, enc: &mut wgpu::CommandEncoder, target_view: &wgpu::TextureView, vs: &VisualState, wire: &[Seg], ui: &[UiRect], frame_text: &TextFrame) {
@@ -567,14 +578,38 @@ impl CoreRenderer {
                 pass.set_pipeline(&self.composite_pipeline);
                 pass.set_bind_group(0, &self.targets.composite_bg, &[]);
                 pass.draw(0..3, 0..1);
-                pass.set_bind_group(0, &self.globals_bg, &[]);
             }
+        }
+
+        // 1b. スキャン都市 (3D 線画。深度を使うので別パス)
+        if let (Some(cf), Some(geo)) = (&vs.city, &vs.city_geo) {
+            self.city.encode(&self.device, &self.queue, enc, &self.targets.scene_view, geo, &cf.uniform);
+        }
+
+        // 1c. リング・粒子・ワイヤー・前景
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr_overlay"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.scene_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(1, &self.scene_u_bg, &[]);
             if vs.ring_active() {
                 pass.set_bind_group(1, &self.scene_u_bg, &[]);
                 pass.set_pipeline(&self.ring_pipeline);
                 pass.draw(0..3, 0..1);
             }
-            if !vs.particles.is_empty() {
+            // スキャン都市が主役のときは汎用の粒子を出さない (街の点群と混ざって散らかるため)
+            if !vs.particles.is_empty() && vs.city_weight() < 0.5 {
                 pass.set_pipeline(&self.particle_pipeline);
                 pass.set_vertex_buffer(0, self.inst_buf.slice(..));
                 pass.draw(0..6, 0..vs.particles.len() as u32);
@@ -732,6 +767,11 @@ impl Renderer {
     /// Scene Layer の内部解像度 (Settings の Scene Resolution Scale)。
     pub fn set_scene_scale(&mut self, scale: f32) {
         self.core.set_scene_scale(scale);
+    }
+
+    /// スキャン都市に投影するアルバムアート (RGBA, 幅, 高さ)。None で消す
+    pub fn set_city_art(&mut self, art: Option<(&[u8], u32, u32)>) {
+        self.core.set_city_art(art);
     }
 
     /// 垂直同期を切り替える。
@@ -1118,6 +1158,7 @@ mod preview_tests {
                 time: g.res_time[2],
                 main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
                 accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+                labels: Vec::new(),
             };
 
             let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -1465,6 +1506,7 @@ mod preview_tests {
                 time: g.res_time[2],
                 main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
                 accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+                labels: Vec::new(),
             };
 
             let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -1739,6 +1781,7 @@ mod preview_tests {
                 time: g.res_time[2],
                 main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
                 accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+                labels: Vec::new(),
             };
 
             let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -1918,6 +1961,7 @@ mod scene_preview_tests {
                 time: g.res_time[2],
                 main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
                 accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+                labels: Vec::new(),
             };
             let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             let mode = match vs.foreground {
@@ -1957,4 +2001,172 @@ mod scene_preview_tests {
             eprintln!("Wrote {path} (scene uniform: {:?})", vs.scene.ids);
         }
     }
+
+    /// スキャン都市を、曲の何か所かで実描画して書き出す (カメラのカット・走査・HUD の確認用)。
+    /// `LUCID_PREVIEW_DIR=/path cargo test -p lucid render_scan_city_previews -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn render_scan_city_previews() {
+        let out_dir = std::env::var("LUCID_PREVIEW_DIR").unwrap_or_else(|_| "/tmp/lucid_scan_previews".into());
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let (w, h) = (1280u32, 720u32);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            ..Default::default()
+        }))
+        .expect("Vulkan / GPU アダプタが見つかりません");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let mut core = CoreRenderer::new(device, queue, format, w, h);
+        // 投影の確認用に、斜めの縞のアルバムアート
+        let art: Vec<u8> = (0..64 * 64)
+            .flat_map(|i| {
+                let (x, y) = (i % 64, i / 64);
+                if ((x + y) / 8) % 2 == 0 { [240u8, 90, 160, 255] } else { [40u8, 200, 230, 255] }
+            })
+            .collect();
+        core.set_city_art(Some((&art, 64, 64)));
+        let out_tex = core.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scan_preview_out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
+        let readback = core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        // 128 BPM の打ち込み風: 前半は静か、後半でキックとベースが入る
+        let sr = 22050u32;
+        let dur_s = 48.0f32;
+        let beat = 60.0 / 128.0;
+        let mut samples = Vec::with_capacity((sr as f32 * dur_s) as usize);
+        for i in 0..(sr as f32 * dur_s) as usize {
+            let t = i as f32 / sr as f32;
+            let bar = (t / (beat * 4.0)) as usize % 4;
+            let root: f32 = [110.0, 87.31, 98.0, 82.41][bar];
+            let loud = if t > 24.0 {
+                1.0
+            } else if t > 12.0 {
+                0.55
+            } else {
+                0.25
+            };
+            let bt = t % beat;
+            let kick = if t > 12.0 { 0.7 * (-bt * 28.0).exp() * (std::f32::consts::TAU * 55.0 * bt).sin() } else { 0.0 };
+            let hat = if t > 24.0 { 0.08 * (-((t + beat * 0.5) % beat) * 60.0).exp() * ((i as f32 * 12.9898).sin() * 43758.5).fract() } else { 0.0 };
+            let pad: f32 = [1.0f32, 1.19, 1.5].iter().map(|k| (std::f32::consts::TAU * root * 2.0 * k * t).sin()).sum::<f32>() * 0.12;
+            let bass = if t > 24.0 { 0.25 * (std::f32::consts::TAU * root * t).sin().signum() * 0.5 } else { 0.0 };
+            samples.push((pad * loud + kick + hat + bass) * 0.8);
+        }
+        let audio = DecodedAudio {
+            sample_rate: sr,
+            channels: 1,
+            samples,
+            meta: TrackMeta { title: Some("Night Survey".into()), artist: None, album: None, track: None, disc: None },
+        };
+        let features = analysis::analyze(&audio, |_| {});
+        let score = director::direct(&audio.meta, features, None);
+        eprintln!("sections: {:?}", score.music.sections.iter().map(|s| (s.start, s.kind)).collect::<Vec<_>>());
+        {
+            let geo = crate::city::CityGeometry::generate(7);
+            let plan = crate::city::CityPlan::new(&score, &geo);
+            let cuts: Vec<String> = plan.cut_times().iter().zip(plan.shot_kinds()).map(|(t, k)| format!("{t:.2}:{k:?}")).collect();
+            eprintln!("cuts: {}", cuts.join(" "));
+            // カットは小節頭 (最初のカットは曲の頭) にそろう
+            let downbeats: Vec<f64> = score.music.beats.iter().filter(|b| b.downbeat).map(|b| b.t).collect();
+            for t in plan.cut_times().iter().skip(1) {
+                assert!(
+                    downbeats.iter().any(|d| (d - t).abs() < 1e-6) || score.music.sections.iter().any(|s| (s.start - t).abs() < 1e-6),
+                    "cut {t} is not on a downbeat"
+                );
+            }
+        }
+
+        let times: Vec<f64> = std::env::var("LUCID_SCAN_TIMES")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![1.0, 2.5, 6.0, 13.0, 19.0, 25.5, 30.0, 37.0, 44.0]);
+        for (n, &target_t) in times.iter().enumerate() {
+            let mut vs = VisualState::new();
+            vs.set_mode(VisualMode::CyberWire);
+            vs.set_theme(Theme::Original);
+            vs.set_fx_level(FxLevel::Normal);
+            vs.reset_for(&score);
+            vs.scene_settings.fixed = Some(SceneId::ScanCity);
+            vs.scene_settings.foreground = crate::visual::Choice::Off;
+            vs.scene_settings.ring = crate::visual::Choice::Off;
+            vs.city_art = true;
+            let spec = [0.35f32; 64];
+            for step in 0..240 {
+                let t = (target_t - 4.0 + step as f64 / 60.0).max(0.0);
+                vs.update(Some(&score), t, 1.0 / 60.0, (w as f32, h as f32), true, &spec);
+            }
+            let g = vs.globals;
+            let cf = vs.city.as_ref().expect("スキャン都市が描かれていない");
+            let inp =
+                crate::city::HudInput { score: &score, t: target_t, title: "Night Survey", level: g.energy[0], left: 26.0, top_left_free: true, alpha: 1.0 };
+            let (labels, rects) = crate::city::hud(cf, &inp, (w as f32, h as f32));
+            eprintln!("t={target_t:5.1} shot={:?} scan#{} progress={:.2} cam={:?}", cf.shot, cf.scan_index, cf.scan_progress, cf.cam_pos);
+            let tf = TextFrame {
+                lyric: None,
+                next_line: None,
+                hud: None,
+                center: None,
+                hud_top: 0.0,
+                hud_left: 0.0,
+                beat_pulse: g.beat[1],
+                beat_phase: g.beat[0],
+                time: g.res_time[2],
+                main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
+                accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+                labels,
+            };
+            let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            core.encode_frame(&mut enc, &out_view, &vs, &[], &rects, &tf);
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) },
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            core.queue.submit(Some(enc.finish()));
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = core.device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range().unwrap();
+            let mut ppm = Vec::with_capacity((w * h * 3 + 32) as usize);
+            ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+            for row in 0..h {
+                let start = (row * bytes_per_row) as usize;
+                for col in 0..w as usize {
+                    let px = start + col * 4;
+                    ppm.extend_from_slice(&data[px..px + 3]);
+                }
+            }
+            drop(data);
+            readback.unmap();
+            let path = format!("{out_dir}/scan_{n:02}.ppm");
+            std::fs::write(&path, ppm).unwrap();
+            eprintln!("Wrote {path}");
+        }
+    }
+
 }

@@ -4,7 +4,7 @@
 // 低解像度のターゲットに描いてからアップスケールして合成する (composite.wgsl)。
 // シーンの切り替えは 2 つのシーンを描いて混ぜる (クロスフェード)。
 //
-// 0 = rainy_city, 1 = deep_ocean, 2 = night_sky, 3 = forest, 4 = mountain, 5 = sunset, 6 = abstract_void
+// 0 = rainy_city, 1 = deep_ocean, 2 = night_sky, 3 = forest, 4 = mountain, 5 = sunset, 6 = scan_city, 7 = abstract_void
 
 struct Globals {
     res_time: vec4<f32>,
@@ -622,6 +622,18 @@ fn sunset(p0: vec2<f32>, env: vec4<f32>, seed: f32, t: f32, light: vec4<f32>) ->
     return col;
 }
 
+// ───────────────────────── 6: スキャン都市 ─────────────────────────
+// 街そのものは 3D 線画パス (city.wgsl) が描く。ここは夜の底の暗い背景だけ
+
+fn scan_backdrop(p: vec2<f32>, env: vec4<f32>, seed: f32, t: f32) -> vec3<f32> {
+    let r = length(p * vec2<f32>(0.6, 1.0));
+    var col = vec3<f32>(0.012, 0.016, 0.026) * (1.2 - 0.5 * r);
+    // ごく弱いノイズの揺らぎ (受信中のモニタのような)
+    let n = noise(vec2<f32>(p.x * 3.0 + seed * 10.0, p.y * 3.0 - t * 0.05));
+    col = col + vec3<f32>(0.01, 0.014, 0.022) * n * (0.5 + env.y);
+    return max(col, vec3<f32>(0.0));
+}
+
 fn render_scene(id: f32, p: vec2<f32>, env: vec4<f32>, seed: f32, t: f32, light: vec4<f32>) -> vec3<f32> {
     if (id < 0.5) {
         return rainy_city(p, env, seed, t);
@@ -635,6 +647,8 @@ fn render_scene(id: f32, p: vec2<f32>, env: vec4<f32>, seed: f32, t: f32, light:
         return mountain(p, env, seed, t, light);
     } else if (id < 5.5) {
         return sunset(p, env, seed, t, light);
+    } else if (id < 6.5) {
+        return scan_backdrop(p, env, seed, t);
     }
     // abstract_void: 情景なし (抽象レイヤーだけが残る)
     return vec3<f32>(0.0);

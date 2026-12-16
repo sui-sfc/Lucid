@@ -10,6 +10,9 @@ use lucid_core::lyrics::lexicon::Motif;
 use lucid_core::score::{CueKind, OnsetKind, index_at};
 use lucid_core::semantics::{self, ForegroundStyle, RingStyle, SceneEnv, SceneId};
 use lucid_core::spectrum::BANDS;
+use std::sync::Arc;
+
+use crate::city::{CityFrame, CityGeometry, CityPlan};
 
 /// 描画モード (V キーで切替)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -343,6 +346,14 @@ fn scene_look(scene: SceneId, seed: f32, env: SceneEnv, aspect: f32) -> SceneLoo
             fog_amount: 0.22 * env.fog,
             fog_height: -0.3,
         },
+        SceneId::ScanCity => SceneLook {
+            light: [0.0, 0.0, 0.0, 0.0],
+            rays: 0.0,
+            grade: [-0.25, 0.9, 1.08, 0.0],
+            fog: [0.02, 0.025, 0.035],
+            fog_amount: 0.0,
+            fog_height: -1.0,
+        },
         SceneId::AbstractVoid => SceneLook {
             light: [0.0, 0.0, 0.0, 0.0],
             rays: 0.0,
@@ -460,6 +471,13 @@ pub struct VisualState {
     pre_break: f32,
     /// いま描いている前景の型 (None = 前景なし)
     pub foreground: Option<ForegroundStyle>,
+    /// スキャン都市の街 (曲の種から作る。描画側は seed が変わったら載せ直す)
+    pub city_geo: Option<Arc<CityGeometry>>,
+    city_plan: Option<CityPlan>,
+    /// スキャン都市のこのフレームの見え方 (見えていなければ None)
+    pub city: Option<CityFrame>,
+    /// アルバムアートを投影できるか (描画側に画像があるとき main が立てる)
+    pub city_art: bool,
 }
 
 impl VisualState {
@@ -498,6 +516,10 @@ impl VisualState {
             current_scene: None,
             pre_break: 0.0,
             foreground: Some(ForegroundStyle::Wire),
+            city_geo: None,
+            city_plan: None,
+            city: None,
+            city_art: false,
         }
     }
 
@@ -560,6 +582,52 @@ impl VisualState {
             }
         }
         self.update_history(score, t);
+    }
+
+    /// スキャン都市の見せる量 (情景の混ぜ具合 × 強さ)。
+    pub fn city_weight(&self) -> f32 {
+        let scan = SceneId::ScanCity.shader_id();
+        let [a, b, k, _] = self.scene.ids;
+        let w = if (a - scan).abs() < 0.5 { 1.0 - k } else { 0.0 } + if (b - scan).abs() < 0.5 { k } else { 0.0 };
+        w * self.scene.misc[1].min(1.0)
+    }
+
+    /// スキャン都市の街・カメラ・走査を更新する (Visual Score の再生位置だけから決まる)。
+    fn update_city(&mut self, score: Option<&VisualScore>, t: f64, size: (f32, f32)) {
+        let weight = self.city_weight();
+        let Some(score) = score.filter(|_| weight > 0.002) else {
+            self.city = None;
+            return;
+        };
+        // 街の種: スキャン都市の情景の種 (固定表示のときは曲の最初の情景の種)
+        let seed = score
+            .direction
+            .scenes
+            .iter()
+            .find(|e| e.scene == SceneId::ScanCity)
+            .or(score.direction.scenes.first())
+            .map_or(0x5EED, |e| e.seed);
+        if self.city_geo.as_ref().is_none_or(|g| g.seed != seed) {
+            self.city_geo = Some(Arc::new(CityGeometry::generate(seed)));
+            self.city_plan = None;
+        }
+        let Some(geo) = self.city_geo.clone() else { return };
+        if self.city_plan.as_ref().is_none_or(|p| p.seed != seed) {
+            self.city_plan = Some(CityPlan::new(score, &geo));
+        }
+        let Some(plan) = &self.city_plan else { return };
+        let scan = SceneId::ScanCity.shader_id();
+        let env = if (self.scene.ids[0] - scan).abs() < 0.5 { self.scene.env_a } else { self.scene.env_b };
+        let mut f = plan.frame(&geo, t, size, self.scene_settings.camera_movement, env[2], self.kick_pulse, self.city_art);
+        let g = &self.globals;
+        // 線は青みの白にテーマの色を少し、走査光は暖色 (橙) にテーマのアクセントを少し
+        let mix3 = |a: [f32; 3], b: [f32; 4], k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+        let line = mix3([0.62, 0.74, 0.86], g.col_main, 0.22);
+        let accent = mix3([1.0, 0.42, 0.1], g.col_accent, 0.18);
+        f.uniform.col_line = [line[0], line[1], line[2], 0.55 + 0.45 * env[2]];
+        f.uniform.col_scan = [accent[0], accent[1], accent[2], 1.0 + 0.6 * g.energy[0]];
+        f.uniform.look[0] = weight;
+        self.city = Some(f);
     }
 
     /// 年輪・波紋・墨流しに渡す、音量の履歴と直近の強拍 (Visual Score から引くのでシークしても崩れない)。
@@ -713,7 +781,11 @@ impl VisualState {
     pub fn reset_for(&mut self, score: &VisualScore) {
         let (mode, theme, fx_level, wire_target, scene_settings) = (self.mode, self.theme, self.fx_level, self.wire_target, self.scene_settings);
         let (bloom_scale, wire_user, foreground) = (self.bloom_scale, self.wire_user, self.foreground);
+        let (city_geo, city_art) = (self.city_geo.take(), self.city_art);
         *self = Self::new();
+        // 街は種が同じなら作り直さない (演出の計画は曲ごとに作り直す)
+        self.city_geo = city_geo;
+        self.city_art = city_art;
         self.scene_settings = scene_settings;
         self.bloom_scale = bloom_scale;
         self.wire_user = wire_user;
@@ -780,6 +852,7 @@ impl VisualState {
             }
             self.update_scene(None, t, dt, aspect, 0.0, playing);
             self.update_layers(None, t);
+            self.update_city(None, t, size);
             self.globals.extra[3] = self.scene.ids[3];
             self.step_particles(dt, aspect);
             return;
@@ -943,6 +1016,7 @@ impl VisualState {
 
         self.update_scene(Some(score), t, dt, aspect, build, playing);
         self.update_layers(Some(score), t);
+        self.update_city(Some(score), t, size);
         // 抽象背景に情景の出現度を伝える (具体物と重なる要素を引っ込める)
         self.globals.extra[3] = self.scene.ids[3];
 
