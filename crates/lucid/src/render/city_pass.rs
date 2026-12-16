@@ -141,12 +141,12 @@ impl CityPass {
         let face_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<CityVert>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
         };
         let seg_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<CitySeg>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
         };
         let point_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<CityPoint>() as u64,

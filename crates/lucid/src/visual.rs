@@ -648,6 +648,13 @@ impl VisualState {
         f.uniform.col_line = [line[0], line[1], line[2], 0.55 + 0.45 * env[2]];
         f.uniform.col_scan = [accent[0], accent[1], accent[2], 1.0 + 0.6 * g.energy[0]];
         f.uniform.look[0] = weight;
+        // スペアナ: 64 帯域を 16 にまとめる (低い音 → 高い音)
+        let sp: Vec<f32> = g.spectrum.iter().flatten().copied().collect();
+        let per = (sp.len() / crate::city::SPEC_BANDS).max(1);
+        for b in 0..crate::city::SPEC_BANDS {
+            let v = sp.iter().skip(b * per).take(per).fold(0.0f32, |a, &x| a.max(x));
+            f.uniform.spec[b / 4][b % 4] = v;
+        }
         self.city = Some(f);
     }
 

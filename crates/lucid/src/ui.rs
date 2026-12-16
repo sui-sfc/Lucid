@@ -131,6 +131,7 @@ pub enum UiAction {
     SetAiProvider(String),
     SetFpsLimit(u32),
     ToggleVsync,
+    ToggleShowFps,
     SetBloom(f32),
     /// 歌詞のワイヤーフレームのオン・オフ
     ToggleWire,

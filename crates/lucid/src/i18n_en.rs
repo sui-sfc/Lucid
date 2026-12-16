@@ -342,6 +342,7 @@ pub static EN: &[(&str, &str)] = &[
     ("雨の都市", "Rainy City"),
     ("スキャン都市", "Scan City"),
     ("スキャン都市の計器表示 (時刻・テンポなど)", "Scan City readouts (time, tempo…)"),
+    ("FPS を表示 (F3)", "Show FPS (F3)"),
     ("スキャン都市の計器表示: オン", "Scan City readouts: on"),
     ("スキャン都市の計器表示: オフ", "Scan City readouts: off"),
     ("深海", "Deep Ocean"),

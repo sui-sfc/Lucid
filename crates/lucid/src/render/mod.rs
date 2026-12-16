@@ -1456,6 +1456,7 @@ mod preview_tests {
                     },
                     default_view: ViewMode::Home,
                     toast: None,
+                    fps: None,
                 };
                 for _ in 0..3 {
                     let raw = egui::RawInput {
@@ -2116,7 +2117,7 @@ mod scene_preview_tests {
             let inp =
                 crate::city::HudInput { score: &score, t: target_t, title: "Night Survey", level: g.energy[0], left: 26.0, top_left_free: true, alpha: 1.0 };
             let (labels, rects) = crate::city::hud(cf, &inp, (w as f32, h as f32));
-            eprintln!("t={target_t:5.1} shot={:?} scan#{} progress={:.2} cam={:?}", cf.shot, cf.scan_index, cf.scan_progress, cf.cam_pos);
+            eprintln!("t={target_t:5.1} shot={:?} {:?}/{:?} scan#{} progress={:.2} cam={:?}", cf.shot, cf.render, cf.shape, cf.scan_index, cf.scan_progress, cf.cam_pos);
             let tf = TextFrame {
                 lyric: None,
                 next_line: None,

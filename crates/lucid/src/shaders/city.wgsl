@@ -27,6 +27,12 @@ struct CityU {
     res: vec4<f32>,
     // 走査の形 (0 同心円 / 1 光の壁 / 2 昇る水平面), 描き方 (0 線画 / 1 透視 / 2 点群 / 3 等高線), 壁の向き (rad), 山場の派手さ
     style: vec4<f32>,
+    // ひとつ前の光 (伸びきるまで残す): 起点 x, z, 半径, 帯の幅
+    scan2: vec4<f32>,
+    // ひとつ前の光の向き, 有効 (0/1), 1 秒あたりの拍数, 光の余韻の長さ
+    scan2b: vec4<f32>,
+    // スペアナの帯域ごとの強さ (16 帯域)
+    spec: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> c: CityU;
@@ -45,16 +51,54 @@ fn hash1(x: f32) -> f32 {
     return fract(sin(x * 127.1 + 311.7) * 43758.5453);
 }
 
-fn scan_dist(p: vec3<f32>) -> f32 {
+fn dist_from(p: vec3<f32>, o: vec2<f32>, heading: f32) -> f32 {
     if (c.style.x > 1.5) {
         // 地面から昇る水平面 (少しだけ起点から波打たせる)
-        return max(p.y, 0.0) * 4.0 + length(p.xz - c.scan.xy) * 0.06;
+        return max(p.y, 0.0) * 4.0 + length(p.xz - o) * 0.06;
     } else if (c.style.x > 0.5) {
         // 街を横切る光の壁 (上ほど少し遅れて、斜めの壁に)
-        let dir = vec2<f32>(cos(c.style.z), sin(c.style.z));
-        return dot(p.xz - c.scan.xy, dir) + 80.0 + 0.8 * max(p.y, 0.0);
+        let dir = vec2<f32>(cos(heading), sin(heading));
+        return dot(p.xz - o, dir) + 80.0 + 0.8 * max(p.y, 0.0);
     }
-    return length(p.xz - c.scan.xy) + HEIGHT_W * max(p.y, 0.0);
+    return length(p.xz - o) + HEIGHT_W * max(p.y, 0.0);
+}
+
+fn scan_dist(p: vec3<f32>) -> f32 {
+    return dist_from(p, c.scan.xy, c.style.z);
+}
+
+// 今の光とひとつ前の光 (伸びきるまで残る) を合わせた明るさ
+fn scan_light_at(p: vec3<f32>) -> vec3<f32> {
+    var a = scan_light(scan_dist(p));
+    if (c.scan2b.y > 0.5) {
+        let x = c.scan2.z - dist_from(p, c.scan2.xy, c.scan2b.x);
+        let band = max(c.scan2.w, 0.5);
+        var f = exp(-(x * x) / (band * band));
+        if (x < 0.0) {
+            f = exp(-(x * x) / (band * band * 0.04));
+        }
+        let fresh = select(0.0, exp(-x / max(c.scan2b.w, 10.0)), x > 0.0);
+        a.x = max(a.x, f);
+        a.y = max(a.y, fresh);
+    }
+    return a;
+}
+
+fn spec_level(band: f32) -> f32 {
+    let i = u32(clamp(band, 0.0, 15.0));
+    let v = c.spec[i / 4u][i % 4u];
+    return clamp(pow(max(v, 0.0), 0.8) * 1.15, 0.0, 1.0);
+}
+
+// スペアナ: 建物が下から光で満ちる量 (x = 満ちた部分 0/1 のなめらかな値, y = 水位の縁の光)
+fn spec_fill(y: f32, top: f32, band: f32) -> vec2<f32> {
+    if (c.style.y < 3.5 || top <= 0.0) {
+        return vec2<f32>(0.0);
+    }
+    let lvl = spec_level(band) * top;
+    let inside = 1.0 - smoothstep(lvl - 0.15, lvl + 0.15, y);
+    let rim = exp(-abs(y - lvl) * 4.0) * step(0.02, spec_level(band));
+    return vec2<f32>(inside, rim);
 }
 
 // 等高線の縞 (描き方が等高線のときだけ 0..1)
@@ -62,7 +106,8 @@ fn contour(p: vec3<f32>) -> f32 {
     if (c.style.y < 2.5) {
         return 0.0;
     }
-    let f = fract(p.y * 0.5 - c.reveal.z * 0.35);
+    // 縞は 1 拍で 1 階ぶん昇る (BPM に合わせる)
+    let f = fract(p.y * 0.5 - c.reveal.z * 0.5 * max(c.scan2b.z, 0.5));
     return smoothstep(0.88, 0.97, f) * (1.0 - smoothstep(0.97, 1.0, f));
 }
 
@@ -81,7 +126,7 @@ fn scan_light(d: f32) -> vec3<f32> {
     } else {
         front = exp(-(x * x) / (band * band));
     }
-    let fresh = select(0.0, exp(-x / 45.0), x > 0.0);
+    let fresh = select(0.0, exp(-x / max(c.scan2b.w, 10.0)), x > 0.0);
     let old = select(1.0, 0.55, x < 0.0 && c.res.w < 0.999);
     return vec3<f32>(front, fresh, old);
 }
@@ -142,11 +187,13 @@ struct FaceOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) rnd: f32,
+    @location(2) bld: vec2<f32>,
 };
 
 @vertex
-fn vs_face(@location(0) p: vec4<f32>) -> FaceOut {
+fn vs_face(@location(0) p: vec4<f32>, @location(1) b: vec4<f32>) -> FaceOut {
     var o: FaceOut;
+    o.bld = b.xy;
     let w = tiled(p.xyz);
     o.pos = c.view_proj * vec4<f32>(w, 1.0);
     o.world = w;
@@ -165,10 +212,13 @@ fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
     if (rv < 0.01) {
         discard;
     }
-    let sl = scan_light(d);
+    let sl = scan_light_at(in.world);
     // ほぼ黒。走査の直後だけ面がうっすら光る
     var col = c.col_line.rgb * (0.006 + 0.03 * sl.y + (0.05 + 0.12 * c.style.w) * sl.x + 0.35 * contour(in.world) * sl.z + 0.02 * c.style.w) * fog(in.world);
     col = mix(col, heat(0.08 + 0.12 * in.rnd) * 0.08, c.look.z);
+    // スペアナ: 満ちた所の面をほのかに光らせる (下ほど明るい)
+    let sf = spec_fill(in.world.y, in.bld.x, in.bld.y);
+    col = col + c.col_scan.rgb * (sf.x * (0.05 + 0.05 * (1.0 - in.world.y / max(in.bld.x, 0.1))) + sf.y * 0.12) * fog(in.world);
     let a = art_at(in.world);
     col = mix(col, a.rgb * 0.22, a.w * 0.5);
     let k = c.look.x * rv * fog(in.world);
@@ -184,11 +234,13 @@ struct LineOut {
     @location(1) across: f32,
     @location(2) half_w: f32,
     @location(3) kind_layer: vec2<f32>,
+    @location(4) bld: vec2<f32>,
 };
 
 @vertex
-fn vs_line(@builtin(vertex_index) vid: u32, @location(0) a: vec4<f32>, @location(1) b: vec4<f32>) -> LineOut {
+fn vs_line(@builtin(vertex_index) vid: u32, @location(0) a: vec4<f32>, @location(1) b: vec4<f32>, @location(2) bi: vec4<f32>) -> LineOut {
     var o: LineOut;
+    o.bld = bi.xy;
     let kind = b.w;
     let layer = a.w;
     let pa = pull(tiled(a.xyz));
@@ -261,7 +313,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     if (rv < 0.01) {
         discard;
     }
-    let sl = scan_light(d);
+    let sl = scan_light_at(in.world);
     var base = 0.3;
     if (kind < 0.5) {
         base = 0.42;
@@ -288,6 +340,9 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     col = col + line_col * c.col_line.w * contour(in.world) * 1.6 * sl.z;
     // 山場: 音量とキックで線全体が明るく脈打つ
     col = col * (1.0 + 0.9 * c.style.w);
+    // スペアナ: その建物の帯域の強さまで線が光で満ち、水位の縁が白く光る
+    let sf = spec_fill(in.world.y, in.bld.x, in.bld.y);
+    col = col * (1.0 - 0.6 * step(3.5, c.style.y)) + c.col_scan.rgb * c.col_scan.w * sf.x * (0.9 + 1.4 * base) + vec3<f32>(1.0, 0.95, 0.85) * sf.y * 1.6 * base;
     // 前線: 橙の帯と白熱した芯
     let front = sl.x * (1.0 + 0.6 * c.look.y + 0.8 * c.style.w);
     col = col + c.col_scan.rgb * c.col_scan.w * front * (1.2 + 1.4 * base);

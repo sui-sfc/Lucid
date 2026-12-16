@@ -367,11 +367,13 @@ pub struct PerformanceConfig {
     pub gpu: String,
     /// 解析キャッシュの上限 (MB)。超えたら古いものから消す
     pub cache_mb: u32,
+    /// 画面の上に FPS と 1 フレームの時間を出す (確認用。F3 でも切り替え)
+    pub show_fps: bool,
 }
 
 impl Default for PerformanceConfig {
     fn default() -> Self {
-        Self { fps_limit: 0, vsync: true, bloom: 1.0, gpu: String::new(), cache_mb: 1024 }
+        Self { fps_limit: 0, vsync: true, bloom: 1.0, gpu: String::new(), cache_mb: 1024, show_fps: false }
     }
 }
 

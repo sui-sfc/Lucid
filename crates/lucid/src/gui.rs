@@ -106,6 +106,8 @@ pub struct GuiInput<'a> {
     pub layout: LibLayout,
     pub default_view: ViewMode,
     pub toast: Option<&'a str>,
+    /// FPS 表示 (FPS, 1 フレームの ms)。None なら出さない
+    pub fps: Option<(f32, f32)>,
 }
 
 pub struct GuiOutput {
@@ -393,6 +395,7 @@ impl Gui {
             if let Some(msg) = input.toast {
                 toast(ui, &pal, msg);
             }
+            fps_badge(ui, input.fps);
             return;
         }
         nav_panel(ui, input, &pal, out);
@@ -419,6 +422,7 @@ impl Gui {
         if let Some(msg) = input.toast {
             toast(ui, &pal, msg);
         }
+        fps_badge(ui, input.fps);
     }
 
     /// Stage の操作 UI の表示度合いを更新し、描くなら true。
@@ -1109,6 +1113,7 @@ impl Gui {
             }
         });
         toggle_row(ui, pal, tr("垂直同期 (画面のリフレッシュレートに合わせる。オフだとより多く描くがティアリングが出ることがある)"), input.perf.vsync, UiAction::ToggleVsync, out);
+        toggle_row(ui, pal, tr("FPS を表示 (F3)"), input.perf.show_fps, UiAction::ToggleShowFps, out);
         setting_row(ui, pal, tr("ブルーム (発光)"), |ui| {
             let mut b = input.perf.bloom;
             if ui.add(egui::Slider::new(&mut b, 0.0..=2.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
@@ -1715,6 +1720,19 @@ fn empty_library(ui: &mut egui::Ui, pal: &Pal, out: &mut Vec<UiAction>) {
             out.push(UiAction::PickFolder);
         }
     });
+}
+
+/// 画面上端の中央に FPS と 1 フレームの時間を小さく出す (確認用)
+fn fps_badge(ui: &mut egui::Ui, fps: Option<(f32, f32)>) {
+    let Some((f, ms)) = fps else { return };
+    egui::Area::new(egui::Id::unique("fps-badge")).anchor(Align2::CENTER_TOP, Vec2::new(0.0, 6.0)).interactable(false).order(egui::Order::Foreground).show(
+        ui.ctx(),
+        |ui| {
+            egui::Frame::NONE.fill(egui::Color32::from_black_alpha(160)).inner_margin(Margin::symmetric(8, 3)).corner_radius(4.0).show(ui, |ui| {
+                ui.label(RichText::new(format!("{f:5.1} FPS  {ms:5.2} ms")).monospace().size(12.0).color(egui::Color32::from_rgb(170, 255, 170)));
+            });
+        },
+    );
 }
 
 fn toast(ui: &mut egui::Ui, pal: &Pal, msg: &str) {

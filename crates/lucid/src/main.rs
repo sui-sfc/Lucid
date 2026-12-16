@@ -150,6 +150,8 @@ struct App {
     loading: bool,
     last_input: Instant,
     last_frame: Instant,
+    /// ならした 1 フレームの時間 (ms、FPS 表示用)
+    frame_ms: f32,
     rng_state: u64,
     /// Desktop モードに入る前のウィンドウの状態 (戻すときに使う)
     desktop_restore: Option<WindowRestore>,
@@ -1022,6 +1024,10 @@ impl App {
                 self.cfg.performance.fps_limit = n;
                 config::save_performance(&self.cfg.performance);
             }
+            UiAction::ToggleShowFps => {
+                self.cfg.performance.show_fps = !self.cfg.performance.show_fps;
+                config::save_performance(&self.cfg.performance);
+            }
             UiAction::ToggleVsync => {
                 self.cfg.performance.vsync = !self.cfg.performance.vsync;
                 if let Some(r) = self.renderer.as_mut() {
@@ -1218,6 +1224,7 @@ impl App {
                 }
             }
             Key::Named(NamedKey::Space) => self.handle_action(UiAction::TogglePlay),
+            Key::Named(NamedKey::F3) => self.handle_action(UiAction::ToggleShowFps),
             Key::Named(NamedKey::ArrowLeft) => {
                 if let Some(s) = &self.song {
                     s.source.seek(s.source.position() - 5.0);
@@ -1307,8 +1314,11 @@ impl App {
     fn frame(&mut self) {
         self.recover_gpu();
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        let raw_dt = (now - self.last_frame).as_secs_f32();
+        let dt = raw_dt.min(0.1);
         self.last_frame = now;
+        // FPS 表示用: 1 フレームの時間をならす
+        self.frame_ms = self.frame_ms + (raw_dt * 1000.0 - self.frame_ms) * 0.05;
 
         // スライダードラッグ中の音量保存は 250ms ごとにまとめて書き戻す
         if self.volume_dirty && !self.ui.mouse_down && self.last_volume_save.elapsed() > Duration::from_millis(250) {
@@ -1518,6 +1528,7 @@ impl App {
                     layout: self.layout,
                     default_view: self.default_view,
                     toast: self.ui.toast(),
+                    fps: self.cfg.performance.show_fps.then(|| (1000.0 / self.frame_ms.max(0.01), self.frame_ms)),
                 };
                 let out = g.run(&window, &input);
                 if let Some(r) = out.visual_rect {
@@ -2020,6 +2031,7 @@ fn main() -> anyhow::Result<()> {
         loading: false,
         last_input: Instant::now(),
         last_frame: Instant::now(),
+        frame_ms: 16.7,
         rng_state: seed,
         desktop_restore: None,
         display: None,
