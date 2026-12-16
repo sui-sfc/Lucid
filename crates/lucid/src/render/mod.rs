@@ -1,7 +1,8 @@
 //! GPU 描画 (wgpu)。Windows では DirectX 12 (なければ Vulkan) で動く。
 //!
 //! 1 フレームは次の HDR マルチパスで描く:
-//! 1. シーンパス (Rgba16Float HDR): 背景 → 粒子 (加算) → ワイヤー + サイバー HUD (加算)
+//! 0. Scene Layer (低解像度 HDR): 具体的な情景 (雨の都市・深海・星空…) を描く
+//! 1. シーンパス (Rgba16Float HDR): 抽象背景 → 情景の合成 → 粒子 (加算) → ワイヤー + サイバー HUD (加算)
 //! 2. 2 段階ピラミッドブルーム:
 //!    - Level 1 (1/2 解像度): 高輝度抽出 → 水平/垂直ぼかし (タイトなネオン芯)
 //!    - Level 2 (1/4 解像度): Level 1 からダウンサンプル → 広域水平/垂直ぼかし (シネマティックな大気ハロー)
@@ -10,7 +11,7 @@
 
 pub mod text;
 
-use crate::visual::{Globals, Particle, VisualState};
+use crate::visual::{Globals, Particle, SceneUniform, VisualState};
 use crate::wire::Seg;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -19,6 +20,8 @@ use text::{TextFrame, TextLayer};
 use winit::window::Window;
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Scene Layer の既定の内部解像度 (画面の 2/3)。設定で 0.25..1.0 に変えられる
+pub const DEFAULT_SCENE_SCALE: f32 = 0.67;
 
 /// GPU で描画するサイバーパンク面取り UI 矩形 1 個 (インスタンスデータ)。
 #[repr(C)]
@@ -44,6 +47,9 @@ struct BloomParams {
 
 struct PostTargets {
     scene_view: wgpu::TextureView,
+    /// Scene Layer の低解像度ターゲット
+    scene_low_view: wgpu::TextureView,
+    composite_bg: wgpu::BindGroup,
     bloom_a_view: wgpu::TextureView,
     bloom_b_view: wgpu::TextureView,
     bloom_qa_view: wgpu::TextureView,
@@ -66,6 +72,13 @@ struct CoreRenderer {
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     bg_pipeline: wgpu::RenderPipeline,
+    scene_buf: wgpu::Buffer,
+    scene_u_bg: wgpu::BindGroup,
+    scene_pipeline: wgpu::RenderPipeline,
+    composite_bgl: wgpu::BindGroupLayout,
+    composite_pipeline: wgpu::RenderPipeline,
+    /// Scene Layer の内部解像度 (画面に対する倍率)
+    scene_scale: f32,
     particle_pipeline: wgpu::RenderPipeline,
     inst_buf: wgpu::Buffer,
     inst_cap: usize,
@@ -127,6 +140,69 @@ impl CoreRenderer {
 
         let bg_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/background.wgsl"));
         let bg_pipeline = pipeline(&device, &scene_layout, &bg_module, "fs_main", HDR_FORMAT, &[], None, "background");
+
+        // ── Scene Layer: 情景シェーダー (group 0 = Globals, group 1 = SceneUniform) ──
+        let scene_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene_uniform"),
+            size: std::mem::size_of::<SceneUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let scene_u_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene_u"), entries: &[uniform_entry(0)] });
+        let scene_u_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene_u"),
+            layout: &scene_u_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene_buf.as_entire_binding() }],
+        });
+        let scene_layer_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scene_layer"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&scene_u_bgl)],
+            immediate_size: 0,
+        });
+        let scene_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/scene.wgsl"));
+        let scene_pipeline = pipeline(&device, &scene_layer_layout, &scene_module, "fs_main", HDR_FORMAT, &[], None, "scene_layer");
+
+        let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("composite_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                uniform_entry(2),
+            ],
+        });
+        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("composite_layout"),
+            bind_group_layouts: &[Some(&composite_bgl)],
+            immediate_size: 0,
+        });
+        let composite_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/composite.wgsl"));
+        // 情景 + 抽象背景 × 残す量 (ブレンド定数)
+        let composite_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::Constant, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent::OVER,
+        };
+        let composite_pipeline = pipeline(&device, &composite_layout, &composite_module, "fs_main", HDR_FORMAT, &[], Some(composite_blend), "scene_composite");
+        let scene_scale = DEFAULT_SCENE_SCALE;
 
         let p_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/particles.wgsl"));
         let inst_layout = wgpu::VertexBufferLayout {
@@ -229,6 +305,8 @@ impl CoreRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // Atmosphere Layer の値 (SceneUniform)
+                uniform_entry(4),
             ],
         });
         let bloom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -276,6 +354,9 @@ impl CoreRenderer {
             &bloom_buf_down_q,
             &bloom_buf_qh,
             &bloom_buf_qv,
+            &scene_buf,
+            &composite_bgl,
+            scene_scale,
             width,
             height,
         );
@@ -289,6 +370,12 @@ impl CoreRenderer {
             globals_buf,
             globals_bg,
             bg_pipeline,
+            scene_buf,
+            scene_u_bg,
+            scene_pipeline,
+            composite_bgl,
+            composite_pipeline,
+            scene_scale,
             particle_pipeline,
             inst_buf,
             inst_cap,
@@ -355,6 +442,15 @@ impl CoreRenderer {
         }
     }
 
+    /// Scene Layer の内部解像度を変える (0.25..1.0)。
+    fn set_scene_scale(&mut self, scale: f32) {
+        let scale = if scale.is_finite() { scale.clamp(0.25, 1.0) } else { DEFAULT_SCENE_SCALE };
+        if (scale - self.scene_scale).abs() > 1e-3 {
+            self.scene_scale = scale;
+            self.resize(self.width, self.height);
+        }
+    }
+
     fn resize(&mut self, w: u32, h: u32) {
         self.width = w.max(1);
         self.height = h.max(1);
@@ -370,6 +466,9 @@ impl CoreRenderer {
             &self.bloom_buf_down_q,
             &self.bloom_buf_qh,
             &self.bloom_buf_qv,
+            &self.scene_buf,
+            &self.composite_bgl,
+            self.scene_scale,
             self.width,
             self.height,
         );
@@ -377,6 +476,8 @@ impl CoreRenderer {
 
     fn encode_frame(&mut self, enc: &mut wgpu::CommandEncoder, target_view: &wgpu::TextureView, vs: &VisualState, wire: &[Seg], ui: &[UiRect], frame_text: &TextFrame) {
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&vs.globals));
+        self.queue.write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&vs.scene));
+        let scene_on = vs.scene_active();
         if vs.particles.len() > self.inst_cap {
             self.inst_cap = vs.particles.len().next_power_of_two();
             self.inst_buf = instance_buffer(&self.device, self.inst_cap * std::mem::size_of::<Particle>());
@@ -400,7 +501,28 @@ impl CoreRenderer {
         }
         self.text.prepare(&self.device, &self.queue, self.width, self.height, frame_text);
 
-        // 1. HDR シーンパス (背景 + 粒子 + ワイヤー)
+        // 0. Scene Layer (低解像度)
+        if scene_on {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene_layer"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.scene_low_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.scene_pipeline);
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(1, &self.scene_u_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 1. HDR シーンパス (抽象背景 + 情景 + 粒子 + ワイヤー)
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hdr_scene"),
@@ -418,6 +540,15 @@ impl CoreRenderer {
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_pipeline(&self.bg_pipeline);
             pass.draw(0..3, 0..1);
+            if scene_on {
+                // 情景 + 抽象背景 × 残す量
+                let keep = vs.scene_keep() as f64;
+                pass.set_blend_constant(wgpu::Color { r: keep, g: keep, b: keep, a: 1.0 });
+                pass.set_pipeline(&self.composite_pipeline);
+                pass.set_bind_group(0, &self.targets.composite_bg, &[]);
+                pass.draw(0..3, 0..1);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+            }
             if !vs.particles.is_empty() {
                 pass.set_pipeline(&self.particle_pipeline);
                 pass.set_vertex_buffer(0, self.inst_buf.slice(..));
@@ -566,6 +697,11 @@ impl Renderer {
         self.core.resize(w, h);
     }
 
+    /// Scene Layer の内部解像度 (Settings の Scene Resolution Scale)。
+    pub fn set_scene_scale(&mut self, scale: f32) {
+        self.core.set_scene_scale(scale);
+    }
+
     /// 垂直同期を切り替える。
     pub fn set_vsync(&mut self, on: bool) {
         self.config.present_mode = if on { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
@@ -665,6 +801,9 @@ fn create_targets(
     buf_down_q: &wgpu::Buffer,
     buf_qh: &wgpu::Buffer,
     buf_qv: &wgpu::Buffer,
+    scene_buf: &wgpu::Buffer,
+    composite_bgl: &wgpu::BindGroupLayout,
+    scene_scale: f32,
     w: u32,
     h: u32,
 ) -> PostTargets {
@@ -687,6 +826,16 @@ fn create_targets(
     let qw = (w / 4).max(1);
     let qh = (h / 4).max(1);
     let scene_view = mk_tex("hdr_scene", w, h);
+    let scene_low_view = mk_tex("scene_low", (w as f32 * scene_scale).round() as u32, (h as f32 * scene_scale).round() as u32);
+    let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("composite_bg"),
+        layout: composite_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&scene_low_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 2, resource: scene_buf.as_entire_binding() },
+        ],
+    });
     let bloom_a_view = mk_tex("bloom_a", bw, bh);
     let bloom_b_view = mk_tex("bloom_b", bw, bh);
     let bloom_qa_view = mk_tex("bloom_qa", qw, qh);
@@ -729,11 +878,14 @@ fn create_targets(
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&bloom_a_view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&bloom_qa_view) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 4, resource: scene_buf.as_entire_binding() },
         ],
     });
 
     PostTargets {
         scene_view,
+        scene_low_view,
+        composite_bg,
         bloom_a_view,
         bloom_b_view,
         bloom_qa_view,
@@ -1196,6 +1348,8 @@ mod preview_tests {
                     fx: FxLevel::Normal,
                     motion: MotionLevel::Balanced,
                     lyric_kinetic: true,
+                    wire_on: true,
+                    wire_intensity: 1.0,
                     show_lyrics: true,
                     show_hud: true,
                     stage: &Default::default(),
@@ -1568,6 +1722,165 @@ mod preview_tests {
             let path = format!("{out_dir}/{name}.ppm");
             std::fs::write(&path, ppm).unwrap();
             eprintln!("Wrote {path}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod scene_preview_tests {
+    use super::*;
+    use crate::visual::{FxLevel, Theme, VisualMode};
+    use crate::wire::{Frame, WireLayer};
+    use lucid_core::decode::{DecodedAudio, TrackMeta};
+    use lucid_core::lyrics::{self, LyricsSource, lrc};
+    use lucid_core::semantics::SceneId;
+    use lucid_core::{analysis, director};
+
+    /// Scene Layer の全シーンを、ワイヤー・Atmosphere と合成した実描画で書き出す (ヘッドレス Vulkan)。
+    /// `LUCID_PREVIEW_DIR=/path cargo test -p lucid render_scene_previews -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn render_scene_previews() {
+        let out_dir = std::env::var("LUCID_PREVIEW_DIR").unwrap_or_else(|_| "/tmp/lucid_scene_previews".into());
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let (w, h) = (1280u32, 720u32);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            ..Default::default()
+        }))
+        .expect("Vulkan / GPU アダプタが見つかりません");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let mut core = CoreRenderer::new(device, queue, format, w, h);
+        let out_tex = core.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene_preview_out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
+        let readback = core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        // 穏やかな短調のバラード風の合成音 + 情景のある歌詞
+        let sr = 22050u32;
+        let dur_s = 24.0f32;
+        let beat = 60.0 / 92.0;
+        let mut samples = Vec::with_capacity((sr as f32 * dur_s) as usize);
+        for i in 0..(sr as f32 * dur_s) as usize {
+            let t = i as f32 / sr as f32;
+            let bar = (t / (beat * 4.0)) as usize % 4;
+            let freqs: [f32; 3] = match bar {
+                0 => [220.0, 261.63, 329.63],
+                1 => [174.61, 220.0, 261.63],
+                2 => [196.0, 246.94, 293.66],
+                _ => [164.81, 207.65, 246.94],
+            };
+            let env = if t > 10.0 { 0.8 } else { 0.4 };
+            let bt = t % beat;
+            let kick = 0.5 * (-bt * 30.0).exp() * (std::f32::consts::TAU * 60.0 * bt).sin();
+            let chord: f32 = freqs.iter().map(|&f| (std::f32::consts::TAU * f * t).sin()).sum::<f32>() * 0.15;
+            samples.push((chord + kick) * env);
+        }
+        let audio = DecodedAudio { sample_rate: sr, channels: 1, samples, meta: TrackMeta { title: Some("RAIN".into()), artist: None, album: None } };
+        let features = analysis::analyze(&audio, |_| {});
+        let lrc_text = "[00:01.00]雨の街で君を待っている\n[00:07.00]ネオンが滲む夜に\n[00:13.00]傘を閉じて走り出す\n[00:19.00]明日の空へ\n[00:23.00]";
+        let lyr = lyrics::analyze(LyricsSource::Synced { lines: lrc::parse(lrc_text).unwrap(), origin: "demo.lrc".into() }, audio.duration());
+        let score = director::direct(&audio.meta, features, Some(lyr));
+        eprintln!("scene events: {:?}", score.direction.scenes.iter().map(|e| (e.start, e.scene, e.source)).collect::<Vec<_>>());
+
+        let only = std::env::var("LUCID_SCENE_ONLY").ok();
+        for scene in SceneId::ALL {
+            if only.as_deref().is_some_and(|o| o != scene.key()) {
+                continue;
+            }
+            let mut vs = VisualState::new();
+            vs.set_mode(VisualMode::CyberWire);
+            vs.set_theme(Theme::Original);
+            vs.set_fx_level(FxLevel::Normal);
+            vs.reset_for(&score);
+            vs.scene_settings.fixed = Some(scene);
+            let mut wire = WireLayer::new();
+            let mut spec = [0.0f32; 64];
+            let target_t = 14.0;
+            for step in 0..90 {
+                let t = target_t - 1.5 + step as f64 * (1.5 / 89.0);
+                for (k, s) in spec.iter_mut().enumerate() {
+                    let u = k as f32 / 64.0;
+                    *s = (0.15 + 0.5 * (1.0 - u * 0.7) * (0.5 + 0.5 * (t as f32 * 4.0 + k as f32 * 0.4).sin())).clamp(0.0, 1.0);
+                }
+                vs.update(Some(&score), t, 1.0 / 60.0, (w as f32, h as f32), true, &spec);
+            }
+            let g = vs.globals;
+            let frame = Frame {
+                song_t: target_t,
+                vt: g.res_time[2],
+                g: &g,
+                aspect: w as f32 / h as f32,
+                spectrum: &spec,
+                wire_alpha: vs.wire_mode,
+                show_hud_frame: false,
+                motion_scale: 1.0,
+                view_offset: [0.0, 0.0],
+                view_scale: 1.0,
+            };
+            for _ in 0..20 {
+                wire.update(Some(&score), &frame);
+            }
+            let tf = TextFrame {
+                lyric: None,
+                next_line: None,
+                hud: None,
+                center: None,
+                hud_top: 0.0,
+                hud_left: 0.0,
+                beat_pulse: g.beat[1],
+                beat_phase: g.beat[0],
+                time: g.res_time[2],
+                main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
+                accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+            };
+            let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            core.encode_frame(&mut enc, &out_view, &vs, &wire.segs, &[], &tf);
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) } },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            core.queue.submit(Some(enc.finish()));
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = core.device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range().unwrap();
+            let mut ppm = Vec::with_capacity((w * h * 3 + 32) as usize);
+            ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+            for row in 0..h {
+                let start = (row * bytes_per_row) as usize;
+                for col in 0..w as usize {
+                    let px = start + col * 4;
+                    ppm.extend_from_slice(&data[px..px + 3]);
+                }
+            }
+            drop(data);
+            readback.unmap();
+            let path = format!("{out_dir}/{}.ppm", scene.key());
+            std::fs::write(&path, ppm).unwrap();
+            eprintln!("Wrote {path} (scene uniform: {:?})", vs.scene.ids);
         }
     }
 }

@@ -1,5 +1,7 @@
 // ポストプロセス合成: HDR シーン + 2 段階ピラミッドブルーム (タイト 1/2 + 広域 1/4) +
 // 音連動の色収差 (RGB 分離) + サイバーグリッチ帯 + 微細スキャンライン + ビネット + ACES トーンマップ。
+// Atmosphere Layer (要件書 6.1 Layer 3): 光芒 (Light Rays)・ボリューム霧・カラーグレーディング・フィルムグレイン。
+// 情景ごとの値は Scene Layer と同じ uniform (SceneU) から受け取る。
 
 struct Globals {
     res_time: vec4<f32>,
@@ -23,6 +25,33 @@ struct Globals {
 @group(1) @binding(1) var bloom_tight: texture_2d<f32>;
 @group(1) @binding(2) var bloom_wide: texture_2d<f32>;
 @group(1) @binding(3) var tex_samp: sampler;
+
+struct SceneU {
+    ids: vec4<f32>,
+    env_a: vec4<f32>,
+    env_b: vec4<f32>,
+    seeds: vec4<f32>,
+    light_a: vec4<f32>,
+    light_b: vec4<f32>,
+    // 色温度, 彩度, コントラスト, 暗部の持ち上げ
+    grade: vec4<f32>,
+    misc: vec4<f32>,
+    // 光芒の強さ, 霧の高さ, 未使用, 未使用
+    atmo: vec4<f32>,
+    fog_col: vec4<f32>,
+};
+@group(1) @binding(4) var<uniform> s: SceneU;
+
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash2(i);
+    let b = hash2(i + vec2<f32>(1.0, 0.0));
+    let c = hash2(i + vec2<f32>(0.0, 1.0));
+    let d = hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -107,6 +136,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let bloom_total = b_tight * 0.65 + b_wide * 0.58 + anamorphic * (0.35 + 0.55 * tension);
     col = col + bloom_total * bloom_strength * (0.85 + 0.30 * beat_pulse + 0.42 * drop);
 
+    let aspect = res.x / max(res.y, 1.0);
+
+    // 3b. 光芒 (Light Rays): 光源へ向かって高輝度部分を放射状にぼかす (太陽・月・水面・木漏れ日)
+    let rays_amt = s.atmo.x;
+    if (rays_amt > 0.01) {
+        let lp = mix(s.light_a.xy, s.light_b.xy, s.ids.z);
+        let light_uv = vec2<f32>(lp.x / (aspect * 2.0) + 0.5, 0.5 - lp.y * 0.5);
+        let step_uv = (uv - light_uv) * (0.9 / 20.0);
+        var suv = uv;
+        var acc = vec3<f32>(0.0);
+        var w = 1.0;
+        for (var i = 0; i < 20; i = i + 1) {
+            suv = suv - step_uv;
+            acc = acc + textureSampleLevel(bloom_wide, tex_samp, clamp(suv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * w;
+            w = w * 0.93;
+        }
+        col = col + acc * (1.0 / 20.0) * rays_amt * (1.1 + 0.5 * beat_pulse + 0.6 * build);
+    }
+
+    // 3c. ボリューム霧: 画面下側に溜まり、ゆっくり流れる
+    let fog_amt = s.fog_col.w;
+    if (fog_amt > 0.001) {
+        let hy = (0.5 - in.uv.y) * 2.0;
+        let fq = vec2<f32>(in.uv.x * aspect * 2.5 + t * 0.04, in.uv.y * 5.0);
+        let drift = 0.55 + 0.45 * (vnoise(fq) * 0.65 + vnoise(fq * 2.3 + 7.0) * 0.35);
+        let dens = smoothstep(s.atmo.y + 0.6, s.atmo.y - 0.5, hy) * drift;
+        col = mix(col, s.fog_col.rgb, clamp(dens * fog_amt, 0.0, 0.6));
+    }
+
     // 4. 微細なサイバー CRT スキャンライン
     if (fx_level > 0.05) {
         let scan = 0.5 + 0.5 * sin(in.pos.y * 3.14159265);
@@ -120,8 +178,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let vig = smoothstep(2.05 - 0.45 * build, 0.35, r * (1.0 + 0.22 * build));
     col = col * mix(0.42, 1.0, vig);
 
-    // 6. ACES フィルミックトーンマップ + バンディング防止の微粒ノイズ
-    let grain = (hash2(in.uv * res + fract(t) * 97.0) - 0.5) * 0.011;
-    col = tonemap_aces(col * 1.08) + vec3<f32>(grain);
+    // 5b. カラーグレーディング (情景ごとの色温度・彩度・暗部の持ち上げ)
+    let temp = s.grade.x;
+    col = col * vec3<f32>(1.0 + 0.12 * temp, 1.0 + 0.02 * temp, 1.0 - 0.12 * temp);
+    let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+    col = max(mix(vec3<f32>(luma), col, s.grade.y), vec3<f32>(0.0));
+    col = col + g.col_bg.rgb * s.grade.w * 0.5;
+
+    // 6. ACES フィルミックトーンマップ + コントラスト + フィルムグレイン
+    col = tonemap_aces(col * 1.08);
+    col = clamp((col - vec3<f32>(0.5)) * s.grade.z + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    let gl = dot(col, vec3<f32>(0.333));
+    let grain_amp = 0.011 + s.misc.w * 0.05 * (1.0 - gl) * (0.4 + gl);
+    let grain = (hash2(in.uv * res + fract(t * 7.0) * 97.0) - 0.5) * grain_amp;
+    col = col + vec3<f32>(grain);
     return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
 }

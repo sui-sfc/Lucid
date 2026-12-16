@@ -77,6 +77,9 @@ pub struct GuiInput<'a> {
     pub fx: FxLevel,
     pub motion: MotionLevel,
     pub lyric_kinetic: bool,
+    /// 歌詞のワイヤーフレームを描くか・その強さ
+    pub wire_on: bool,
+    pub wire_intensity: f32,
     pub show_lyrics: bool,
     pub show_hud: bool,
     /// Stage の表示モードと歌詞の位置
@@ -857,6 +860,14 @@ impl Gui {
                 }
             }
         });
+        toggle_row(ui, pal, "ワイヤーフレーム (歌詞に合わせて動く最前面の線画。W キーでも切り替え)", input.wire_on, UiAction::ToggleWire, out);
+        setting_row(ui, pal, "ワイヤーフレームの強さ", |ui| {
+            let mut v = input.wire_intensity;
+            let r = ui.add_enabled(input.wire_on, egui::Slider::new(&mut v, 0.0..=1.5).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)));
+            if r.changed() {
+                out.push(UiAction::SetWireIntensity(v));
+            }
+        });
         setting_row(ui, pal, "カラーテーマ", |ui| {
             for t in [Theme::Original, Theme::Cyberpunk, Theme::NeonTokyo, Theme::Matrix] {
                 if ui.selectable_label(input.theme == t, t.label()).clicked() {
@@ -1245,6 +1256,15 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                                 if ui.selectable_label(input.fx == f, f.label()).clicked() {
                                     out.push(UiAction::SetFx(f));
                                 }
+                            }
+                        });
+                        ui.menu_button("ワイヤー", |ui| {
+                            if ui.checkbox(&mut input.wire_on.clone(), "表示する (W)").clicked() {
+                                out.push(UiAction::ToggleWire);
+                            }
+                            let mut v = input.wire_intensity;
+                            if ui.add_enabled(input.wire_on, egui::Slider::new(&mut v, 0.0..=1.5).text("強さ").custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
+                                out.push(UiAction::SetWireIntensity(v));
                             }
                         });
                         ui.menu_button("歌詞", |ui| {

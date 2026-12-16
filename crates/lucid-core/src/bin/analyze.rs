@@ -71,6 +71,21 @@ fn main() -> anyhow::Result<()> {
     for s in &m.sections {
         println!("  {:>6.1}s - {:>6.1}s  {}  {:?}  energy {:.2}", s.start, s.end, s.label, s.kind, s.energy);
     }
+    println!("シーン (Scene Layer):");
+    for e in &score.direction.scenes {
+        println!(
+            "  {:>6.1}s - {:>6.1}s  {:<4} {:?}  感情 {} · 抽象 {:.2} · 遷移 {:?} {:.1}s · 確度 {:.2}",
+            e.start,
+            e.end,
+            e.scene.label_ja(),
+            e.source,
+            e.emotion.dominant(),
+            e.abstract_mix,
+            e.transition.kind,
+            e.transition.duration,
+            e.confidence
+        );
+    }
     println!("演出キュー:");
     for c in &score.direction.cues {
         println!("  {:>6.1}s - {:>6.1}s  {:?} ({:.2})", c.start, c.end, c.kind, c.strength);

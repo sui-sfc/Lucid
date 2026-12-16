@@ -89,6 +89,10 @@ pub enum UiAction {
     SetFpsLimit(u32),
     ToggleVsync,
     SetBloom(f32),
+    /// 歌詞のワイヤーフレームのオン・オフ
+    ToggleWire,
+    /// ワイヤーフレームの強さ (0..1.5)
+    SetWireIntensity(f32),
     SetGpu(String),
     SetCacheLimit(u32),
     ClearCache,

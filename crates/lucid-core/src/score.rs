@@ -6,11 +6,12 @@
 use crate::decode::TrackMeta;
 use crate::lyrics::LyricsAnalysis;
 use crate::lyrics::lexicon::{Action, Emotion, Person};
+use crate::semantics::SceneEvent;
 use crate::sketch::WirePrim;
 use serde::{Deserialize, Serialize};
 
 /// 形式を変えたら上げる。古いキャッシュは読み捨てて再解析する。
-pub const SCORE_VERSION: u32 = 6;
+pub const SCORE_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualScore {
@@ -299,6 +300,9 @@ pub struct Direction {
     /// 歌詞 1 行ごとのカットイン・配置・動きの演出指示 (曲解析連動)
     #[serde(default)]
     pub lyric_cues: Vec<LyricCue>,
+    /// v6: Scene Layer のシーンイベント (時刻順・隙間なし)。空なら情景を描かない
+    #[serde(default)]
+    pub scenes: Vec<SceneEvent>,
 }
 
 /// 歌詞 1 行の登場・配置スタイル (曲構造・ドロップ・転調・テンション・人称から先読み決定)。
@@ -464,6 +468,10 @@ impl VisualScore {
         let i = index_at(&self.music.chords, t, |c| c.start)?;
         let c = &self.music.chords[i];
         (t < c.end).then_some((i, c))
+    }
+
+    pub fn scene_at(&self, t: f64) -> Option<&SceneEvent> {
+        index_at(&self.direction.scenes, t, |e| e.start).map(|i| &self.direction.scenes[i])
     }
 
     pub fn lyric_cue_for(&self, line_idx: usize) -> Option<&LyricCue> {

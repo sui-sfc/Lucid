@@ -886,6 +886,17 @@ impl App {
                 self.cfg.general.default_view = view_key(v).into();
                 config::save_general(&self.cfg.general);
             }
+            UiAction::ToggleWire => {
+                self.cfg.visual.wire_layer = !self.cfg.visual.wire_layer;
+                self.visual.wire_user = self.cfg.visual.wire_scale();
+                self.ui.notify(if self.cfg.visual.wire_layer { "ワイヤーフレーム: オン" } else { "ワイヤーフレーム: オフ" });
+                self.save_visual_prefs();
+            }
+            UiAction::SetWireIntensity(v) => {
+                self.cfg.visual.wire_intensity = v.clamp(0.0, 1.5);
+                self.visual.wire_user = self.cfg.visual.wire_scale();
+                self.save_visual_prefs();
+            }
             UiAction::ToggleLyricKinetic => {
                 self.lyric_kinetic = !self.lyric_kinetic;
                 self.save_visual_prefs();
@@ -1165,6 +1176,7 @@ impl App {
                 // 映像の切替は Stage でだけ受け付ける (操作画面での誤操作を避ける)
                 "f" if in_stage => self.toggle_fullscreen(),
                 "h" if in_stage => self.handle_action(UiAction::ToggleHud),
+                "w" if in_stage => self.handle_action(UiAction::ToggleWire),
                 "l" if in_stage => self.handle_action(UiAction::ToggleLyrics),
                 "v" if in_stage => self.handle_action(UiAction::SetMode(self.mode.next())),
                 "t" if in_stage => self.handle_action(UiAction::SetTheme(self.theme.next())),
@@ -1380,6 +1392,8 @@ impl App {
                     fx: self.fx_level,
                     motion: self.motion,
                     lyric_kinetic: self.lyric_kinetic,
+                    wire_on: self.cfg.visual.wire_layer,
+                    wire_intensity: self.cfg.visual.wire_intensity,
                     show_lyrics: self.show_lyrics,
                     show_hud: self.show_hud,
                     stage: &self.cfg.stage,
@@ -1584,7 +1598,8 @@ impl ApplicationHandler<AppEvent> for App {
         self.display = Some(el.owned_display_handle());
         let perf = &self.cfg.performance;
         match pollster::block_on(Renderer::new(window.clone(), el.owned_display_handle(), &perf.gpu, perf.vsync)) {
-            Ok(r) => {
+            Ok(mut r) => {
+                r.set_scene_scale(self.cfg.visual.scene_scale());
                 self.gui = Some(Gui::new(&window, r.ui_fonts()));
                 self.renderer = Some(r);
             }
@@ -1768,6 +1783,8 @@ fn main() -> anyhow::Result<()> {
     visual.set_mode(mode);
     visual.set_theme(theme);
     visual.set_fx_level(fx_level);
+    visual.scene_settings = cfg.visual.scene_settings();
+    visual.wire_user = cfg.visual.wire_scale();
     visual.bloom_scale = cfg.performance.bloom;
     player::set_buffer_frames(cfg.audio.buffer_frames);
     // 解析キャッシュが上限を超えていたら古いものから消す (起動を待たせないよう裏で)

@@ -14,6 +14,7 @@
 use super::lexicon::{self, Action, Emotion, Person, Tag};
 use super::{EventKind, Highlight, HighlightKind, LineEvent, LyricsAnalysis, word_time};
 use crate::score::{MusicFeatures, SectionKind};
+use crate::semantics::SceneId;
 use crate::sketch::{CustomGeom, Motion, Prim, Symmetry, WirePrim};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -147,6 +148,8 @@ pub struct LlmLine {
     pub person: Option<Option<Person>>,
     pub actions: Vec<Action>,
     pub imagery: Vec<String>,
+    /// 行の背景のシーン (未知の名前・"none" は None)
+    pub scene: Option<SceneId>,
     pub wire: Vec<WirePrim>,
 }
 
@@ -716,6 +719,7 @@ fn system_prompt(lines: &[String], music_ctx: Option<&MusicContext>) -> String {
 - person: {persons} (行の主語や相手。「僕」= me、「君」= you、「僕ら」や二人 = us)
 - actions: {actions} から 0〜3 個 (歌詞に表れている動きだけ)
 - imagery: 行に出てくる情景の語を、歌詞の文字列からそのまま抜き出す (0〜3 個)
+- scene: この行の背景にふさわしい情景を {scenes} から 1 つ (比喩や文脈も考える。合うものが無ければ none)
 - wire: その行を表す線画を、部品 1〜4 個で組み立てる
   - shape: {prims}
   - x, y: 画面上の位置 (-1〜1。y は上が正。歌詞の文字が画面下に出るので y は -0.5 以上にする)
@@ -735,13 +739,13 @@ fn system_prompt(lines: &[String], music_ctx: Option<&MusicContext>) -> String {
   主役の部品を先に、背景の部品を後に並べる。既製部品と custom は自由に混ぜてよい。
 
 例1 (既製部品): 「夜空に星が降る 君の手を握る」 →
-{{"i":0,"emotion":"love","intensity":0.6,"person":"us","actions":["fall","connect"],"imagery":["夜空","星"],"wire":[{{"shape":"sparkles","x":0,"y":0.5,"size":0.9,"count":10,"motion":"fall"}},{{"shape":"heart","x":0,"y":0,"size":0.45,"count":1,"motion":"pulse"}}]}}
+{{"i":0,"emotion":"love","intensity":0.6,"person":"us","actions":["fall","connect"],"imagery":["夜空","星"],"scene":"night_sky","wire":[{{"shape":"sparkles","x":0,"y":0.5,"size":0.9,"count":10,"motion":"fall"}},{{"shape":"heart","x":0,"y":0,"size":0.45,"count":1,"motion":"pulse"}}]}}
 
 例2 (自由図形 custom + 既製部品): 「赤い傘をさして雨の中を歩く」 →
-{{"i":1,"emotion":"sadness","intensity":0.5,"person":"me","actions":["fall"],"imagery":["傘","雨"],"wire":[{{"shape":"custom","label":"umbrella","symmetry":"extrude","smooth":true,"paths":[[[-0.85,0.1],[-0.55,0.65],[0,0.85],[0.55,0.65],[0.85,0.1]],[[0,0.85],[0,-0.75],[0.16,-0.9],[0.3,-0.75]]],"x":0,"y":0.05,"size":0.65,"count":1,"motion":"sway"}},{{"shape":"rain","x":0,"y":0.4,"size":0.9,"count":8,"motion":"fall"}}]}}
+{{"i":1,"emotion":"sadness","intensity":0.5,"person":"me","actions":["fall"],"imagery":["傘","雨"],"scene":"rainy_city","wire":[{{"shape":"custom","label":"umbrella","symmetry":"extrude","smooth":true,"paths":[[[-0.85,0.1],[-0.55,0.65],[0,0.85],[0.55,0.65],[0.85,0.1]],[[0,0.85],[0,-0.75],[0.16,-0.9],[0.3,-0.75]]],"x":0,"y":0.05,"size":0.65,"count":1,"motion":"sway"}},{{"shape":"rain","x":0,"y":0.4,"size":0.9,"count":8,"motion":"fall"}}]}}
 
 例3 (自由図形 mirror_x): 「天使の翼で夜空へ飛び立つ」 →
-{{"i":2,"emotion":"hope","intensity":0.8,"person":"me","actions":["fly","rise"],"imagery":["翼","夜空"],"wire":[{{"shape":"custom","label":"wings","symmetry":"mirror_x","smooth":true,"paths":[[[0.08,0.0],[0.38,0.55],[0.92,0.82],[0.78,0.22],[0.52,-0.15],[0.12,-0.22]],[[0.15,0.1],[0.55,0.42],[0.80,0.52]]],"x":0,"y":0.12,"size":0.78,"count":1,"motion":"sway"}},{{"shape":"sparkles","x":0,"y":0.35,"size":0.9,"count":8,"motion":"rise"}}]}}
+{{"i":2,"emotion":"hope","intensity":0.8,"person":"me","actions":["fly","rise"],"imagery":["翼","夜空"],"scene":"night_sky","wire":[{{"shape":"custom","label":"wings","symmetry":"mirror_x","smooth":true,"paths":[[[0.08,0.0],[0.38,0.55],[0.92,0.82],[0.78,0.22],[0.52,-0.15],[0.12,-0.22]],[[0.15,0.1],[0.55,0.42],[0.80,0.52]]],"x":0,"y":0.12,"size":0.78,"count":1,"motion":"sway"}},{{"shape":"sparkles","x":0,"y":0.35,"size":0.9,"count":8,"motion":"rise"}}]}}
 {music_block}
 歌詞全体:
 {lyrics}"#,
@@ -751,6 +755,7 @@ fn system_prompt(lines: &[String], music_ctx: Option<&MusicContext>) -> String {
         prims = names(&prims),
         motions = names(&motions),
         syms = names(&syms),
+        scenes = scene_names().join("|"),
         music_block = music_block,
         lyrics = numbered.join("\n"),
     )
@@ -759,6 +764,11 @@ fn system_prompt(lines: &[String], music_ctx: Option<&MusicContext>) -> String {
 fn user_prompt(chunk: &[usize], lines: &[String], music_ctx: Option<&MusicContext>) -> String {
     let list: Vec<String> = chunk.iter().map(|&i| format_line_with_hint(i, &lines[i], music_ctx)).collect();
     format!("次の {} 行を解析して {{\"lines\":[{{\"i\":行番号, ...}}, ...]}} の形で返してください。\n{}", chunk.len(), list.join("\n"))
+}
+
+/// LLM が選べるシーンの名前 (Scene ID と "none")。
+fn scene_names() -> Vec<&'static str> {
+    SceneId::ALL.iter().map(|s| s.key()).chain(["none"]).collect()
 }
 
 /// LLM に渡す出力の JSON スキーマ。Ollama はこれで出力を縛れる (他のサーバーでは目安)。
@@ -782,6 +792,7 @@ fn schema() -> Value {
                         "person": { "type": "string", "enum": PERSONS },
                         "actions": { "type": "array", "items": { "type": "string", "enum": a } },
                         "imagery": { "type": "array", "items": { "type": "string" } },
+                        "scene": { "type": "string", "enum": scene_names() },
                         "wire": {
                             "type": "array",
                             "items": {
@@ -811,7 +822,7 @@ fn schema() -> Value {
                             }
                         }
                     },
-                    "required": ["i", "emotion", "intensity", "person", "actions", "imagery", "wire"]
+                    "required": ["i", "emotion", "intensity", "person", "actions", "imagery", "scene", "wire"]
                 }
             }
         },
@@ -956,6 +967,7 @@ fn parse_line(v: &Value) -> Option<LlmLine> {
         }
     }
     let imagery: Vec<String> = strings("imagery").into_iter().take(4).collect();
+    let scene = v["scene"].as_str().and_then(SceneId::parse);
     let wire: Vec<WirePrim> = v["wire"]
         .as_array()
         .map(|a| {
@@ -992,7 +1004,7 @@ fn parse_line(v: &Value) -> Option<LlmLine> {
                 .collect()
         })
         .unwrap_or_default();
-    let line = LlmLine { emotion, intensity, person, actions, imagery, wire };
+    let line = LlmLine { emotion, intensity, person, actions, imagery, scene, wire };
     (line != LlmLine::default()).then_some(line)
 }
 
@@ -1047,6 +1059,9 @@ pub fn merge(an: &mut LyricsAnalysis, results: &[Option<LlmLine>], analyzer: &st
         line.highlights.sort_by_key(|h| h.start);
         line.events.sort_by(|a, b| a.t.total_cmp(&b.t));
         line.imagery = r.imagery.clone();
+        if r.scene.is_some() {
+            line.scene = r.scene;
+        }
         line.sketch = r.wire.clone();
     }
     if used > 0 {
