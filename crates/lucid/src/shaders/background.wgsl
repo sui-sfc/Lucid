@@ -21,6 +21,30 @@ struct Globals {
 
 @group(0) @binding(0) var<uniform> g: Globals;
 
+// Scene Layer と共有する uniform のうち、リングの指定だけを読む (並びは scene.wgsl の SceneU と同じ)
+struct SceneU {
+    ids: vec4<f32>,
+    env_a: vec4<f32>,
+    env_b: vec4<f32>,
+    seeds: vec4<f32>,
+    light_a: vec4<f32>,
+    light_b: vec4<f32>,
+    grade: vec4<f32>,
+    misc: vec4<f32>,
+    atmo: vec4<f32>,
+    fog_col: vec4<f32>,
+    // 型 a, 型 b, 混ぜ具合, リングの強さ
+    ring: vec4<f32>,
+};
+@group(1) @binding(0) var<uniform> su: SceneU;
+
+// 鏡像スペクトルリング (型 0) をこのシェーダーで描く割合。他の型は ring.wgsl が描く
+fn spectrum_ring_weight() -> f32 {
+    let wa = select(0.0, 1.0 - su.ring.z, su.ring.x < 0.5);
+    let wb = select(0.0, su.ring.z, su.ring.y < 0.5);
+    return su.ring.w * (wa + wb);
+}
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -156,11 +180,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         let a01 = fract(ang / 6.2831853 + 0.25);
         let mirrored = 1.0 - abs(a01 * 2.0 - 1.0);
-        let s = sample_spec(mirrored);
+        let sp = sample_spec(mirrored);
         let ring_r = 0.30 + 0.05 * low + 0.12 * build;
-        let ring = ring_r + 0.18 * s * (0.6 + energy);
+        let ring = ring_r + 0.18 * sp * (0.6 + energy);
         let d_ring = abs(r - ring);
-        col = col + mix(main, accent, s) * (0.016 / (d_ring + 0.005)) * (0.4 + 0.7 * s) * (1.0 - 0.65 * brk) * 0.48;
+        col = col + mix(main, accent, sp) * (0.016 / (d_ring + 0.005)) * (0.4 + 0.7 * sp) * (1.0 - 0.65 * brk) * 0.48 * spectrum_ring_weight();
         col = col * mix(1.0, 0.75, smoothstep(ring_r, 0.0, r) * 0.5);
     } else {
         // ───────────────────────── Cyberpunk 空間 (CyberWire / CyberGrid) ─────────────────────────
@@ -304,7 +328,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let in_bar = step(ring_r, hr) * step(hr, ring_r + bar_h) * seg_tick;
         let tip_glow = smoothstep(0.012, 0.0, abs(hr - (ring_r + bar_h))) * seg_tick;
         let ring_col = mix(main, accent, sp_ring);
-        col = col + ring_col * (in_bar * 0.58 + tip_glow * 1.45) * (0.38 + 0.78 * sp_ring) * (1.0 - 0.6 * brk);
+        col = col + ring_col * (in_bar * 0.58 + tip_glow * 1.45) * (0.38 + 0.78 * sp_ring) * (1.0 - 0.6 * brk) * spectrum_ring_weight();
 
         // 6. 上部ホログラム方位コンパス目盛り (コード色相と時間で滑らかにスクロール)
         if (in.uv.y < 0.055 && abs(in.uv.x - 0.5) < 0.28) {

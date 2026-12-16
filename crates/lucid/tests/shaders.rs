@@ -46,3 +46,13 @@ fn scene_shader_is_valid() {
 fn composite_shader_is_valid() {
     validate("composite.wgsl", include_str!("../src/shaders/composite.wgsl"));
 }
+
+#[test]
+fn ring_shader_is_valid() {
+    validate("ring.wgsl", include_str!("../src/shaders/ring.wgsl"));
+}
+
+#[test]
+fn foreground_shader_is_valid() {
+    validate("foreground.wgsl", include_str!("../src/shaders/foreground.wgsl"));
+}

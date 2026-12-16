@@ -11,7 +11,7 @@ use crate::sketch::WirePrim;
 use serde::{Deserialize, Serialize};
 
 /// 形式を変えたら上げる。古いキャッシュは読み捨てて再解析する。
-pub const SCORE_VERSION: u32 = 7;
+pub const SCORE_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualScore {

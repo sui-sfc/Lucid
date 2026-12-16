@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use lucid_core::VisualScore;
 use lucid_core::lyrics::lexicon::Motif;
 use lucid_core::score::{CueKind, OnsetKind, index_at};
-use lucid_core::semantics::{self, SceneEnv, SceneId};
+use lucid_core::semantics::{self, ForegroundStyle, RingStyle, SceneEnv, SceneId};
 use lucid_core::spectrum::BANDS;
 
 /// 描画モード (V キーで切替)。
@@ -232,6 +232,20 @@ pub struct SceneUniform {
     pub atmo: [f32; 4],
     /// 霧の色 (rgb), 霧の量
     pub fog_col: [f32; 4],
+    /// リング: 型 a, 型 b, 混ぜ具合, リングの強さ (0 = 描かない)
+    pub ring: [f32; 4],
+    /// 前景: 型 (ForegroundStyle の番号), 強さ, 種 (0..1), コードの色相
+    pub fg: [f32; 4],
+    /// 主旋律の高さ (0..1) を 0.25 秒ごとに 32 点。[0] が 2 秒前、[8] が現在、[31] が約 6 秒先
+    pub melody: [[f32; 4]; 8],
+}
+
+/// 設定の「自動 / 固定 / オフ」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice<T> {
+    Auto,
+    Fixed(T),
+    Off,
 }
 
 /// 情景レイヤーの設定 (Settings の映像設定)。
@@ -251,11 +265,15 @@ pub struct SceneSettings {
     pub saturation: f32,
     /// カメラの動きの大きさ (0..1)
     pub camera_movement: f32,
+    /// 背景の円形リング
+    pub ring: Choice<RingStyle>,
+    /// 前景の表現
+    pub foreground: Choice<ForegroundStyle>,
 }
 
 impl Default for SceneSettings {
     fn default() -> Self {
-        Self { enabled: true, fixed: None, scene_intensity: 1.0, abstract_intensity: 1.0, film_grain: 0.35, saturation: 1.0, camera_movement: 0.6 }
+        Self { enabled: true, fixed: None, scene_intensity: 1.0, abstract_intensity: 1.0, film_grain: 0.35, saturation: 1.0, camera_movement: 0.6, ring: Choice::Auto, foreground: Choice::Fixed(ForegroundStyle::Wire) }
     }
 }
 
@@ -432,6 +450,8 @@ pub struct VisualState {
     pub current_scene: Option<SceneId>,
     /// ブレイク直前の減衰 (0..1)
     pre_break: f32,
+    /// いま描いている前景の型 (None = 前景なし)
+    pub foreground: Option<ForegroundStyle>,
 }
 
 impl VisualState {
@@ -467,6 +487,7 @@ impl VisualState {
             scene_cam_time: 0.0,
             current_scene: None,
             pre_break: 0.0,
+            foreground: Some(ForegroundStyle::Wire),
         }
     }
 
@@ -475,9 +496,58 @@ impl VisualState {
         self.scene.misc[1] > 0.002
     }
 
+    /// 型 1〜5 のリング (ring.wgsl) を描くか。
+    pub fn ring_active(&self) -> bool {
+        let r = self.scene.ring;
+        r[3] > 0.01 && (r[0] > 0.5 || (r[1] > 0.5 && r[2] > 0.001))
+    }
+
+    /// シェーダーで描く前景 (光の帯・前ボケ・万華鏡) を描くか。
+    pub fn fg_shader_active(&self) -> bool {
+        self.foreground.is_some_and(|f| !f.uses_wire_geometry()) && self.scene.fg[1] > 0.01
+    }
+
     /// 合成時に抽象背景を残す量 (ブレンド定数)。
     pub fn scene_keep(&self) -> f32 {
         self.scene.misc[0]
+    }
+
+    /// リングと前景の値を更新する (情景の更新の後に呼ぶ)。
+    fn update_layers(&mut self, score: Option<&VisualScore>, t: f64) {
+        let set = self.scene_settings;
+        let mix = score.and_then(|sc| semantics::mix_at(&sc.direction.scenes, t));
+        let (ra, rb, rk) = match (set.ring, mix) {
+            (Choice::Off, _) => (RingStyle::Spectrum, RingStyle::Spectrum, 0.0),
+            (Choice::Fixed(r), _) => (r, r, 0.0),
+            (Choice::Auto, Some(m)) => (m.ring_a, m.ring_b, m.ring_k),
+            (Choice::Auto, None) => (RingStyle::Spectrum, RingStyle::Spectrum, 0.0),
+        };
+        let ring_on = if set.ring == Choice::Off { 0.0 } else { 1.0 };
+        self.scene.ring = [ra.shader_id(), rb.shader_id(), rk, ring_on];
+        self.foreground = match (set.foreground, mix) {
+            (Choice::Off, _) => None,
+            (Choice::Fixed(f), _) => Some(f),
+            (Choice::Auto, Some(m)) => Some(m.foreground),
+            (Choice::Auto, None) => Some(ForegroundStyle::Wire),
+        };
+        let fg_id = self.foreground.map_or(-1.0, |f| f as u8 as f32);
+        let seed = score.and_then(|sc| sc.direction.scenes.first()).map_or(0.37, |e| (e.seed >> 8) as f32 / (1u32 << 24) as f32);
+        self.scene.fg = [fg_id, self.wire_mode, seed, self.hue];
+        // 主旋律の高さを前後 8 秒ぶん (Visual Score の先読み)
+        if let Some(sc) = score {
+            let env = &sc.music.envelope;
+            for i in 0..32 {
+                let tt = (t + (i as f64 - 8.0) * 0.25).max(0.0);
+                let p = if env.pitch.is_empty() { 0.5 } else { env.sample(&env.pitch, tt) };
+                let v = if env.vocal.is_empty() { 0.5 } else { env.sample(&env.vocal, tt) };
+                // 歌っていない所は中央へ寄せる
+                self.scene.melody[i / 4][i % 4] = 0.5 + (p - 0.5) * (0.35 + 0.65 * v);
+            }
+        } else {
+            for i in 0..32 {
+                self.scene.melody[i / 4][i % 4] = 0.5 + 0.15 * ((t as f32 * 0.5 + i as f32 * 0.4).sin());
+            }
+        }
     }
 
     /// 情景レイヤーの値を更新する (再生位置 t の Visual Score から)。
@@ -500,6 +570,10 @@ impl VisualState {
                 seed_b: 0x5EED,
                 abstract_mix: 0.35,
                 camera: semantics::Camera { movement: semantics::CameraMove::Drift, intensity: 0.3 },
+                ring_a: RingStyle::Spectrum,
+                ring_b: RingStyle::Spectrum,
+                ring_k: 0.0,
+                foreground: ForegroundStyle::Wire,
             }),
             (None, m) => m,
         };
@@ -549,6 +623,9 @@ impl VisualState {
             misc: [keep, strength, self.scene_cam_time, set.film_grain * pres],
             atmo: [lk(la.rays, lb.rays) * strength, lk(la.fog_height, lb.fog_height), 0.0, 0.0],
             fog_col: [lk(la.fog[0], lb.fog[0]), lk(la.fog[1], lb.fog[1]), lk(la.fog[2], lb.fog[2]), lk(la.fog_amount, lb.fog_amount) * strength],
+            ring: self.scene.ring,
+            fg: self.scene.fg,
+            melody: self.scene.melody,
         };
     }
 
@@ -571,11 +648,12 @@ impl VisualState {
 
     pub fn reset_for(&mut self, score: &VisualScore) {
         let (mode, theme, fx_level, wire_target, scene_settings) = (self.mode, self.theme, self.fx_level, self.wire_target, self.scene_settings);
-        let (bloom_scale, wire_user) = (self.bloom_scale, self.wire_user);
+        let (bloom_scale, wire_user, foreground) = (self.bloom_scale, self.wire_user, self.foreground);
         *self = Self::new();
         self.scene_settings = scene_settings;
         self.bloom_scale = bloom_scale;
         self.wire_user = wire_user;
+        self.foreground = foreground;
         self.mode = mode;
         self.theme = theme;
         self.fx_level = fx_level;
@@ -637,6 +715,7 @@ impl VisualState {
                 self.push([x, 1.05], [0.0, vy], col, 0.008, 5.0, 4.5, 0.0, 0.0);
             }
             self.update_scene(None, t, dt, aspect, 0.0, playing);
+            self.update_layers(None, t);
             self.globals.extra[3] = self.scene.ids[3];
             self.step_particles(dt, aspect);
             return;
@@ -796,6 +875,7 @@ impl VisualState {
         g.extra = [novelty, bpb, sub_bass, 0.0];
 
         self.update_scene(Some(score), t, dt, aspect, build, playing);
+        self.update_layers(Some(score), t);
         // 抽象背景に情景の出現度を伝える (具体物と重なる要素を引っ込める)
         self.globals.extra[3] = self.scene.ids[3];
 
