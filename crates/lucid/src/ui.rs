@@ -85,6 +85,8 @@ pub enum UiAction {
     ToggleLlm,
     SetLlmField(LlmField, String),
     TestLlmConnection,
+    SetAiProvider(String),
+    ToggleSendMusic,
     ToggleOffline,
     Reanalyze,
 }

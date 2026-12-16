@@ -7,7 +7,7 @@ use crate::art::ArtCache;
 #[path = "gui_score.rs"]
 mod score_view;
 pub use score_view::ScoreView;
-use crate::config::{MotionLevel, RepeatMode, UiTheme};
+use crate::config::{AI_PROVIDERS, MotionLevel, RepeatMode, UiTheme};
 use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
 use crate::library_db::Folder;
 use crate::render::GuiFrame;
@@ -51,6 +51,8 @@ pub struct GuiInput<'a> {
     pub import_lyrics_only: bool,
     pub lyrics_dir: Option<&'a Path>,
     pub lyrics_lang: &'a str,
+    pub ai_provider: &'a str,
+    pub ai_send_music: bool,
     /// 出力デバイスの一覧 (ID, 表示名) と選んでいるもの (None は既定)
     pub output_devices: &'a [(String, String)],
     pub output_device: Option<&'a str>,
@@ -885,6 +887,20 @@ impl Gui {
         );
         ui.add_space(4.0);
         toggle_row(ui, pal, "LLM で歌詞を解析する", input.llm_enabled, UiAction::ToggleLlm, out);
+        setting_row(ui, pal, "Provider", |ui| {
+            let current = AI_PROVIDERS.iter().find(|(k, ..)| *k == input.ai_provider).map(|(_, l, _)| *l).unwrap_or("自動");
+            egui::ComboBox::from_id_salt("ai-provider").width(260.0).selected_text(current).show_ui(ui, |ui| {
+                for (key, label, endpoint) in AI_PROVIDERS {
+                    if ui.selectable_label(input.ai_provider == key, label).clicked() {
+                        if key != "custom" {
+                            // 入力欄にも既定の URL を出す
+                            self.llm_edit[0] = endpoint.unwrap_or("").to_string();
+                        }
+                        out.push(UiAction::SetAiProvider(key.into()));
+                    }
+                }
+            });
+        });
         let fields = [
             (LlmField::Endpoint, "エンドポイント", "空欄ならローカル (Ollama / LM Studio / llama.cpp) を自動で探す"),
             (LlmField::Model, "モデル", "空欄ならサーバーのモデルから選ぶ"),
@@ -926,8 +942,15 @@ impl Gui {
         if let Some(s) = input.llm_status {
             ui.label(RichText::new(s).color(pal.dim).size(12.5));
         }
+        ui.add_space(6.0);
+        ui.label(RichText::new("LLM に送るデータ").color(pal.text).size(14.0));
+        ui.add_enabled(false, egui::Checkbox::new(&mut true, "歌詞 (解析に必須)"));
+        let mut music = input.ai_send_music;
+        if ui.checkbox(&mut music, "曲の解析結果 (BPM・キー・コード進行・区間・エネルギー・転調)").on_hover_text("オフにすると歌詞だけで解析します").changed() {
+            out.push(UiAction::ToggleSendMusic);
+        }
         ui.label(
-            RichText::new("外部の API を使う場合、歌詞と曲の解析結果 (BPM・キー・コード・区間) が送信されます。音声ファイルは送信しません。")
+            RichText::new("曲名・アーティスト名・ファイルの場所・音声ファイルは送りません。手元の LLM (localhost) なら外へは何も出ません。")
                 .color(pal.dim)
                 .size(12.5),
         );

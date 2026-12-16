@@ -256,6 +256,40 @@ pub struct Config {
     /// 歌詞ファイルの探し方
     #[serde(default)]
     pub lyrics: LyricsConfig,
+    /// AI (LLM) の使い方と送るデータ
+    #[serde(default)]
+    pub ai: AiConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// 選んだ Provider ("auto" | "ollama" | "lmstudio" | "llamacpp" | "openai" | "anthropic" | "custom")
+    pub provider: String,
+    /// 歌詞に加えて曲の解析結果 (BPM・キー・コード・区間・エネルギー) も送る
+    pub send_music: bool,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self { provider: "auto".into(), send_music: true }
+    }
+}
+
+/// Provider の一覧 (キー, 表示名, 既定のエンドポイント)。エンドポイントが None なら手元を自動で探す。
+pub const AI_PROVIDERS: [(&str, &str, Option<&str>); 7] = [
+    ("auto", "自動 (手元の LLM を探す)", None),
+    ("ollama", "Ollama", Some("http://localhost:11434")),
+    ("lmstudio", "LM Studio", Some("http://localhost:1234/v1")),
+    ("llamacpp", "llama.cpp server", Some("http://localhost:8080/v1")),
+    ("openai", "OpenAI 互換 API", Some("https://api.openai.com/v1")),
+    ("anthropic", "Anthropic API", Some("https://api.anthropic.com")),
+    ("custom", "その他 (URL を入力)", None),
+];
+
+pub fn save_ai(a: &AiConfig) {
+    let a = a.clone();
+    update(|c| c.ai = a);
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -18,6 +18,8 @@ pub struct LoadOptions {
     /// キャッシュを使わずに解析し直す
     pub force: bool,
     pub llm: Option<LlmConfig>,
+    /// LLM に曲の解析結果も送る (送らなければ歌詞だけ)
+    pub send_music: bool,
     /// 別の曲を開いたら増える番号。自分の番号と違ったら裏の LLM 解析をやめる
     pub generation: Arc<AtomicU64>,
 }
@@ -48,7 +50,7 @@ pub fn spawn(path: PathBuf, opts: LoadOptions, send: impl Fn(LoadEvent) + Send +
             let score = l.score.clone();
             send(LoadEvent::Done(Box::new(l)));
             if let Some(cfg) = &opts.llm {
-                refine(&path, score, cfg, &opts.generation, my_gen, &send);
+                refine(&path, score, cfg, opts.send_music, &opts.generation, my_gen, &send);
             }
         }
         Err(e) => send(LoadEvent::Failed(format!("{e:#}"))),
@@ -56,7 +58,7 @@ pub fn spawn(path: PathBuf, opts: LoadOptions, send: impl Fn(LoadEvent) + Send +
 }
 
 /// 歌詞があり、まだ LLM で解析していなければ、LLM で解析して譜面を作り直す。
-fn refine(path: &Path, mut score: VisualScore, cfg: &LlmConfig, generation: &AtomicU64, my_gen: u64, send: &impl Fn(LoadEvent)) {
+fn refine(path: &Path, mut score: VisualScore, cfg: &LlmConfig, send_music: bool, generation: &AtomicU64, my_gen: u64, send: &impl Fn(LoadEvent)) {
     let Some(mut an) = score.lyrics.take() else { return };
     if an.lines.is_empty() || an.analyzer.starts_with("llm:") {
         return;
@@ -68,7 +70,7 @@ fn refine(path: &Path, mut score: VisualScore, cfg: &LlmConfig, generation: &Ato
         Err(_) if cfg.endpoint.is_none() => return status("LLM サーバーなし: 辞書で解析しています".into()),
         Err(e) => return status(e),
     };
-    let used = client.enrich_with_music(&mut an, Some(&score.music), cfg.batch, |done, total| {
+    let used = client.enrich_with_music(&mut an, send_music.then_some(&score.music), cfg.batch, |done, total| {
         status(format!("LLM ({}) で歌詞を解析中… {done}/{total} 行", client.model));
         generation.load(Ordering::SeqCst) == my_gen
     });

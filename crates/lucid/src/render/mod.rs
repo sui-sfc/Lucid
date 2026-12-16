@@ -1132,6 +1132,8 @@ mod preview_tests {
                     import_lyrics_only: false,
                     lyrics_dir: None,
                     lyrics_lang: "",
+                    ai_provider: "auto",
+                    ai_send_music: true,
                     output_devices: &[],
                     output_device: None,
                     score_view: (view == ViewMode::Score).then(|| crate::gui::ScoreView {

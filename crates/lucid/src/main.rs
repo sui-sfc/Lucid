@@ -381,7 +381,7 @@ impl App {
         self.batch.set_paused(true);
         let proxy = self.proxy.clone();
         let llm = self.llm_enabled.then(|| self.llm_override.clone());
-        let opts = LoadOptions { offline: self.offline, force, llm, generation: self.generation.clone() };
+        let opts = LoadOptions { offline: self.offline, force, llm, send_music: self.cfg.ai.send_music, generation: self.generation.clone() };
         loader::spawn(path, opts, move |ev| {
             let _ = proxy.send_event(AppEvent::Load(ev));
         });
@@ -798,6 +798,23 @@ impl App {
                     LlmField::ApiKey => "API キーを保存しました",
                 });
             }
+            UiAction::SetAiProvider(key) => {
+                if let Some((_, label, endpoint)) = config::AI_PROVIDERS.iter().find(|(k, ..)| *k == key) {
+                    // 「その他」以外は既定の URL を入れる (自動なら空にして手元を探す)
+                    if key != "custom" {
+                        self.set_llm_field_value(LlmField::Endpoint, endpoint.unwrap_or("").to_string());
+                        self.persist_llm_settings();
+                    }
+                    self.llm_test_status = None;
+                    self.ui.notify(format!("AI の接続先: {label}"));
+                }
+                self.cfg.ai.provider = key;
+                config::save_ai(&self.cfg.ai);
+            }
+            UiAction::ToggleSendMusic => {
+                self.cfg.ai.send_music = !self.cfg.ai.send_music;
+                config::save_ai(&self.cfg.ai);
+            }
             UiAction::TestLlmConnection => {
                 self.persist_llm_settings();
                 self.spawn_llm_test();
@@ -1102,6 +1119,8 @@ impl App {
                     import_lyrics_only: self.cfg.library.import_lyrics_only,
                     lyrics_dir: self.cfg.lyrics.dir.as_deref(),
                     lyrics_lang: &self.cfg.lyrics.lang,
+                    ai_provider: &self.cfg.ai.provider,
+                    ai_send_music: self.cfg.ai.send_music,
                     output_devices: &self.output_devices,
                     output_device: self.cfg.audio.output_device.as_deref(),
                     score_view: if view == ViewMode::Score { self.score_view_input(song_t) } else { None },
