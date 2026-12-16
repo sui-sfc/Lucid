@@ -893,6 +893,14 @@ impl App {
                 self.ui_theme = t;
                 self.save_visual_prefs();
             }
+            UiAction::SetUiSize(k) => {
+                self.cfg.general.ui_size = k;
+                config::save_general(&self.cfg.general);
+            }
+            UiAction::ToggleUiFollowWindow => {
+                self.cfg.general.ui_follow_window = !self.cfg.general.ui_follow_window;
+                config::save_general(&self.cfg.general);
+            }
             UiAction::SetLanguage(k) => {
                 i18n::set_language(&k);
                 self.cfg.general.language = k;
@@ -1337,7 +1345,8 @@ impl App {
                         text.hud = Some(hud(s, t, playing, self.mode, self.theme, self.fx_level, &self.visual.globals, feats, self.llm_status.as_deref()));
                         // 左のナビゲーションが出ている間は HUD をその右へずらす
                         let scale = self.window.as_ref().map(|w| w.scale_factor() as f32).unwrap_or(1.0);
-                        text.hud_left = 26.0 + 72.0 * scale * self.ui.stage_chrome_alpha;
+                        let zoom = self.gui.as_ref().map_or(1.0, |g| g.zoom());
+                        text.hud_left = 26.0 + 72.0 * scale * zoom * self.ui.stage_chrome_alpha;
                     }
                     if !playing && t < 0.01 {
                         text.center = Some(tr("[ Space ] で再生").into());

@@ -116,6 +116,9 @@ pub enum UiAction {
     SetDefaultView(ViewMode),
     /// 表示言語 ("auto" | "ja" | "en")
     SetLanguage(String),
+    /// 文字の大きさ ("small" | "medium" | "large")
+    SetUiSize(String),
+    ToggleUiFollowWindow,
     ToggleLyricKinetic,
     ToggleLyrics,
     ToggleHud,

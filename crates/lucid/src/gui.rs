@@ -264,6 +264,8 @@ impl Gui {
 
     fn with_state(ctx: egui::Context, state: Option<egui_winit::State>, fonts: (Option<FontBytes>, Option<FontBytes>)) -> Self {
         install_fonts(&ctx, fonts);
+        // 拡大率は設定 (文字の大きさ) で決めるので、egui 標準の Ctrl +/- による拡大は使わない
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         Self {
             ctx,
             state,
@@ -298,6 +300,11 @@ impl Gui {
     }
 
     /// 文字入力欄にフォーカスがあるか (アプリのショートカットを止めるため)。
+    /// 操作画面の拡大率 (egui の論理ピクセル 1 つが、OS の論理ピクセルいくつになるか)
+    pub fn zoom(&self) -> f32 {
+        self.ctx.zoom_factor()
+    }
+
     /// 文字入力欄にフォーカスがあるか。ボタンなどがフォーカスを持っているだけならショートカットを効かせる
     pub fn wants_keyboard(&self) -> bool {
         self.ctx.text_edit_focused()
@@ -313,6 +320,12 @@ impl Gui {
     }
 
     pub fn run(&mut self, window: &Window, input: &GuiInput) -> GuiOutput {
+        // 文字の大きさ (大中小 × ウィンドウの大きさ) を反映する
+        let logical = window.inner_size().to_logical::<f32>(window.scale_factor());
+        let zoom = input.general.ui_zoom((logical.width, logical.height));
+        if (self.ctx.zoom_factor() - zoom).abs() > 0.005 {
+            self.ctx.set_zoom_factor(zoom);
+        }
         let raw = match &mut self.state {
             Some(s) => s.take_egui_input(window),
             None => egui::RawInput::default(),
@@ -905,6 +918,14 @@ impl Gui {
                 }
             }
         });
+        setting_row(ui, pal, tr("文字の大きさ"), |ui| {
+            for (k, l) in [("small", tr("小")), ("medium", tr("中")), ("large", tr("大"))] {
+                if ui.selectable_label(input.general.ui_size == k, l).clicked() {
+                    out.push(UiAction::SetUiSize(k.into()));
+                }
+            }
+        });
+        toggle_row(ui, pal, tr("文字の大きさをウィンドウの大きさに合わせる (4K などで小さくなりすぎない)"), input.general.ui_follow_window, UiAction::ToggleUiFollowWindow, out);
         setting_row(ui, pal, tr("UI テーマ"), |ui| {
             for t in [UiTheme::Standard, UiTheme::Cyberpunk] {
                 if ui.selectable_label(input.ui_theme == t, t.label()).clicked() {
