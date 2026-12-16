@@ -130,8 +130,8 @@ fn section_palette(base: f32, mode: Mode, s: &Section, motif: Option<Motif>) -> 
     // 深い黒に映える高コントラストなネオン調の OKLCH パレット
     let (light, chroma) = if mode == Mode::Major { (0.76, 0.19) } else { (0.70, 0.17) };
     let (mut l, mut c, mut accent_shift) = (light * (0.82 + 0.26 * e), chroma * (0.68 + 0.62 * e), 135.0);
-    match s.kind {
-        SectionKind::Climax => {
+    match s.staged_kind() {
+        SectionKind::Climax | SectionKind::Chorus => {
             c *= 1.28;
             l = (l + 0.05).min(0.92);
             accent_shift = 165.0;
@@ -142,6 +142,11 @@ fn section_palette(base: f32, mode: Mode, s: &Section, motif: Option<Motif>) -> 
             accent_shift = 55.0;
         }
         SectionKind::Build => accent_shift = 110.0,
+        // 展開部はサビと違う方向へ色を振って「別の場面」に見せる
+        SectionKind::Bridge => {
+            c *= 1.08;
+            accent_shift = 210.0;
+        }
         SectionKind::Verse => {}
     }
     // 同じラベルの区間は同じ色に、ラベルが違えば色相をずらす
@@ -167,8 +172,8 @@ fn make_cues(m: &MusicFeatures) -> Vec<Cue> {
     let mut cues = Vec::new();
     for (i, s) in m.sections.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| &m.sections[p]);
-        match s.kind {
-            SectionKind::Climax if prev.is_none_or(|p| p.kind != SectionKind::Climax) => {
+        match s.staged_kind() {
+            k if k.is_peak() && prev.is_none_or(|p| !p.staged_kind().is_peak()) => {
                 let jump = prev.map(|p| s.energy - p.energy).unwrap_or(0.3).max(0.0);
                 let strength = (0.4 + 1.5 * jump).clamp(0.3, 1.0);
                 if let Some(p) = prev {
@@ -238,10 +243,11 @@ pub fn emotion_shape(e: Emotion) -> Option<WireShape> {
 
 /// 曲の区間 → ワイヤーの形 (歌詞の無い部分用)。
 fn section_shape(s: &Section) -> (WireShape, Vec<Action>) {
-    match s.kind {
+    match s.staged_kind() {
         SectionKind::Intro | SectionKind::Outro => (WireShape::Cyber, vec![]),
         SectionKind::Build => (WireShape::Tunnel, vec![Action::Rise]),
-        SectionKind::Climax => (WireShape::Burst, vec![Action::Spin, Action::Shout]),
+        SectionKind::Climax | SectionKind::Chorus => (WireShape::Burst, vec![Action::Spin, Action::Shout]),
+        SectionKind::Bridge => (WireShape::Prism, vec![Action::Sway]),
         SectionKind::Break => (WireShape::Waves, vec![Action::Sway]),
         SectionKind::Verse => match s.label.as_str() {
             "A" => (WireShape::Helix, vec![]),
@@ -275,7 +281,7 @@ fn wire_scenes(m: &MusicFeatures, lyrics: Option<&LyricsAnalysis>) -> Vec<WireSc
                 .or_else(|| song_motif.map(motif_shape))
                 .or_else(|| sec.map(|s| section_shape(s).0))
                 .unwrap_or(WireShape::Cyber);
-            let climax = sec.is_some_and(|s| s.kind == SectionKind::Climax);
+            let climax = sec.is_some_and(|s| s.staged_kind().is_peak());
             let energy = sec.map(|s| s.energy).unwrap_or(0.5);
             let intensity = (0.55 * line.intensity + 0.35 * energy + if climax { 0.2 } else { 0.0 }).clamp(0.0, 1.0);
             let events = line
@@ -392,7 +398,7 @@ fn make_lyric_cues(m: &MusicFeatures, cues: &[Cue], lyrics: Option<&LyricsAnalys
     for (idx, line) in lyr.lines.iter().enumerate() {
         let t = line.start;
         let sec = section_at(t);
-        let sec_kind = sec.map(|s| s.kind).unwrap_or(SectionKind::Verse);
+        let sec_kind = sec.map(|s| s.staged_kind()).unwrap_or(SectionKind::Verse);
         let sec_energy = sec.map(|s| s.energy).unwrap_or(0.5);
         let env_e = m.envelope.sample(&m.envelope.energy, t);
         let tension = m.envelope.sample(&m.envelope.tension, t);
@@ -404,7 +410,7 @@ fn make_lyric_cues(m: &MusicFeatures, cues: &[Cue], lyrics: Option<&LyricsAnalys
         let is_drop = near_cue(t, CueKind::Drop, 1.35);
         let is_mod = near_cue(t, CueKind::Modulation, 1.45);
         let is_buildup = in_cue(t, CueKind::BuildUp) || sec_kind == SectionKind::Build;
-        let is_climax = sec_kind == SectionKind::Climax;
+        let is_climax = sec_kind.is_peak();
         let is_break = sec_kind == SectionKind::Break || in_cue(t, CueKind::Breakdown);
         let emphasis = (0.42 * line.intensity
             + 0.28 * env_e.max(sec_energy)
@@ -488,10 +494,10 @@ mod tests {
             modulations: vec![],
             chords: vec![],
             sections: vec![
-                Section { start: 0.0, end: 8.0, label: "A".into(), kind: SectionKind::Verse, energy: 0.3 },
-                Section { start: 8.0, end: 14.0, label: "B".into(), kind: SectionKind::Build, energy: 0.6 },
-                Section { start: 14.0, end: 26.0, label: "C".into(), kind: SectionKind::Climax, energy: 0.95 },
-                Section { start: 26.0, end: 30.0, label: "D".into(), kind: SectionKind::Break, energy: 0.25 },
+                Section { start: 0.0, end: 8.0, label: "A".into(), kind: SectionKind::Verse, energy: 0.3, confidence: 1.0 },
+                Section { start: 8.0, end: 14.0, label: "B".into(), kind: SectionKind::Build, energy: 0.6, confidence: 1.0 },
+                Section { start: 14.0, end: 26.0, label: "C".into(), kind: SectionKind::Climax, energy: 0.95, confidence: 1.0 },
+                Section { start: 26.0, end: 30.0, label: "D".into(), kind: SectionKind::Break, energy: 0.25, confidence: 1.0 },
             ],
             envelope: Envelope {
                 fps: 1.0,

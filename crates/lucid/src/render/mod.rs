@@ -89,6 +89,8 @@ struct CoreRenderer {
     bloom_buf_qv: wgpu::Buffer,
     targets: PostTargets,
     pub text: TextLayer,
+    /// 操作画面 (egui) の描画
+    gui: egui_wgpu::Renderer,
 }
 
 impl CoreRenderer {
@@ -278,6 +280,7 @@ impl CoreRenderer {
             height,
         );
         let text = TextLayer::new(&device, &queue, format);
+        let gui = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         Self {
             device,
             queue,
@@ -309,6 +312,46 @@ impl CoreRenderer {
             bloom_buf_qv,
             targets,
             text,
+            gui,
+        }
+    }
+
+    /// 映像と自前 UI の上に egui の操作画面を重ねる。
+    /// egui のテクスチャ (フォントアトラス等) を GPU に反映する。
+    /// 描画を飛ばすフレームでも必ず呼ぶ (差分は一度しか送られないため)。
+    fn upload_gui_textures(&mut self, gui: &GuiFrame) {
+        for (id, delta) in &gui.textures.set {
+            for d in delta {
+                self.gui.update_texture(&self.device, &self.queue, *id, d);
+            }
+        }
+    }
+
+    /// テクスチャは `upload_gui_textures` で反映済みであること。
+    fn encode_gui(&mut self, enc: &mut wgpu::CommandEncoder, target_view: &wgpu::TextureView, gui: &GuiFrame) {
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [self.width, self.height], pixels_per_point: gui.pixels_per_point };
+        let extra = self.gui.update_buffers(&self.device, &self.queue, enc, &gui.primitives, &screen);
+        if !extra.is_empty() {
+            self.queue.submit(extra);
+        }
+        let mut pass = enc
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        self.gui.render(&mut pass, &gui.primitives, &screen);
+    }
+
+    fn free_gui_textures(&mut self, gui: &GuiFrame) {
+        for id in &gui.textures.free {
+            self.gui.free_texture(id);
         }
     }
 
@@ -425,31 +468,69 @@ impl CoreRenderer {
     }
 }
 
+/// 1 フレーム分の egui の描画内容。
+pub struct GuiFrame {
+    pub primitives: Vec<egui::ClippedPrimitive>,
+    pub textures: egui::TexturesDelta,
+    pub pixels_per_point: f32,
+}
+
+impl Drop for GuiFrame {
+    fn drop(&mut self) {
+        // 描画時に適用済み (または描画を飛ばしたフレーム) の差分。egui の debug_assert を避けて破棄する。
+        self.textures.clear();
+    }
+}
+
 pub struct Renderer {
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     core: CoreRenderer,
+    /// 使っている GPU の名前と、選べる GPU の名前
+    pub adapter_name: String,
+    pub adapter_names: Vec<String>,
+    /// GPU デバイスを失った (ドライバーのリセットなど)。作り直しが要る
+    lost: Arc<std::sync::atomic::AtomicBool>,
     // wgpu のサーフェスより後に破棄されるよう、ウィンドウは最後に置く
     window: Arc<Window>,
 }
 
 impl Renderer {
-    pub async fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle) -> Result<Self> {
+    /// `gpu` は GPU の名前 (空なら高性能な GPU を自動で選ぶ)。`vsync` は垂直同期。
+    pub async fn new(window: Arc<Window>, display: winit::event_loop::OwnedDisplayHandle, gpu: &str, vsync: bool) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display)));
         let surface = instance.create_surface(window.clone()).context("描画面を作れません")?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .context("GPU が見つかりません")?;
+        let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+        let usable: Vec<&wgpu::Adapter> = adapters.iter().filter(|a| a.is_surface_supported(&surface)).collect();
+        let mut adapter_names: Vec<String> = usable.iter().map(|a| a.get_info().name).collect();
+        adapter_names.dedup();
+        let chosen = (!gpu.is_empty()).then(|| usable.iter().find(|a| a.get_info().name == gpu)).flatten().map(|a| (*a).clone());
+        let adapter = match chosen {
+            Some(a) => a,
+            None => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    ..Default::default()
+                })
+                .await
+                .context("GPU が見つかりません")?,
+        };
+        let adapter_name = adapter.get_info().name;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor { label: Some("lucid"), ..Default::default() })
             .await
             .context("GPU を初期化できません")?;
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |reason, msg| {
+            // Destroyed は自分で破棄したとき (作り直し・終了) なので無視する
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                eprintln!("GPU デバイスを失いました: {msg}");
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
@@ -459,7 +540,7 @@ impl Renderer {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
@@ -467,7 +548,12 @@ impl Renderer {
         };
         surface.configure(&device, &config);
         let core = CoreRenderer::new(device, queue, format, config.width, config.height);
-        Ok(Self { instance, surface, config, core, window })
+        Ok(Self { instance, surface, config, core, adapter_name, adapter_names, lost, window })
+    }
+
+    /// GPU デバイスを失ったか (要件定義書 12.2: 描画を作り直して復帰する)。
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -480,35 +566,61 @@ impl Renderer {
         self.core.resize(w, h);
     }
 
+    /// 垂直同期を切り替える。
+    pub fn set_vsync(&mut self, on: bool) {
+        self.config.present_mode = if on { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+        self.surface.configure(&self.core.device, &self.config);
+    }
+
     pub fn size(&self) -> (f32, f32) {
         (self.config.width as f32, self.config.height as f32)
     }
 
-    pub fn render(&mut self, vs: &VisualState, wire: &[Seg], ui: &[UiRect], frame_text: &TextFrame) {
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => f,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+    /// egui に渡す日本語 UI フォント (標準と太字)。
+    pub fn ui_fonts(&self) -> (Option<text::FontBytes>, Option<text::FontBytes>) {
+        self.core.text.ui_fonts()
+    }
+
+    pub fn render(&mut self, vs: &VisualState, wire: &[Seg], ui: &[UiRect], frame_text: &TextFrame, gui: Option<&GuiFrame>) {
+        if let Some(g) = gui {
+            self.core.upload_gui_textures(g);
+        }
+        let acquired = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => Some(f),
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
                 self.surface.configure(&self.core.device, &self.config);
-                return;
+                None
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 if let Ok(s) = self.instance.create_surface(self.window.clone()) {
                     self.surface = s;
                     self.surface.configure(&self.core.device, &self.config);
                 }
-                return;
+                None
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 eprintln!("描画面の検証エラー");
-                return;
+                None
             }
+        };
+        let Some(frame) = acquired else {
+            if let Some(g) = gui {
+                self.core.free_gui_textures(g);
+            }
+            return;
         };
 
         let swap_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         self.core.encode_frame(&mut enc, &swap_view, vs, wire, ui, frame_text);
+        if let Some(g) = gui {
+            self.core.encode_gui(&mut enc, &swap_view, g);
+        }
         self.core.queue.submit(Some(enc.finish()));
+        if let Some(g) = gui {
+            self.core.free_gui_textures(g);
+        }
         self.window.pre_present_notify();
         self.core.queue.present(frame);
         self.core.text.trim();
@@ -815,8 +927,8 @@ mod preview_tests {
                 next_line: next,
                 hud: Some(format!("[LUCID // {} // {} // FX:{}]\nNEON OVERDRIVE — LUCID SYNTH\n▶ 0:{:02} / 0:28  156 BPM (4/4)  王道進行", mode.label(), theme.label(), fx.label(), target_t as u32)),
                 center: None,
-                ui_labels: Vec::new(),
                 hud_top: 0.0,
+                hud_left: 0.0,
                 beat_pulse: g.beat[1],
                 beat_phase: g.beat[0],
                 time: g.res_time[2],
@@ -858,20 +970,22 @@ mod preview_tests {
         }
     }
 
-    /// 新サイバーパンク音楽デッキ画面 (DECK / CONFIG / STAGE カットイン) の実レンダリング検証。
-    /// `LUCID_PREVIEW_DIR=/path cargo test -p lucid render_deck_previews -- --ignored --nocapture`
+    /// 操作画面 (Home / Library / Settings, egui) と Visual Stage (カットイン歌詞) の実レンダリング検証。
+    /// `LUCID_PREVIEW_DIR=/path cargo test -p lucid render_ui_previews -- --ignored --nocapture`
     #[test]
     #[ignore]
-    fn render_deck_previews() {
-        use crate::config::{MotionLevel, RepeatMode};
-        use crate::library::{LibraryTrack, LyricsKind};
-        use crate::ui::{UiContext, UiState, ViewMode};
+    fn render_ui_previews() {
+        use crate::config::{MotionLevel, RepeatMode, UiTheme};
+        use crate::gui::{Gui, GuiInput, NowPlaying};
+        use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
+        use crate::library_db::Folder;
+        use crate::ui::{UiState, ViewMode};
         use lucid_core::score::{LyricCue, LyricMotion, LyricStyle};
         use std::path::PathBuf;
 
         let out_dir = std::env::var("LUCID_PREVIEW_DIR").unwrap_or_else(|_| "/tmp/lucid_previews".into());
         std::fs::create_dir_all(&out_dir).unwrap();
-        let (w, h) = (1280u32, 720u32);
+        let (w, h) = (1280u32, 760u32);
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -885,7 +999,7 @@ mod preview_tests {
         let mut core = CoreRenderer::new(device, queue, format, w, h);
 
         let out_tex = core.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("deck_out"),
+            label: Some("ui_out"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
@@ -940,31 +1054,59 @@ mod preview_tests {
             LyricCue { line: 3, style: LyricStyle::SideLeft, motion: LyricMotion::Bloom, lane_y: 0.70, emphasis: 0.65 },
         ];
 
+        let track = |p: &str, title: &str, artist: &str, album: &str, dur: f64, lyrics: LyricsKind, st: AnalysisState| LibraryTrack {
+            path: PathBuf::from(p),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            duration: Some(dur),
+            format: p.rsplit('.').next().unwrap().to_uppercase(),
+            lyrics,
+            lyric_lines: 40,
+            subdir: String::new(),
+            analysis: st,
+            added_at: 0,
+            last_played: None,
+            play_count: 0,
+            mtime: 0,
+            size: 0,
+        };
         let tracks = vec![
-            LibraryTrack { path: PathBuf::from("/Music/Anisong/neon_overdrive.flac"), title: "NEON OVERDRIVE".into(), artist: "CYBER UNIT 09".into(), duration: Some(228.0), lyrics: LyricsKind::Lrc, lyric_lines: 42, subdir: "2026_OP".into(), cached: true },
-            LibraryTrack { path: PathBuf::from("/Music/Anisong/crimson_blade.mp3"), title: "紅蓮の刃 -Crimson Slash-".into(), artist: "KAIRO feat. MIRA".into(), duration: Some(254.0), lyrics: LyricsKind::Lrc, lyric_lines: 56, subdir: "2026_OP".into(), cached: true },
-            LibraryTrack { path: PathBuf::from("/Music/Anisong/clockwork_world.flac"), title: "運命の歯車と終わらない夜".into(), artist: "ASTRAL ECHO".into(), duration: Some(241.0), lyrics: LyricsKind::Lrc, lyric_lines: 48, subdir: "2026_OP".into(), cached: false },
-            LibraryTrack { path: PathBuf::from("/Music/Anisong/glass_mirror.wav"), title: "硝子の鏡に映る君と僕".into(), artist: "PHANTOM SYNTH".into(), duration: Some(267.0), lyrics: LyricsKind::Lrc, lyric_lines: 51, subdir: "Vocaloid".into(), cached: true },
+            track("/Music/neon_overdrive.flac", "NEON OVERDRIVE", "CYBER UNIT 09", "Signal", 228.0, LyricsKind::Lrc, AnalysisState::Completed),
+            track("/Music/crimson_blade.mp3", "紅蓮の刃 -Crimson Slash-", "KAIRO feat. MIRA", "Crimson", 254.0, LyricsKind::Lrc, AnalysisState::Completed),
+            track("/Music/clockwork_world.flac", "運命の歯車と終わらない夜", "ASTRAL ECHO", "Clockwork", 241.0, LyricsKind::Lrc, AnalysisState::NotAnalyzed),
+            track("/Music/glass_mirror.wav", "硝子の鏡に映る君と僕", "PHANTOM SYNTH", "Mirror", 267.0, LyricsKind::Txt, AnalysisState::Analyzing),
+            track("/Music/rain_city.m4a", "雨の街で君を待っている", "Lumen", "Night Walk", 213.0, LyricsKind::None, AnalysisState::LyricsMissing),
+            track("/Music/deep_blue.ogg", "Deep Blue", "Aquarium", "Ocean", 302.0, LyricsKind::Lrc, AnalysisState::Failed),
+            track("/Music/starlight.mp3", "Starlight Parade", "Hoshino", "Night Sky", 199.0, LyricsKind::Lrc, AnalysisState::Completed),
+            track("/Music/silent_forest.flac", "静かな森", "Mori", "Forest", 276.0, LyricsKind::None, AnalysisState::NotAnalyzed),
         ];
-        let folder = PathBuf::from("C:/Users/Music/Anisong_Collection");
+        let folders = vec![Folder { path: PathBuf::from("C:/Users/rei/Music"), recursive: true }];
+        let recent = vec![tracks[1].path.clone(), tracks[3].path.clone(), tracks[6].path.clone()];
+        let queue = vec![tracks[2].path.clone(), tracks[4].path.clone()];
+        let mut gui = Gui::headless(core.text.ui_fonts());
 
-        let shots: [(&str, ViewMode, VisualMode, Theme, FxLevel, f64, bool); 4] = [
-            ("10_config_updated", ViewMode::Config, VisualMode::CyberWire, Theme::Cyberpunk, FxLevel::Normal, 9.8, true),
-            ("11_cutin_left", ViewMode::Stage, VisualMode::CyberWire, Theme::Cyberpunk, FxLevel::Normal, 2.2, false),
-            ("12_cutin_right_clockwork", ViewMode::Stage, VisualMode::CyberGrid, Theme::Cyberpunk, FxLevel::Normal, 8.6, false),
-            ("13_center_impact_blade", ViewMode::Stage, VisualMode::CyberWire, Theme::NeonTokyo, FxLevel::Normal, 13.45, false),
+        // (名前, 画面, UI テーマ, グリッド, 映像モード, 映像テーマ, 時刻, Stage の操作 UI)
+        #[allow(clippy::type_complexity)]
+        let shots: [(&str, ViewMode, UiTheme, bool, VisualMode, Theme, f64, bool); 8] = [
+            ("20_home", ViewMode::Home, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 13.45, false),
+            ("21_library_list", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+            ("22_library_grid_cyberpunk", ViewMode::Library, UiTheme::Cyberpunk, true, VisualMode::CyberGrid, Theme::Cyberpunk, 9.8, false),
+            ("23_settings", ViewMode::Settings, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+            ("24_score", ViewMode::Score, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+            ("11_cutin_left", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Cyberpunk, 2.2, false),
+            ("12_stage_dock", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberGrid, Theme::Cyberpunk, 8.6, true),
+            ("13_center_impact_blade", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberWire, Theme::NeonTokyo, 13.45, false),
         ];
 
-        for (name, view, mode, theme, fx, target_t, show_dock) in shots {
+        for (name, view, ui_theme, grid, mode, theme, target_t, show_dock) in shots {
             let mut vs = VisualState::new();
             vs.set_mode(mode);
             vs.set_theme(theme);
-            vs.set_fx_level(fx);
+            vs.set_fx_level(FxLevel::Normal);
             vs.reset_for(&score);
             let mut wire = WireLayer::new();
-            let mut ui = UiState::new(view == ViewMode::Stage);
-            ui.set_view(view);
-            ui.stage_chrome_alpha = if show_dock { 1.0 } else { 0.0 };
+            let mut ui = UiState::new(view);
             let mut spec = [0.0f32; 64];
             for step in 0..75 {
                 let t = (target_t - 1.2 + step as f64 * (1.2 / 74.0)).max(0.0);
@@ -975,55 +1117,8 @@ mod preview_tests {
                 vs.update(Some(&score), t, 1.0 / 60.0, (w as f32, h as f32), true, &spec);
             }
             let (lyric, next) = text::lyric_at(&score, target_t, true);
-            let live_line = lyric.as_ref().map(|l| l.text.clone());
-            let ui_ctx = UiContext {
-                width: w as f32,
-                height: h as f32,
-                dt: 0.5,
-                time: vs.globals.res_time[2],
-                mode,
-                theme,
-                fx,
-                motion: MotionLevel::Balanced,
-                lyric_kinetic: true,
-                show_hud: true,
-                show_lyrics: true,
-                volume: 0.85,
-                muted: false,
-                repeat: RepeatMode::All,
-                shuffle: false,
-                auto_next: true,
-                llm_enabled: true,
-                llm_endpoint_raw: "https://qwen.friend.example/v1",
-                llm_model_raw: "qwen3:32b",
-                llm_api_key_display: "sk-••••7f9a",
-                llm_test_status: Some("OK: OpenAI互換 // qwen3:32b"),
-                llm_status: None,
-                offline: false,
-                library_folder: Some(&folder),
-                lyrics_only: true,
-                recursive: true,
-                scanning: false,
-                scan_error: None,
-                tracks: &tracks,
-                total_audio: 14,
-                hidden_without_lyrics: 6,
-                current_path: Some(&tracks[0].path),
-                current_score: Some(&score),
-                current_lyric_line: live_line.as_deref(),
-                playing: true,
-                loading: false,
-                status_msg: None,
-                song_t: target_t,
-                song_duration: 28.0,
-                globals: &vs.globals,
-                spectrum: &spec,
-            };
-            let _ = ui.build(&ui_ctx);
-            let (mut ui_rects, ui_labels) = ui.build(&ui_ctx);
-            if !show_dock && view == ViewMode::Stage {
-                ui_rects.clear();
-            }
+            ui.update(0.5);
+            let mut ui_rects = Vec::new();
             let g = &vs.globals;
             if view == ViewMode::Stage
                 && let Some(l) = &lyric
@@ -1042,6 +1137,103 @@ mod preview_tests {
                 combined.append(&mut ui_rects);
                 ui_rects = combined;
             }
+
+            // 操作画面 (egui)。レイアウトが落ち着くまで数フレーム回し、フォントの画像も GPU に送る
+            let mut gui_frame = None;
+            gui.set_stage_chrome_override(Some(show_dock));
+            {
+                let input = GuiInput {
+                    view,
+                    ui_theme,
+                    tracks: &tracks,
+                    folders: &folders,
+                    recent: &recent,
+                    queue: &queue,
+                    now: Some(NowPlaying {
+                        path: &tracks[1].path,
+                        title: &tracks[1].title,
+                        artist: &tracks[1].artist,
+                        album: &tracks[1].album,
+                        t: target_t,
+                        duration: 254.0,
+                        playing: true,
+                        score: &score,
+                    }),
+                    loading: Some((&tracks[3].path, "解析中: テンポ")),
+                    scanning: false,
+                    batch_current: None,
+                    batch_progress: Some((12, 340)),
+                    background_analysis: true,
+                    import_lyrics_only: false,
+                    lyrics_dir: None,
+                    lyrics_lang: "",
+                    ai_provider: "auto",
+                    ai_send_music: true,
+                    perf: &Default::default(),
+                    general: &Default::default(),
+                    buffer_frames: 0,
+                    gpus: &[],
+                    gpu_in_use: "lavapipe",
+                    cache_bytes: 12_345_678,
+                    output_devices: &[],
+                    output_device: None,
+                    score_view: (view == ViewMode::Score).then(|| crate::gui::ScoreView {
+                        path: &tracks[4].path,
+                        title: "紅蓮の刃 -Crimson Slash-",
+                        artist: "KAIRO feat. MIRA",
+                        score: &score,
+                        is_playing_track: true,
+                        t: target_t,
+                    }),
+                    scan_error: None,
+                    volume: 0.85,
+                    muted: false,
+                    repeat: RepeatMode::All,
+                    shuffle: false,
+                    auto_next: true,
+                    mode,
+                    theme,
+                    fx: FxLevel::Normal,
+                    motion: MotionLevel::Balanced,
+                    lyric_kinetic: true,
+                    show_lyrics: true,
+                    show_hud: true,
+                    stage: &Default::default(),
+                    llm_enabled: true,
+                    llm_endpoint: "http://localhost:11434",
+                    llm_model: "qwen3:8b",
+                    llm_key_display: "(NONE)",
+                    llm_test_status: Some("OK: Ollama // qwen3:8b"),
+                    llm_status: None,
+                    offline: false,
+                    recursive: true,
+                    filter_lyrics: false,
+                    grid_layout: grid,
+                    default_view: ViewMode::Home,
+                    toast: None,
+                };
+                for _ in 0..3 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                        ..Default::default()
+                    };
+                    let (out, _) = gui.run_raw(raw, &input);
+                    if let Some(r) = out.visual_rect {
+                        ui.set_home_viewport(r, w as f32, h as f32);
+                    }
+                    core.upload_gui_textures(&out.frame);
+                    let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                    core.encode_gui(&mut enc, &out_view, &out.frame);
+                    core.queue.submit(Some(enc.finish()));
+                    core.free_gui_textures(&out.frame);
+                    gui_frame = Some(out.frame);
+                }
+                // Home の枠へワイヤーを寄せる補間を収束させる
+                for _ in 0..40 {
+                    ui.update(0.5);
+                }
+            }
+
             let (view_offset, view_scale) = ui.wire_viewport_transform();
             let frame = Frame {
                 song_t: target_t,
@@ -1049,7 +1241,7 @@ mod preview_tests {
                 g,
                 aspect: w as f32 / h as f32,
                 spectrum: &spec,
-                wire_alpha: if view == ViewMode::Config { vs.wire_mode * 0.28 } else { vs.wire_mode },
+                wire_alpha: if matches!(view, ViewMode::Library | ViewMode::Settings) { vs.wire_mode * 0.28 } else { vs.wire_mode },
                 show_hud_frame: view == ViewMode::Stage && !show_dock,
                 motion_scale: 1.0,
                 view_offset,
@@ -1062,8 +1254,8 @@ mod preview_tests {
                 next_line: if view == ViewMode::Stage { next } else { None },
                 hud: None,
                 center: None,
-                ui_labels: if !show_dock && view == ViewMode::Stage { Vec::new() } else { ui_labels },
                 hud_top: 0.0,
+                hud_left: 0.0,
                 beat_pulse: g.beat[1],
                 beat_phase: g.beat[0],
                 time: g.res_time[2],
@@ -1073,6 +1265,10 @@ mod preview_tests {
 
             let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             core.encode_frame(&mut enc, &out_view, &vs, &wire.segs, &ui_rects, &tf);
+            if let Some(gf) = &gui_frame {
+                // テクスチャは更新済みなので描画だけ
+                core.encode_gui(&mut enc, &out_view, gf);
+            }
             enc.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 wgpu::TexelCopyBufferInfo {
@@ -1332,8 +1528,8 @@ mod preview_tests {
                 next_line: next,
                 hud: Some(format!("[LUCID // LLM FREEFORM // SKETCH[{sketch_label}]]\nPHANTOM SKETCH — LLM DIRECTOR (qwen2.5:7b)")),
                 center: None,
-                ui_labels: Vec::new(),
                 hud_top: 0.0,
+                hud_left: 0.0,
                 beat_pulse: g.beat[1],
                 beat_phase: g.beat[0],
                 time: g.res_time[2],

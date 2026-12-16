@@ -3,6 +3,8 @@
 //! 拍ごとの特徴ベクトル (クロマ + 音量 + 帯域 + 明るさ) で自己相似行列を作り、
 //! 対角線に沿ってチェッカーボード型カーネルを滑らせた「新規性」(Foote 2000) の山を境界とする。
 //! その後、似た区間に同じラベルを振り、盛り上がりから区間の役割 (サビ・溜め等) を推定する。
+//! 繰り返し現れる山場を Chorus、サビとサビの間に一度だけ現れる区間を Bridge とし、
+//! それぞれに推定の確からしさ (confidence) を付ける (要件定義書 4.4)。
 //!
 //! 参考: J. Foote, "Automatic Audio Segmentation Using a Measure of Audio Novelty", ICME 2000.
 
@@ -23,7 +25,7 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> (Vec<Sec
     let duration = *times.last().unwrap_or(&0.0);
     if n < 16 {
         return (
-            vec![Section { start: 0.0, end: duration, label: "A".into(), kind: SectionKind::Verse, energy: mean(&bf.energy) }],
+            vec![Section { start: 0.0, end: duration, label: "A".into(), kind: SectionKind::Verse, energy: mean(&bf.energy), confidence: 0.3 }],
             vec![0.0; n],
         );
     }
@@ -107,6 +109,7 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> (Vec<Sec
 
     let energies: Vec<f32> = bounds.windows(2).map(|w| mean(&bf.energy[w[0]..w[1]])).collect();
     let kinds = classify(&energies);
+    let (kinds, confidence) = find_repeats(kinds, &labels, &seg_mean, &energies);
 
     let sections = bounds
         .windows(2)
@@ -117,6 +120,7 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> (Vec<Sec
             label: label_name(labels[i]),
             kind: kinds[i],
             energy: energies[i],
+            confidence: confidence[i],
         })
         .collect();
     let nv_max = percentile(&novelty, 0.98).max(1e-6);
@@ -126,6 +130,77 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> (Vec<Sec
 
 fn label_name(i: usize) -> String {
     char::from_u32('A' as u32 + (i as u32 % 26)).unwrap().to_string()
+}
+
+/// 似た響きのまとまり (同じラベル) を使って、山場をサビ (Chorus) と一度きりの山場 (Climax) に分け、
+/// サビとサビの間に一度だけ現れる区間を Bridge にする。あわせて各区間の確からしさを返す。
+///
+/// 確からしさは、山場は「盛り上がりの差」と「繰り返しの似かた」、Bridge は「他の区間との違い」、
+/// そのほかは盛り上がりがしきい値からどれだけ離れているかから求める (いずれも 0..1 の目安)。
+fn find_repeats(mut kinds: Vec<SectionKind>, labels: &[usize], seg_mean: &[Vec<f32>], e: &[f32]) -> (Vec<SectionKind>, Vec<f32>) {
+    let n = kinds.len();
+    let max = e.iter().cloned().fold(1e-6, f32::max);
+    let hi = percentile(e, 0.7);
+    // 同じラベルのほかの区間との似かた (いなければ None)
+    let repeat_sim = |i: usize| -> Option<f32> {
+        (0..n).filter(|&j| j != i && labels[j] == labels[i]).map(|j| cosine(&seg_mean[i], &seg_mean[j])).reduce(f32::max)
+    };
+    // 0.6 (同じラベルにする下限) .. 1.0 を 0..1 に
+    let sim01 = |c: f32| ((c - 0.6) / 0.4).clamp(0.0, 1.0);
+    let energy_margin = |v: f32| ((v - hi).abs() / (0.35 * max)).clamp(0.0, 1.0);
+
+    let mut conf = vec![0.5f32; n];
+    for i in 0..n {
+        if !kinds[i].is_peak() {
+            continue;
+        }
+        let rep = repeat_sim(i);
+        // 同じ響きの区間も盛り上がっていればサビ (最後のサビだけ少し強い、なども同じまとまりに入る)
+        let repeated_peak = (0..n).any(|j| j != i && labels[j] == labels[i] && e[j] >= 0.6 * max);
+        if repeated_peak {
+            kinds[i] = SectionKind::Chorus;
+        }
+        let e_conf = (0.5 + 0.5 * energy_margin(e[i])).min(1.0);
+        conf[i] = match rep {
+            Some(c) if repeated_peak => 0.4 * e_conf + 0.6 * sim01(c),
+            // 繰り返しのない山場: 盛り上がりだけが根拠
+            _ => 0.75 * e_conf,
+        };
+    }
+    // 盛り上がった同じ響きの区間で、山場と判定されていないものもサビとする (2 回目以降のサビが少し静かな曲)
+    for i in 0..n {
+        if matches!(kinds[i], SectionKind::Verse | SectionKind::Build)
+            && e[i] >= 0.6 * max
+            && (0..n).any(|j| j != i && labels[j] == labels[i] && kinds[j] == SectionKind::Chorus)
+        {
+            kinds[i] = SectionKind::Chorus;
+            conf[i] = 0.5 * sim01(repeat_sim(i).unwrap_or(0.6)) + 0.2;
+        }
+    }
+
+    let choruses: Vec<usize> = (0..n).filter(|&i| kinds[i] == SectionKind::Chorus).collect();
+    for i in 0..n {
+        if kinds[i].is_peak() {
+            continue;
+        }
+        let between = choruses.first().is_some_and(|&a| a < i) && choruses.last().is_some_and(|&b| b > i);
+        let unique = repeat_sim(i).is_none();
+        if between && unique && matches!(kinds[i], SectionKind::Verse | SectionKind::Build | SectionKind::Break) {
+            kinds[i] = SectionKind::Bridge;
+            // ほかのどの区間とも似ていないほど確か
+            let nearest = (0..n).filter(|&j| j != i).map(|j| cosine(&seg_mean[i], &seg_mean[j])).fold(-1.0f32, f32::max);
+            conf[i] = (1.0 - sim01(nearest)).clamp(0.0, 1.0) * 0.8 + 0.1;
+            continue;
+        }
+        conf[i] = match kinds[i] {
+            SectionKind::Intro | SectionKind::Outro => 0.8,
+            // 次の山場との盛り上がりの差が大きいほど確か
+            SectionKind::Build => 0.4 + 0.5 * e.get(i + 1).map_or(0.0, |x| ((x - e[i]) / (0.3 * max)).clamp(0.0, 1.0)),
+            SectionKind::Break => 0.4 + 0.5 * energy_margin(e[i]),
+            _ => 0.5 + 0.4 * energy_margin(e[i]),
+        };
+    }
+    (kinds, conf)
 }
 
 /// 区間の盛り上がりの並びから役割を推定する。
@@ -158,4 +233,45 @@ fn classify(e: &[f32]) -> Vec<SectionKind> {
         }
     }
     kinds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(k: usize) -> Vec<f32> {
+        let mut v = vec![0.0; 6];
+        v[k] = 1.0;
+        v
+    }
+
+    /// Intro → A → サビ → A → サビ → C メロ → サビ: 繰り返す山場が Chorus、間に一度だけの区間が Bridge になる。
+    #[test]
+    fn finds_chorus_and_bridge() {
+        let labels = [0, 1, 2, 1, 2, 3, 2];
+        let seg_mean: Vec<Vec<f32>> = labels.iter().map(|&l| unit(l)).collect();
+        let e = [0.2, 0.5, 0.95, 0.5, 0.92, 0.45, 1.0];
+        let (kinds, conf) = find_repeats(classify(&e), &labels, &seg_mean, &e);
+        assert_eq!(kinds[0], SectionKind::Intro);
+        for i in [2, 4, 6] {
+            assert_eq!(kinds[i], SectionKind::Chorus, "{kinds:?}");
+            assert!(conf[i] >= SECTION_MIN, "{conf:?}");
+        }
+        assert_eq!(kinds[5], SectionKind::Bridge, "{kinds:?}");
+        assert!(conf[5] >= SECTION_MIN, "{conf:?}");
+    }
+
+    /// 山場が一度きりなら Chorus にせず、確からしさも繰り返しのあるサビより低い。
+    #[test]
+    fn single_peak_stays_climax() {
+        let labels = [0, 1, 2, 3];
+        let seg_mean: Vec<Vec<f32>> = labels.iter().map(|&l| unit(l)).collect();
+        let e = [0.3, 0.5, 1.0, 0.3];
+        let (kinds, conf) = find_repeats(classify(&e), &labels, &seg_mean, &e);
+        assert_eq!(kinds[2], SectionKind::Climax, "{kinds:?}");
+        assert!(kinds.iter().all(|k| *k != SectionKind::Bridge && *k != SectionKind::Chorus));
+        assert!(conf[2] <= 0.75);
+    }
+
+    const SECTION_MIN: f32 = crate::score::SECTION_CONFIDENCE_MIN;
 }

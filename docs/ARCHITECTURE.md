@@ -41,15 +41,22 @@
 | `  src/director.rs` | 特徴量から配色と演出キュー (BuildUp / Drop / Breakdown / Modulation) を決める |
 | `  src/score.rs` | Visual Score の型 (解析と描画の境界) |
 | `  src/sketch.rs` | ワイヤーの絵コンテ (LLM が選ぶ部品 24 種と動き) の型 |
-| `  src/spectrum.rs` | 再生中のリアルタイムスペクトル |
+| `  src/spectrum.rs` | 再生中のリアルタイムスペクトルと特徴量 (RMS・Peak・Spectral Flux・Stereo Width) |
 | `  src/bin/analyze.rs` | 解析結果を表示する CLI (`lucid-analyze`) |
 | `  examples/mock_llm.rs` | テスト用の偽の LLM サーバー (Ollama の API の形だけ真似る) |
 | `crates/lucid/` | Windows アプリ本体 |
-| `  src/player.rs` | 音声出力 (cpal → WASAPI) と再生位置・音量の管理 |
-| `  src/library.rs` | 指定フォルダの非同期スキャン (既定で `.lrc`/`.txt` 歌詞付き曲のみ抽出、高速タグ読み取り) |
+| `  src/player.rs` | 音声出力 (cpal → WASAPI、出力デバイスの選択) と再生位置・音量の管理 |
+| `  src/audio_source.rs` | 音声の出どころの抽象 (`AudioSource`)。v0.2 はローカル再生 (`player.rs`) のみ |
+| `  src/library.rs` | フォルダの非同期スキャン (全音声ファイル、高速タグ読み取り・歌詞ファイル検出) と解析状態 5 種 |
+| `  src/library_db.rs` | ライブラリの保存先 (SQLite `%LOCALAPPDATA%\Lucid\library.db`: フォルダ・曲・解析状態・再生履歴) |
+| `  src/secret.rs` | LLM の API キーを Windows の資格情報マネージャーへ保存 (`keyring-core`) |
+| `  src/art.rs` | アルバムアートの読み込み (埋め込み画像・`cover.jpg` 等) と縮小・GPU 上の枚数制限 |
+| `  src/batch.rs` | 未解析の曲を裏で 1 曲ずつ解析してキャッシュを作る (再生の読み込み中は止める) |
+| `  src/gui.rs` | 操作画面 (egui): Home / Library / Settings / ミニプレイヤー / 再生キュー、Stage の操作 UI (右上メニュー・Desktop モードの小さな操作バー)、Standard と Cyberpunk の UI テーマ |
+| `  src/gui_score.rs` | Visual Score 画面 (エネルギー・曲構造・コード・歌詞・感情・配色・演出のタイムラインと詳細) |
 | `  src/loader.rs` | 別スレッドでの読み込み、解析キャッシュ、裏での LLM 解析 |
-| `  src/config.rs` | 設定ファイル (`%APPDATA%\Lucid\config.json` — 表示・音量/再生・ライブラリ・解析の安全部分保存) |
-| `  src/ui.rs` | サイバーパンク・ホログラム音楽デッキ (`DECK` / `STAGE` / `CONFIG`) のレイアウト・操作 |
+| `  src/config.rs` | 設定ファイル (`%APPDATA%\Lucid\config.json` — 表示・音量/再生・ライブラリ・解析。API キーは保存しない) |
+| `  src/ui.rs` | 画面の切り替え状態と操作アクションの定義 (描画はすべて `gui.rs`) |
 | `  src/visual.rs` | 再生位置からシェーダーの値と粒子を作る (3 モード・4 テーマ・FX 強度) |
 | `  src/wire.rs` | ワイヤーアニメーション (描き進み・変形・ホログラム残像・Deck 透過窓投影・先読みタイムライン HUD) |
 | `  src/wire_shapes.rs` | ワイヤーの形 25 種と、絵コンテの部品 24 種の生成 |
@@ -96,12 +103,12 @@
 | 拡張コード・進行・緊張度 | Major / Minor / Dom7 / Maj7 / Min7 / Sus4 / Dim の 84 テンプレートと Viterbi 平滑化。主調に対する和声的緊張度と代表的なコード進行 (王道進行・丸サ進行・小室進行・カノン進行等) を算出 | Fujishima, *Realtime Chord Recognition of Musical Sound*, ICMC 1999 |
 | 音色・主旋律 | スペクトル平坦度 (ノイズ感)、ボーカル帯域ハーモニック比、簡易 HPS による主旋律ピッチ推移 | (標準的なスペクトル記述子) |
 | 曲構造・新規性 | 拍ごとの特徴の自己相似行列にチェッカーボード型カーネルを当てた新規性カーブの山を境界とする | J. Foote, *Automatic Audio Segmentation Using a Measure of Audio Novelty*, ICME 2000 |
-| 区間の役割 | 区間の音量の順位から、サビ (Climax)・溜め (Build)・ブレイク・イントロ・アウトロを推定 | (簡易な独自手法) |
+| 区間の役割 | 区間の音量の順位から山場 (Climax)・溜め (Build)・ブレイク・イントロ・アウトロを推定し、似た響きのまとまり (同じラベル) が繰り返し盛り上がれば サビ (Chorus)、サビとサビの間に一度だけ現れる区間を C メロ (Bridge) とする。各区間に確からしさ (0..1) を付け、0.45 未満の山場・展開部・溜めは役割に頼らず音の特徴だけで演出する | (簡易な独自手法) |
 
 **精度について (客観的な評価)**
 - テンポ・ビート・拍子・キーは、ポップスやロック、アニソン、EDM のようにリズムがはっきりした曲ならおおむね正しく出ます。ルバートの多いクラシックや、5/4・7/8 などの変拍子は苦手です
 - コードは長・短三和音に加えて 7th (Dom7 / Maj7 / Min7)・sus4・dim に対応します (純粋な三和音が誤って 7th にならないよう簡潔さバイアスを掛けています)
-- 曲構造は「音量と響きが変わる場所」を境界にしているので、サビの判定は「一番盛り上がる区間」という意味で、楽曲上のサビと一致しないこともあります
+- 曲構造は「音量と響きが変わる場所」を境界にしています。サビは「盛り上がり、かつ繰り返す区間」として推定しますが、楽曲上のサビと一致しないこともあります。確からしさは目安で、正解データでの評価はまだしていません
 - 合成した曲でのテスト (`crates/lucid-core/tests/synthetic.rs`) では、120 BPM ポップ・174 BPM 高速アニソン OP (王道進行)・108 BPM 3/4 ワルツ・ラスサビ転調 (+2 半音)・HPSS 打楽器分類を検証しています
 
 ## 5. 歌詞
@@ -152,7 +159,7 @@
 | Ollama (ローカル / リモート) | `http://localhost:11434` 等 | `/api/chat` | `Authorization: Bearer <key>` (任意) |
 | Anthropic API | `https://api.anthropic.com` | `/v1/messages` | `x-api-key: <key>` + `anthropic-version` |
 
-- API キーは `config.json` / GUI `[03 CONFIG]` (`PASTE`・`Ctrl+V`・マスク表示・`TEST API` 対応) / `--llm-api-key` / 環境変数 (`LUCID_LLM_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `DASHSCOPE_API_KEY` 等) から読み込みます
+- API キーは Windows の資格情報マネージャー (Settings › AI から入力。v0.1 の `config.json` 平文保存分は起動時に移行) / `--llm-api-key` / 環境変数 (`LUCID_LLM_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `DASHSCOPE_API_KEY` 等) から読み込みます
 - `/models` 一覧取得が無効 (403/404/405) な外部 API やリバースプロキシでも、`endpoint` と `model` が両方指定されていればそのままチャットエンドポイントへ直接接続します
 
 **出力の頑健な読み取り**: Ollama には `format` スキーマ、OpenAI 互換 API には `response_format: json_schema` を送り、非対応サーバー (400/422/500/501) では `response_format` を外して自動リトライします。さらに Qwen3 / QwQ / DeepSeek-R1 などの思考タグ (`<think>...</think>`) を除去したうえでコードブロックや前置きを飛ばし、`{` 〜 `}` を JSON として検証します。
@@ -246,7 +253,7 @@
 
 **描き進み・形状別モーション・ホログラム演出**: 線は行が歌われるのに合わせて一筆書きのように伸び、ペン先は明るく光ります。形の特性に応じてモーションプロファイルを 2 系統に分けています:
 - **幾何・回転系 (`Kinetic`)**: トーラス (ドーナツ)・トンネル・二重らせん・電脳コア・プリズム等はサビや溜め・ドロップに乗ってキレよく高速回転します
-- **具象モチーフ系 (`Iconic`)**: ハート・街並み・花・刃・時計歯車・月・雨・LLM 絵コンテ等は正面基準の緩やかな立体パンと輪郭を崩さない振動に抑え、何を描いているか一目で分かる可読性を保ちます (`03 CONFIG` から `CALM` / `BALANCED` / `DYNAMIC` で調整可能)
+- **具象モチーフ系 (`Iconic`)**: ハート・街並み・花・刃・時計歯車・月・雨・LLM 絵コンテ等は正面基準の緩やかな立体パンと輪郭を崩さない振動に抑え、何を描いているか一目で分かる可読性を保ちます (Settings の `動きの強さ` で `CALM` / `BALANCED` / `DYNAMIC` を調整可能)
 
 **音との連動**: 拍で膨らむ、溜め (BuildUp) で締まって回転が速まる、ドロップや転調の瞬間だけホログラム残像・グリッチが鋭く走ります。
 
@@ -264,12 +271,17 @@
 3. **ポストプロセス (`post.wgsl`)**:
    - ACES フィルミックトーンマッピング、キック・スネア・ドロップ・転調に連動する放射状色収差、水平グリッチスライス、微細な走査線とフィルムグレイン、周辺減光 (ビネット) を適用します (`G` キーで `NORMAL` / `OVERDRIVE` / `MINIMAL` 切替)
 4. **サイバーパンク GPU UI & 曲解析連動カットイン歌詞 (`shaders/ui.wgsl`, `ui.rs`, `render/text.rs`)**:
-   - 面取り矩形 SDF・ネオン発光ボーダー・シザー切抜きを 1 回のインスタンシング描画で描く専用 UI シェーダーと、スロット単位シェイプキャッシュ付き `glyphon` ラベルを合成します。`DECK` 画面では透過ライブ窓の中央に 3D ワイヤーをオフセット投影し、`CONFIG` 画面から全設定を変更・自動保存できます
-   - `STAGE` 画面では `director.rs` が曲構造・ドロップ・転調・テンション・人称・動きの語から先読み決定した `LyricCue` に従い、左右サイバーカットイン帯 (`CutInLeft` / `CutInRight`)・中央スラムインパクト (`CenterImpact`)・人称別サイドテロップ (`SideLeft` / `SideRight`)・浮上 (`FloatRise`)・下部字幕 (`Bottom`) とキネティックモーション (`Slash` / `Bounce` / `GlitchSnap` / `Bloom` / `DriftDown`) で歌詞を演出します (`03 CONFIG` の `LYRIC: CUT-IN / CLASSIC` で切替可能)
+   - 面取り矩形 SDF・ネオン発光ボーダー・シザー切抜きを 1 回のインスタンシング描画で描く専用 UI シェーダーと、スロット単位シェイプキャッシュ付き `glyphon` ラベルを合成します。v0.2 からは操作 UI をすべて egui (`gui.rs`、`egui-wgpu` で同じ描画面の最後に重ねる) に移し、Visual Stage でも他の画面と同じナビゲーションとミニプレイヤーを重ねて、操作がなければフェードアウトさせます。自前 UI シェーダーは歌詞のカットイン帯に使います。Home では映像の見える領域に 3D ワイヤーを寄せて投影します
+   - `STAGE` 画面では `director.rs` が曲構造・ドロップ・転調・テンション・人称・動きの語から先読み決定した `LyricCue` に従い、左右サイバーカットイン帯 (`CutInLeft` / `CutInRight`)・中央スラムインパクト (`CenterImpact`)・人称別サイドテロップ (`SideLeft` / `SideRight`)・浮上 (`FloatRise`)・下部字幕 (`Bottom`) とキネティックモーション (`Slash` / `Bounce` / `GlitchSnap` / `Bloom` / `DriftDown`) で歌詞を演出します (Settings の `曲の展開に合わせた歌詞演出 (カットイン)` で切替可能)
 
 ## 8. 解析キャッシュ
 
-解析結果は `%LOCALAPPDATA%\Lucid\scores\<ハッシュ>.json` に保存されます (LLM で解析し直した結果も同じ場所に上書きします)。ハッシュには音声ファイルと歌詞ファイルのパス・サイズ・更新日時が入るので、`.lrc` を置き直すと自動で再解析されます。手動で再解析するには R キーを押すか、`--reanalyze` を付けて起動してください。
+解析結果は `%LOCALAPPDATA%\Lucid\scores\<ハッシュ>.json` に保存されます (LLM で解析し直した結果も同じ場所に上書きします)。ハッシュには音声ファイルと歌詞ファイルのパス・サイズ・更新日時が入るので、`.lrc` を置き直すと自動で再解析されます。手動で再解析するには R キーを押すか、`--reanalyze` を付けて起動してください。キャッシュの合計が Settings の上限 (既定 1 GB) を超えると、起動時に最後に使った日時が古いものから消します。
+
+## 8.1 安定性
+
+- 読み込み・解析は番号 (generation) で管理し、キャンセルや別の曲を選んだときは次の段階 (デコード後・音響解析後) で打ち切り、遅れて届いた古い結果は捨てます。裏の一括解析も同じ仕組みで止められます
+- GPU デバイスロスト (ドライバーのリセットなど) は wgpu の `set_device_lost_callback` で検知し、次のフレームで Renderer と egui を作り直します
 
 ## 9. Spotify 対応の方針 (将来)
 

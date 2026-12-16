@@ -24,38 +24,15 @@ pub struct TextFrame {
     pub hud: Option<String>,
     /// 画面中央のメッセージ (読み込み中・エラー・ファイル待ち)
     pub center: Option<String>,
-    /// サイバーパンク GUI パネル・ライブラリ・設定画面のラベル群
-    pub ui_labels: Vec<UiLabel>,
     /// Stage HUD の Y オフセット (0 のとき既定 22px)
     pub hud_top: f32,
+    /// HUD の左端 (0 なら既定の 26px)。Stage のナビゲーションが出ている間は右へずらす
+    pub hud_left: f32,
     pub beat_pulse: f32,
     pub beat_phase: f32,
     pub time: f32,
     pub main_col: [f32; 3],
     pub accent: [f32; 3],
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub enum UiAlign {
-    #[default]
-    Left,
-    Center,
-    Right,
-}
-
-/// GUI 上に配置するテキストラベル (スクロール等のクリップ境界付き)。
-#[derive(Clone, PartialEq)]
-pub struct UiLabel {
-    pub text: String,
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub size: f32,
-    pub color: [u8; 4],
-    pub bold: bool,
-    pub align: UiAlign,
-    /// ピクセル単位のクリップ境界 [left, top, right, bottom]
-    pub clip: [i32; 4],
 }
 
 #[derive(Clone, PartialEq)]
@@ -79,6 +56,8 @@ pub struct LyricView {
     pub emphasis: f32,
     /// 行開始からの経過時間 (秒)
     pub age: f32,
+    /// 下部表示の行を画面中央に置く (設定「歌詞の位置」)
+    pub center: bool,
     /// 行内の進行度 (0..1)
     pub life: f32,
     /// 退場フェード度 (0=通常 .. 1=消滅)
@@ -160,6 +139,7 @@ pub fn lyric_at(score: &VisualScore, t: f64, kinetic: bool) -> (Option<LyricView
             life,
             exit: 1.0 - fade_out,
             seed,
+            center: false,
         }),
         next,
     )
@@ -244,7 +224,7 @@ fn compute_placement(l: &LyricView, wf: f32, hf: f32, beat_pulse: f32, beat_phas
         }
         LyricStyle::Bottom => {
             let bw = wf * 0.90;
-            (Align::Center, bw, wf * 0.05, hf * 0.69)
+            (Align::Center, bw, wf * 0.05, hf * if l.center { 0.45 } else { 0.69 })
         }
     };
 
@@ -470,20 +450,6 @@ type LayoutKey = (
     [u8; 3],
 );
 
-#[derive(Clone, PartialEq, Eq)]
-struct UiShapeKey {
-    text: String,
-    width_q: i32,
-    size_q: i32,
-    bold: bool,
-    align: UiAlign,
-}
-
-struct UiSlot {
-    key: UiShapeKey,
-    buf: Buffer,
-}
-
 pub struct TextLayer {
     font_system: FontSystem,
     swash: SwashCache,
@@ -497,13 +463,35 @@ pub struct TextLayer {
     next: Buffer,
     hud: Buffer,
     center: Buffer,
-    ui_slots: Vec<UiSlot>,
     key: LayoutKey,
 }
 
 const FONT_CANDIDATES: [&str; 6] = ["BIZ UDPGothic", "Yu Gothic UI", "Yu Gothic", "Meiryo", "Noto Sans CJK JP", "Noto Sans JP"];
 
+/// 操作画面 (egui) 用の日本語フォント候補。UI 向けの字形を優先する
+const UI_FONT_CANDIDATES: [&str; 7] =
+    ["Yu Gothic UI", "BIZ UDPGothic", "Meiryo UI", "Meiryo", "Noto Sans CJK JP", "Noto Sans JP", "Yu Gothic"];
+
+/// フォントファイルの中身と、.ttc の中での番号。
+pub struct FontBytes {
+    pub data: Vec<u8>,
+    pub index: u32,
+}
+
 impl TextLayer {
+    /// egui に渡す日本語 UI フォントを、システムに入っているものから探す (標準と太字)。
+    pub fn ui_fonts(&self) -> (Option<FontBytes>, Option<FontBytes>) {
+        use glyphon::fontdb::{Family as DbFamily, Query, Weight as DbWeight};
+        let db = self.font_system.db();
+        let find = |weight: u16| {
+            UI_FONT_CANDIDATES.iter().find_map(|name| {
+                let id = db.query(&Query { families: &[DbFamily::Name(name)], weight: DbWeight(weight), ..Default::default() })?;
+                db.with_face_data(id, |data, index| FontBytes { data: data.to_vec(), index })
+            })
+        };
+        (find(400), find(700))
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let mut font_system = FontSystem::new();
         let family = FONT_CANDIDATES
@@ -530,7 +518,6 @@ impl TextLayer {
             next,
             hud,
             center,
-            ui_slots: Vec::with_capacity(96),
             key: Default::default(),
         }
     }
@@ -633,43 +620,7 @@ impl TextLayer {
             self.key = key;
         }
 
-        // UI ラベル群: 各スロットごとにシェイプ結果をキャッシュし、変更された行だけ再シェイプする
-        if self.ui_slots.len() < f.ui_labels.len() {
-            let need = f.ui_labels.len() - self.ui_slots.len();
-            for _ in 0..need {
-                let buf = Buffer::new(&mut self.font_system, Metrics::new(14.0, 18.0));
-                self.ui_slots.push(UiSlot {
-                    key: UiShapeKey { text: String::new(), width_q: 0, size_q: 0, bold: false, align: UiAlign::Left },
-                    buf,
-                });
-            }
-        }
-        let ui_base = attrs(&self.family);
-        let ui_bold = ui_base.clone().weight(Weight::BOLD);
-        for (slot, lbl) in self.ui_slots.iter_mut().zip(f.ui_labels.iter()) {
-            let shape_key = UiShapeKey {
-                text: lbl.text.clone(),
-                width_q: (lbl.width * 2.0).round() as i32,
-                size_q: (lbl.size * 4.0).round() as i32,
-                bold: lbl.bold,
-                align: lbl.align,
-            };
-            if slot.key != shape_key {
-                let sz = lbl.size.max(8.0);
-                let a = if lbl.bold { &ui_bold } else { &ui_base };
-                let align = match lbl.align {
-                    UiAlign::Left => Some(Align::Left),
-                    UiAlign::Center => Some(Align::Center),
-                    UiAlign::Right => Some(Align::Right),
-                };
-                slot.buf.set_metrics_and_size(Metrics::new(sz, sz * 1.28), Some(lbl.width.max(12.0)), None);
-                slot.buf.set_text(&lbl.text, a, Shaping::Advanced, align);
-                slot.buf.shape_until_scroll(&mut self.font_system, false);
-                slot.key = shape_key;
-            }
-        }
-
-        let mut areas: Vec<TextArea> = Vec::with_capacity(6 + f.ui_labels.len());
+        let mut areas: Vec<TextArea> = Vec::with_capacity(6);
         let full = TextBounds { left: 0, top: 0, right: w as i32, bottom: h as i32 };
         if let (Some(l), Some(p)) = (&f.lyric, &placement) {
             let a = (l.alpha * 255.0) as u8;
@@ -695,32 +646,12 @@ impl TextLayer {
         }
         if f.hud.is_some() {
             let top = if f.hud_top > 0.0 { f.hud_top } else { 22.0 };
-            areas.push(TextArea { buffer: &self.hud, left: 26.0, top, scale: 1.0, bounds: full, default_color: Color::rgba(205, 245, 255, 220), custom_glyphs: &[] });
+            areas.push(TextArea { buffer: &self.hud, left: if f.hud_left > 0.0 { f.hud_left } else { 26.0 }, top, scale: 1.0, bounds: full, default_color: Color::rgba(205, 245, 255, 220), custom_glyphs: &[] });
         }
         if f.center.is_some() {
             let top = hf * 0.48 - lines(&self.center) as f32 * (hf * 0.028).clamp(16.0, 34.0) * 0.7;
             areas.push(TextArea { buffer: &self.center, left: wf * 0.1, top, scale: 1.0, bounds: full, default_color: Color::rgba(220, 248, 255, 235), custom_glyphs: &[] });
         }
-        for (slot, lbl) in self.ui_slots.iter().zip(f.ui_labels.iter()) {
-            if lbl.color[3] == 0 || lbl.clip[2] <= lbl.clip[0] || lbl.clip[3] <= lbl.clip[1] {
-                continue;
-            }
-            areas.push(TextArea {
-                buffer: &slot.buf,
-                left: lbl.x,
-                top: lbl.y,
-                scale: 1.0,
-                bounds: TextBounds {
-                    left: lbl.clip[0].max(0),
-                    top: lbl.clip[1].max(0),
-                    right: lbl.clip[2].min(w as i32),
-                    bottom: lbl.clip[3].min(h as i32),
-                },
-                default_color: Color::rgba(lbl.color[0], lbl.color[1], lbl.color[2], lbl.color[3]),
-                custom_glyphs: &[],
-            });
-        }
-
         self.viewport.update(queue, Resolution { width: w, height: h });
         if let Err(e) = self.renderer.prepare(device, queue, &mut self.font_system, &mut self.atlas, &self.viewport, areas, &mut self.swash) {
             eprintln!("文字の準備に失敗: {e}");

@@ -8,7 +8,7 @@ use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::{MetadataOptions, StandardTag};
+use symphonia::core::meta::{MetadataOptions, StandardTag, StandardVisualKey};
 
 /// 曲のタグ情報。歌詞の検索 (LRCLIB) と画面表示に使う。
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -100,6 +100,41 @@ pub fn probe_meta(path: &Path) -> Result<(TrackMeta, Option<f64>)> {
     Ok((meta, duration))
 }
 
+/// 埋め込みのジャケット画像 (エンコードされたまま) を取り出す。表紙 (FrontCover) を優先する。
+pub fn probe_cover(path: &Path) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .ok()?;
+    let mut md = format.metadata();
+    let rev = md.skip_to_latest()?;
+    let visuals = &rev.media.visuals;
+    visuals
+        .iter()
+        .find(|v| v.usage == Some(StandardVisualKey::FrontCover))
+        .or_else(|| visuals.first())
+        .map(|v| v.data.to_vec())
+}
+
+/// Symphonia の既定のデコーダーに、Opus (純 Rust の `symphonia-opus`) を足した一覧。
+/// Symphonia 本体が Opus に対応したらそちらを優先するよう、低い優先度で登録する。
+fn codecs() -> &'static symphonia::core::codecs::registry::CodecRegistry {
+    use symphonia::core::codecs::registry::CodecRegistry;
+    use symphonia::core::common::Tier;
+    static REG: std::sync::OnceLock<CodecRegistry> = std::sync::OnceLock::new();
+    REG.get_or_init(|| {
+        let mut r = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut r);
+        r.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        r
+    })
+}
+
 pub fn decode_file(path: &Path) -> Result<DecodedAudio> {
     let file = File::open(path).with_context(|| format!("ファイルを開けません: {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -124,7 +159,7 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio> {
         .as_ref()
         .and_then(|p| p.audio())
         .ok_or_else(|| anyhow!("音声トラックの情報が読めません"))?;
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .context("デコーダーを作れません")?;
 

@@ -18,7 +18,19 @@ pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 rfd = "0.15"
 dirs = "6"
+# 操作画面 (Home / Library / Settings) の UI。Visual Stage は自前の GPU オーバーレイ
+egui = { version = "0.38", features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-wgpu = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "wayland", "x11"] }
+# ライブラリ (楽曲・解析状態・再生履歴)
+rusqlite = { version = "0.44", features = ["bundled"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [dev-dependencies]
 # シェーダー (WGSL) の文法・型をテストで検証する。wgpu が内部で使うものと同じ版
 naga = { version = "30", features = ["wgsl-in"] }
+
+# API キーを Windows の資格情報マネージャーに保存する (regex を避けるため search 機能は切る)
+[target.'cfg(windows)'.dependencies]
+keyring-core = "1.1"
+windows-native-keyring-store = { version = "1.1", default-features = false }

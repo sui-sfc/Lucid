@@ -15,13 +15,23 @@
 - 設計と技術選定の解説: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 要件定義書 (今後の開発方針): [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)
 
-### サイバーパンク音楽デッキ (NEURAL DECK / CONFIG)
+### 操作画面 (Home / Library / Visual Score / Settings) と Visual Stage
 
-起動すると、3D サイバー空間の上に透過ホログラム UI を重ねた **NEURAL DECK** メイン画面が開きます。フォルダを指定するだけで楽曲ライブラリを構築でき (**既定では `.lrc` / `.txt` 歌詞ファイル付きの曲のみ読み込み**)、右上の透過ライブ窓で 3D ワイヤーを眺めながら選曲・検索・連続再生・音量記憶・各種設定変更まで GUI だけで完結します。
+操作画面 (Home・Library・Settings・ミニプレイヤー) は使いやすさを優先し、映像だけを見る **Visual Stage** は UI を最小限にしています (要件定義書の不変条件 4)。Home では映像を背景に再生中の曲と最近再生した曲を表示します。Library は SQLite に保存され、複数フォルダ・解析状態 (未解析 / 解析中 / 解析済み / 歌詞なし / 解析失敗)・検索・並べ替え・絞り込み・リスト / グリッド表示・再生キューに対応します。アルバムアートは埋め込み画像かフォルダの `cover.jpg` などから表示し、未解析の曲は裏で順に解析しておくので、再生を待たずに始められます (設定でオフにできます)。出力デバイスも Settings で選べます。UI の見た目は **Standard** (既定) と **Cyberpunk** から選べます。
 
-| NEURAL DECK × CYBERPUNK (ライブラリ＋透過ライブ窓) | SYSTEM CONFIG (全設定 GUI コンソール) |
+**Visual Score** 画面では、曲のエネルギー・曲構造 (イントロ / A メロ / サビ / C メロ など。推定の確からしさ付き)・コード・歌詞・感情・配色・演出をタイムラインで見られ、クリックでその位置へ移動できます。確からしさが低い区間は、役割に頼った大きな演出をせず音の特徴だけで演出します。
+
+Visual Stage は操作画面と同じナビゲーションとミニプレイヤーを使い、マウスを止めると消えます。右上のメニューから映像・歌詞・表示モードを切り替えられます。表示モードは **Standard** / **Immersive** (端にカーソルを寄せたときだけ UI を出す) / **Fullscreen** / **Desktop** (枠のない小さな常時最前面ウィンドウ。映像をドラッグで移動) の 4 つです。歌詞は下部と中央を選べます。
+
+Settings では、FPS の上限・垂直同期・ブルームの強さ・使う GPU・音声バッファ・解析キャッシュの上限、起動時のウィンドウと前回の曲の続き、歌詞フォルダと言語の優先、AI のプロバイダと LLM に送るデータ (歌詞は必須、曲の解析結果は選択可。曲名・ファイル・音声は送らない) を設定できます。ライブラリは「歌詞ファイルがある曲だけを取り込む」設定で曲数を絞れます。
+
+| Home (Standard) | Library リスト表示 (Standard) |
 |---|---|
-| ![deck cyberpunk](docs/images/deck_cyberpunk.jpg) | ![deck config](docs/images/deck_config.jpg) |
+| ![home](docs/images/home.jpg) | ![library list](docs/images/library_list.jpg) |
+| Library グリッド表示 (Cyberpunk テーマ) | Settings |
+| ![library grid cyberpunk](docs/images/library_grid_cyberpunk.jpg) | ![settings](docs/images/settings.jpg) |
+| Visual Score | Visual Stage (操作 UI と右上メニューを表示中) |
+| ![visual score](docs/images/score.jpg) | ![stage](docs/images/stage_dock.jpg) |
 | 曲解析連動カットイン歌詞 (左スライド帯 × 電脳コア) | ドロップ中央インパクト (ワイド帯 × 交差する刃) |
 | ![cutin left](docs/images/cutin_left.jpg) | ![cutin impact](docs/images/cutin_impact.jpg) |
 
@@ -85,32 +95,35 @@
 
 ## 使い方
 
-1. `lucid.exe` を起動する (**NEURAL DECK** メイン画面が開きます)
-2. `[+ FOLDER]` ボタンまたはフォルダのドラッグ＆ドロップで音楽フォルダを指定する (既定では同名 `.lrc` / `.txt` 歌詞ファイル付きの曲のみ一覧化します。`LYRICS ONLY` ボタンで全曲表示へ切替可能)
-3. 一覧から曲をクリックすると解析 (数秒) のあと再生が始まります。右上の透過ライブ窓または `[02 STAGE]` / `Tab` キーでフルスクリーン没入ビジュアライザーへ移行できます
-4. 音量は自動で記憶され、次の曲や次回起動時にもそのまま引き継がれます。表示・再生・ライブラリ・LLM などの全設定は `[03 CONFIG]` タブ (`,` キー) から GUI で操作できます
+1. `lucid.exe` を起動する (Home 画面が開きます。起動時の画面は設定で変えられます)
+2. Library の `+ フォルダ` ボタンまたはフォルダのドラッグ＆ドロップで音楽フォルダを追加する (複数可。すべての音声ファイルを一覧化し、`歌詞ありのみ` で歌詞ファイル付きの曲に絞り込めます)
+3. 一覧の曲をダブルクリックすると解析 (数秒) のあと再生が始まります。右クリックで「次に再生」「キューに追加」ができます。ミニプレイヤーの `ステージ` ボタンまたは `Tab` キーで映像だけの Visual Stage へ移ります
+4. 音量は自動で記憶され、次の曲や次回起動時にもそのまま引き継がれます。表示・再生・ライブラリ・LLM などの設定は Settings (`Ctrl+,`) で変えられます
 
-単体の音声ファイル (MP3 / FLAC / WAV / OGG / M4A など) をドラッグ＆ドロップ、または `O` キー / `[OPEN FILE]` から直接開くこともできます。歌詞が無い場合は LRCLIB (無料・登録不要の歌詞データベース) を曲名で検索します。
+単体の音声ファイル (MP3 / FLAC / WAV / OGG / Opus / M4A / AIFF など) をドラッグ＆ドロップ、または `Ctrl+O` / `+ ファイル` から直接開くこともできます。歌詞が無い場合は LRCLIB (無料・登録不要の歌詞データベース) を曲名で検索します。
 
 | キー | 動作 |
 |---|---|
-| Tab | デッキ画面 (`DECK`) / ステージ没入画面 (`STAGE`) の切替 |
-| , (カンマ) | システム設定画面 (`CONFIG`) の開閉 |
-| / | ライブラリ検索ボックスへフォーカス (`DECK` 画面) |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 | Home / Library / Visual Stage / Visual Score |
+| Ctrl+, | Settings |
+| Tab | 操作画面と Visual Stage の切替 |
+| Ctrl+F | ライブラリ検索ボックスへフォーカス |
 | Space | 再生 / 一時停止 |
 | ← / → | 5 秒戻る / 進む |
 | ↑ / ↓ | 音量 (自動記憶して次の曲・次回起動へ引き継ぎ) |
 | M | ミュート切替 |
 | [ / ] | 前の曲 / 次の曲 |
 | F / F11 | 全画面 |
-| Esc | 全画面解除 / 設定を閉じる (通常時は終了) |
-| O | 単体の音声ファイルを開く |
+| Esc | 全画面解除 / Visual Stage を抜ける |
+| Ctrl+O / Ctrl+Shift+O | 音声ファイルを開く / フォルダを追加 |
 | V | 表示モード切替 (`CYBER WIRE` / `CYBER GRID` / `AURORA`) |
 | T | カラーテーマ切替 (`CYBERPUNK` / `NEON TOKYO` / `NETRUNNER` / `ORIGINAL`) |
 | G | ポストエフェクト強度切替 (`NORMAL` / `OVERDRIVE` / `MINIMAL`) |
 | L | 歌詞の表示切替 |
 | H | テレメトリ HUD・先読みタイムラインの表示切替 |
 | R | 解析をやり直す |
+
+V / T / G / H / L / R / F は Visual Stage でだけ効きます (操作画面では文字入力と衝突しないように無効)。
 
 コマンドライン: `lucid.exe [音声ファイルまたはフォルダ] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-endpoint URL] [--llm-model 名前] [--llm-api-key KEY] [--mode wire|grid|aurora] [--theme cyberpunk|tokyo|matrix|original] [--fx normal|overdrive|minimal]`
 - `--offline`: 歌詞のネット検索をしない (設定した LLM / API は使う)
@@ -125,19 +138,19 @@
 無くても動きます (辞書ベースの解析になります)。外部の OpenAI 互換 API (自前ホストの Qwen / vLLM / Ollama リモート / OpenAI / Gemini / OpenRouter / DashScope / Groq 等)・Anthropic API・ローカル Ollama のいずれにも対応しています。
 
 #### 外部 API (友人の Qwen サーバー・クラウド API 等) を指定して使う場合
-1. アプリの `[03 CONFIG]` タブ (`,` キー) → `04 // ANALYSIS & AI / LLM` を開く
-2. `URL`・`MODEL`・`KEY` の各入力欄をクリックして入力するか、`[PASTE]` ボタン (または `Ctrl+V`) で貼り付ける (自動で `config.json` に保存されます。`KEY` は画面上でマスク表示)
+1. Settings (`Ctrl+,`) の `AI` を開く
+2. `URL`・`モデル`・`API キー` を入力する (`Ctrl+V` で貼り付け可。URL とモデルは `config.json` に、**API キーは Windows の資格情報マネージャーに**保存され、設定ファイルには平文で残りません。v0.1 で `config.json` に保存したキーは起動時に自動で移します)
    - OpenAI 互換サーバー (`https://.../v1` や `https://.../v1/chat/completions`)、リモート Ollama (`http://ホスト:11434`)、Gemini (`https://generativelanguage.googleapis.com/v1beta/openai`)、Anthropic (`https://api.anthropic.com`) のいずれも自動判別します
    - Qwen3 / QwQ などの `<think>...</think>` 思考タグ付き応答も自動で除去して JSON を読み取ります
    - API キーは環境変数 (`LUCID_LLM_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `DASHSCOPE_API_KEY` 等) からも自動読み込みできます
-3. `[TEST API]` ボタンで疎通確認し、`OK: OpenAI互換 // qwen...` と出れば準備完了です
+3. `接続テスト` ボタンで疎通確認し、`OK: OpenAI互換 // qwen...` と出れば準備完了です
 
 #### ローカル LLM (Ollama 等) を使う場合
 1. [Ollama](https://ollama.com) をインストールし、モデルを取得する (`ollama pull qwen2.5:7b` など)
 2. `URL` と `MODEL` を空 (`AUTO`) のまま Lucid で曲を開くと、Ollama (`localhost:11434`) / LM Studio (`localhost:1234`) / llama.cpp (`localhost:8080`) を自動で見つけて使います
 
 - **再生はすぐ始まります**: まず辞書の解析で再生を始め、裏で AI が音楽解析結果と歌詞から自由図形を含む絵コンテを生成し終えたら差し替えます。結果はキャッシュされるので 2 回目からは待ちません
-- **設定ファイル**: `%APPDATA%\Lucid\config.json` (初回起動時に作られます。GUI 設定画面 `[03 CONFIG]` からも編集可能)
+- **設定ファイル**: `%APPDATA%\Lucid\config.json` (初回起動時に作られます。Settings 画面からも編集可能)
   ```json
   {
     "llm": { "enabled": true, "endpoint": null, "model": null, "api_key": null, "timeout_secs": 180, "batch": 8 },
@@ -148,7 +161,7 @@
   }
   ```
   `model` が空なら、サーバーにあるモデルから Qwen → Gemma → Llama → Mistral → Phi の順に選びます (埋め込み専用モデルは除外)
-- 前に辞書で解析した曲は、LLM 有効化後に自動で再解析されます。モデルや API を切り替えたときは R キーまたは設定画面の `FORCE REANALYZE` で解析し直してください
+- 前に辞書で解析した曲は、LLM 有効化後に自動で再解析されます。モデルや API を切り替えたときは Visual Stage の R キーまたは Settings › AI の `再生中の曲を解析し直す` で解析し直してください
 
 ## ビルド
 
@@ -195,7 +208,6 @@ docs/
 
 - [x] ローカル音声ファイルの再生と事前解析、音量の自動記憶＆次曲/次回起動引き継ぎ
 - [x] フォルダ指定による音楽ライブラリ一覧 (既定で歌詞ファイルありのみ読み込み・インクリメンタル検索・連続再生/シャッフル/リピート)
-- [x] サイバーパンク・ホログラム音楽デッキ (`NEURAL DECK`) と全設定 GUI コンソール (`CONFIG`)
 - [x] テンポ (高速アニソン倍速補正) / ビート / 拍子 (3/4・4/4) / キー / 拡張コード (7th・sus4・dim) / コード進行 (王道・丸サ・小室等) / 転調 / 曲構造 / HPSS 音源分離の推定
 - [x] LRC 歌詞 (拡張 LRC の単語タイミング対応) と LRCLIB からの取得
 - [x] 歌詞のムード・モチーフ解析 (アニソン・ボカロ・サイバーパンク頻出語を含む約 1,000 語のオフライン辞書)
@@ -203,7 +215,9 @@ docs/
 - [x] ローカル LLM (Ollama / LM Studio / llama.cpp server) による音楽解析＋歌詞連動の絵コンテ＆自由図形 3D ワイヤー生成 (`custom` + 対称/回転体/放射/押し出し/スプライン補間)
 - [x] 先読み演出 (溜め・ドロップ・転調) と先読みセクションタイムライン HUD
 - [x] 2 段 HDR ピラミッドブルーム・色収差・グリッチのポストエフェクト、サイバーパンク空間モード、4 種のカラーテーマ
-- [ ] v0.2: 操作画面の刷新 (egui の Home / Library / Settings)・SQLite ライブラリ・再生キュー・API キーの資格情報マネージャー保存
-- [ ] v0.3: Scene Layer (雨の都市・深海・星空) と Wire の合成、感情ベクトルと情景の解析、Visual Score 画面
-- [ ] 将来: Spotify 等の外部プレイヤー連携 (WASAPI ループバック + Windows メディアセッション)。方針は ARCHITECTURE.md の 9 章
+- [x] v0.2: 操作画面の刷新 (egui の Home / Library / Settings・ミニプレイヤー)・SQLite ライブラリ (解析状態 5 種)・再生キュー・Standard / Cyberpunk テーマ・API キーの資格情報マネージャー保存・アルバムアート・裏での一括解析・出力デバイスの選択・リアルタイム Peak / Spectral Flux / Stereo Width
+- [x] Visual Score 画面 (閲覧・プレビュー)、サビ / C メロの推定と確からしさ、Stage の表示モード 4 種、描画と性能の設定、解析のキャンセル、GPU デバイスロストからの復帰
+- [ ] v0.3: Scene Layer (雨の都市・深海・星空) と Wire の合成、感情ベクトルと情景の解析
+- [ ] 表示言語の切り替え (日本語 / English)
+- 外部プレイヤー連携は当面行いません
 - 詳細は [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) の 14 章
