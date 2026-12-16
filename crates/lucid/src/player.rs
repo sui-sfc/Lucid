@@ -24,6 +24,8 @@ struct Shared {
     playing: AtomicBool,
     volume: AtomicU32,
     base: Instant,
+    /// デバイスが無いときの代わりの時計が動いているか
+    clock: AtomicBool,
 }
 
 pub struct Player {
@@ -34,9 +36,22 @@ pub struct Player {
     frames: usize,
 }
 
+/// 出力デバイスの一覧 (保存用の ID, 表示名)。
+pub fn output_devices() -> Vec<(String, String)> {
+    let host = cpal::default_host();
+    let Ok(devs) = host.output_devices() else { return Vec::new() };
+    devs.filter_map(|d| {
+        let id = d.id().ok()?.to_string();
+        let name = d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| d.to_string());
+        Some((id, name))
+    })
+    .collect()
+}
+
 impl Player {
     /// 音声デバイスを開く。開けなければ無音のまま映像だけ進める (デバイス未接続の PC でも動かすため)。
-    pub fn new(samples: Arc<Vec<f32>>, channels: usize, sample_rate: u32) -> Self {
+    /// `device` は `output_devices` の ID。None か見つからなければ既定のデバイス。
+    pub fn new(samples: Arc<Vec<f32>>, channels: usize, sample_rate: u32, device: Option<&str>) -> Self {
         let frames = samples.len() / channels.max(1);
         let shared = Arc::new(Shared {
             samples,
@@ -47,16 +62,30 @@ impl Player {
             playing: AtomicBool::new(false),
             volume: AtomicU32::new(1f32.to_bits()),
             base: Instant::now(),
+            clock: AtomicBool::new(false),
         });
-        let stream = match open_stream(shared.clone(), sample_rate) {
-            Ok(s) => Some(s),
+        let mut p = Self { _stream: None, shared, sample_rate, frames };
+        p.open(device);
+        p
+    }
+
+    fn open(&mut self, device: Option<&str>) {
+        // 時計を止めてから古い出力を閉じる (両方で位置を進めないように)
+        self.shared.clock.store(false, Ordering::SeqCst);
+        self._stream = None;
+        match open_stream(self.shared.clone(), self.sample_rate, device) {
+            Ok(s) => self._stream = Some(s),
             Err(e) => {
                 eprintln!("音声出力を開けません。無音で再生します: {e:#}");
-                spawn_clock(Arc::downgrade(&shared), sample_rate, frames);
-                None
+                self.shared.clock.store(true, Ordering::SeqCst);
+                spawn_clock(Arc::downgrade(&self.shared), self.sample_rate, self.frames);
             }
-        };
-        Self { _stream: stream, shared, sample_rate, frames }
+        }
+    }
+
+    /// 再生位置・音量はそのままで出力デバイスを切り替える。
+    pub fn switch_device(&mut self, device: Option<&str>) {
+        self.open(device);
     }
 
     pub fn has_audio(&self) -> bool {
@@ -138,11 +167,18 @@ impl crate::audio_source::AudioSource for Player {
     fn pcm(&self) -> Option<(&[f32], usize)> {
         Some((self.shared.samples.as_slice(), self.shared.channels))
     }
+    fn set_output_device(&mut self, device: Option<&str>) {
+        self.switch_device(device)
+    }
 }
 
-fn open_stream(shared: Arc<Shared>, sample_rate: u32) -> Result<cpal::Stream> {
+fn open_stream(shared: Arc<Shared>, sample_rate: u32, device: Option<&str>) -> Result<cpal::Stream> {
     let host = cpal::default_host();
-    let device = host.default_output_device().ok_or_else(|| anyhow!("音声出力デバイスが見つかりません"))?;
+    let chosen = device.and_then(|id| id.parse::<cpal::DeviceId>().ok()).and_then(|id| host.device_by_id(&id));
+    if device.is_some() && chosen.is_none() {
+        eprintln!("選んだ出力デバイスが見つからないので既定のデバイスを使います");
+    }
+    let device = chosen.or_else(|| host.default_output_device()).ok_or_else(|| anyhow!("音声出力デバイスが見つかりません"))?;
     let supported = device.default_output_config().context("出力設定を取得できません")?;
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
@@ -164,6 +200,9 @@ fn spawn_clock(shared: std::sync::Weak<Shared>, rate: u32, frames: usize) {
     std::thread::spawn(move || {
         let mut last = Instant::now();
         while let Some(s) = shared.upgrade() {
+            if !s.clock.load(Ordering::SeqCst) {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
             let now = Instant::now();
             let seek = s.seek.swap(NO_SEEK, Ordering::Relaxed);

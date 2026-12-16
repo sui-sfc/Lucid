@@ -185,11 +185,14 @@ pub struct AudioConfig {
     pub shuffle: bool,
     /// 曲終了時にライブラリの次の曲へ自動遷移する
     pub auto_next: bool,
+    /// 出力デバイスの ID (None は Windows の既定のデバイス)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_device: Option<String>,
 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        Self { volume: 0.85, repeat: "all".into(), shuffle: false, auto_next: true }
+        Self { volume: 0.85, repeat: "all".into(), shuffle: false, auto_next: true, output_device: None }
     }
 }
 

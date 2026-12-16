@@ -66,6 +66,8 @@ struct App {
     proxy: EventLoopProxy<AppEvent>,
     cfg: Config,
     batch: batch::BatchAnalyzer,
+    /// 出力デバイスの一覧 (Settings を開いたときに読み直す)
+    output_devices: Vec<(String, String)>,
     background_analysis: bool,
     offline: bool,
     llm_enabled: bool,
@@ -199,6 +201,9 @@ impl App {
         }
         if v == ViewMode::Stage {
             self.prev_view = self.ui.view;
+        }
+        if v == ViewMode::Settings {
+            self.output_devices = player::output_devices();
         }
         self.ui.set_view(v);
     }
@@ -384,7 +389,7 @@ impl App {
         self.loading = false;
         self.batch.set_paused(false);
         self.pending_path = None;
-        let source: Box<dyn AudioSource> = Box::new(LocalAudioSource::new(l.samples.clone(), l.channels, l.sample_rate));
+        let source: Box<dyn AudioSource> = Box::new(LocalAudioSource::new(l.samples.clone(), l.channels, l.sample_rate, self.cfg.audio.output_device.as_deref()));
         // 記憶しているマスター音量を新しいトラックへ確実に引き継ぐ
         source.set_volume(self.effective_volume());
         source.seek(std::mem::take(&mut self.start_at));
@@ -567,6 +572,14 @@ impl App {
                 self.grid_layout = on;
                 self.save_library_prefs();
             }
+            UiAction::SetOutputDevice(id) => {
+                self.cfg.audio.output_device = id;
+                config::save_audio(&self.cfg.audio);
+                if let Some(s) = self.song.as_mut() {
+                    s.source.set_output_device(self.cfg.audio.output_device.as_deref());
+                }
+            }
+            UiAction::RefreshOutputDevices => self.output_devices = player::output_devices(),
             UiAction::ToggleBackgroundAnalysis => {
                 self.background_analysis = !self.background_analysis;
                 self.save_library_prefs();
@@ -995,6 +1008,8 @@ impl App {
                     batch_current: self.batch.current(),
                     batch_progress: self.batch.progress(),
                     background_analysis: self.background_analysis,
+                    output_devices: &self.output_devices,
+                    output_device: self.cfg.audio.output_device.as_deref(),
                     scan_error: self.scan_error.as_deref(),
                     volume: self.volume,
                     muted: self.muted,
@@ -1400,6 +1415,7 @@ fn main() -> anyhow::Result<()> {
     let mut app = App {
         proxy: event_loop.create_proxy(),
         batch,
+        output_devices: Vec::new(),
         background_analysis: cfg.library.background_analysis,
         offline,
         llm_enabled,

@@ -1144,6 +1144,8 @@ mod preview_tests {
                     batch_current: None,
                     batch_progress: Some((12, 340)),
                     background_analysis: true,
+                    output_devices: &[],
+                    output_device: None,
                     scan_error: None,
                     volume: 0.85,
                     muted: false,

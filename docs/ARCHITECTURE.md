@@ -45,11 +45,13 @@
 | `  src/bin/analyze.rs` | 解析結果を表示する CLI (`lucid-analyze`) |
 | `  examples/mock_llm.rs` | テスト用の偽の LLM サーバー (Ollama の API の形だけ真似る) |
 | `crates/lucid/` | Windows アプリ本体 |
-| `  src/player.rs` | 音声出力 (cpal → WASAPI) と再生位置・音量の管理 |
+| `  src/player.rs` | 音声出力 (cpal → WASAPI、出力デバイスの選択) と再生位置・音量の管理 |
 | `  src/audio_source.rs` | 音声の出どころの抽象 (`AudioSource`)。v0.2 はローカル再生 (`player.rs`) のみ |
 | `  src/library.rs` | フォルダの非同期スキャン (全音声ファイル、高速タグ読み取り・歌詞ファイル検出) と解析状態 5 種 |
 | `  src/library_db.rs` | ライブラリの保存先 (SQLite `%LOCALAPPDATA%\Lucid\library.db`: フォルダ・曲・解析状態・再生履歴) |
 | `  src/secret.rs` | LLM の API キーを Windows の資格情報マネージャーへ保存 (`keyring-core`) |
+| `  src/art.rs` | アルバムアートの読み込み (埋め込み画像・`cover.jpg` 等) と縮小・GPU 上の枚数制限 |
+| `  src/batch.rs` | 未解析の曲を裏で 1 曲ずつ解析してキャッシュを作る (再生の読み込み中は止める) |
 | `  src/gui.rs` | 操作画面 (egui): Home / Library / Settings / ミニプレイヤー / 再生キュー、Standard と Cyberpunk の UI テーマ |
 | `  src/loader.rs` | 別スレッドでの読み込み、解析キャッシュ、裏での LLM 解析 |
 | `  src/config.rs` | 設定ファイル (`%APPDATA%\Lucid\config.json` — 表示・音量/再生・ライブラリ・解析。API キーは保存しない) |

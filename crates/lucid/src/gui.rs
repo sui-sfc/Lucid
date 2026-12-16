@@ -45,6 +45,9 @@ pub struct GuiInput<'a> {
     pub batch_current: Option<&'a Path>,
     pub batch_progress: Option<(usize, usize)>,
     pub background_analysis: bool,
+    /// 出力デバイスの一覧 (ID, 表示名) と選んでいるもの (None は既定)
+    pub output_devices: &'a [(String, String)],
+    pub output_device: Option<&'a str>,
     pub scan_error: Option<&'a str>,
     pub volume: f32,
     pub muted: bool,
@@ -679,6 +682,31 @@ impl Gui {
         });
         toggle_row(ui, pal, "シャッフル", input.shuffle, UiAction::ToggleShuffle, out);
         toggle_row(ui, pal, "曲が終わったら次の曲へ", input.auto_next, UiAction::ToggleAutoNext, out);
+        setting_row(ui, pal, "出力デバイス", |ui| {
+            const DEFAULT: &str = "既定 (Windows の設定に従う)";
+            let current = match input.output_device {
+                None => DEFAULT.to_string(),
+                Some(id) => input
+                    .output_devices
+                    .iter()
+                    .find(|(d, _)| d == id)
+                    .map(|(_, n)| n.clone())
+                    .unwrap_or_else(|| "見つかりません (既定を使用中)".into()),
+            };
+            egui::ComboBox::from_id_salt("output-device").width(320.0).selected_text(current).show_ui(ui, |ui| {
+                if ui.selectable_label(input.output_device.is_none(), DEFAULT).clicked() {
+                    out.push(UiAction::SetOutputDevice(None));
+                }
+                for (id, name) in input.output_devices {
+                    if ui.selectable_label(input.output_device == Some(id.as_str()), name).clicked() {
+                        out.push(UiAction::SetOutputDevice(Some(id.clone())));
+                    }
+                }
+            });
+            if ui.small_button("更新").on_hover_text("デバイスの一覧を読み直す").clicked() {
+                out.push(UiAction::RefreshOutputDevices);
+            }
+        });
 
         section(ui, pal, "映像");
         setting_row(ui, pal, "モード", |ui| {

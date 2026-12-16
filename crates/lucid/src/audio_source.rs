@@ -20,6 +20,8 @@ pub trait AudioSource {
     fn sample_rate(&self) -> u32;
     /// 曲全体の PCM (インターリーブの f32) とチャンネル数。事前解析ができるソースだけが返す
     fn pcm(&self) -> Option<(&[f32], usize)>;
+    /// 出力デバイスを切り替える (`player::output_devices` の ID。None で既定)。音を出さないソースでは何もしない
+    fn set_output_device(&mut self, _device: Option<&str>) {}
 }
 
 /// ローカルファイルの再生。

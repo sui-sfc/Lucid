@@ -56,6 +56,8 @@ pub enum UiAction {
     SetGridLayout(bool),
     ToggleRecursive,
     ToggleBackgroundAnalysis,
+    SetOutputDevice(Option<String>),
+    RefreshOutputDevices,
     QueueAdd(PathBuf),
     QueuePlayNext(PathBuf),
     QueueRemove(usize),

@@ -17,7 +17,7 @@
 
 ### 操作画面 (Home / Library / Settings) と Visual Stage
 
-操作画面 (Home・Library・Settings・ミニプレイヤー) は使いやすさを優先し、映像だけを見る **Visual Stage** は UI を最小限にしています (要件定義書の不変条件 4)。Home では映像を背景に再生中の曲と最近再生した曲を表示します。Library は SQLite に保存され、複数フォルダ・解析状態 (未解析 / 解析中 / 解析済み / 歌詞なし / 解析失敗)・検索・並べ替え・絞り込み・リスト / グリッド表示・再生キューに対応します。UI の見た目は **Standard** (既定) と **Cyberpunk** から選べます。
+操作画面 (Home・Library・Settings・ミニプレイヤー) は使いやすさを優先し、映像だけを見る **Visual Stage** は UI を最小限にしています (要件定義書の不変条件 4)。Home では映像を背景に再生中の曲と最近再生した曲を表示します。Library は SQLite に保存され、複数フォルダ・解析状態 (未解析 / 解析中 / 解析済み / 歌詞なし / 解析失敗)・検索・並べ替え・絞り込み・リスト / グリッド表示・再生キューに対応します。アルバムアートは埋め込み画像かフォルダの `cover.jpg` などから表示し、未解析の曲は裏で順に解析しておくので、再生を待たずに始められます (設定でオフにできます)。出力デバイスも Settings で選べます。UI の見た目は **Standard** (既定) と **Cyberpunk** から選べます。
 
 | Home (Standard) | Library リスト表示 (Standard) |
 |---|---|
@@ -207,7 +207,7 @@ docs/
 - [x] ローカル LLM (Ollama / LM Studio / llama.cpp server) による音楽解析＋歌詞連動の絵コンテ＆自由図形 3D ワイヤー生成 (`custom` + 対称/回転体/放射/押し出し/スプライン補間)
 - [x] 先読み演出 (溜め・ドロップ・転調) と先読みセクションタイムライン HUD
 - [x] 2 段 HDR ピラミッドブルーム・色収差・グリッチのポストエフェクト、サイバーパンク空間モード、4 種のカラーテーマ
-- [x] v0.2: 操作画面の刷新 (egui の Home / Library / Settings・ミニプレイヤー)・SQLite ライブラリ (解析状態 5 種)・再生キュー・Standard / Cyberpunk テーマ・API キーの資格情報マネージャー保存・リアルタイム Peak / Spectral Flux / Stereo Width
+- [x] v0.2: 操作画面の刷新 (egui の Home / Library / Settings・ミニプレイヤー)・SQLite ライブラリ (解析状態 5 種)・再生キュー・Standard / Cyberpunk テーマ・API キーの資格情報マネージャー保存・アルバムアート・裏での一括解析・出力デバイスの選択・リアルタイム Peak / Spectral Flux / Stereo Width
 - [ ] v0.3: Scene Layer (雨の都市・深海・星空) と Wire の合成、感情ベクトルと情景の解析、Visual Score 画面
 - [ ] 将来: Spotify 等の外部プレイヤー連携 (WASAPI ループバック + Windows メディアセッション)。方針は ARCHITECTURE.md の 9 章
 - 詳細は [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) の 14 章
