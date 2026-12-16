@@ -45,7 +45,10 @@ pub enum LoadEvent {
 
 pub fn spawn(path: PathBuf, opts: LoadOptions, send: impl Fn(LoadEvent) + Send + 'static) {
     let my_gen = opts.generation.load(Ordering::SeqCst);
-    std::thread::spawn(move || match load(&path, opts.offline, opts.force, &send) {
+    let generation = opts.generation.clone();
+    // 別の曲を開くかキャンセルすると番号が変わる。そうしたら次の段階に進まずにやめる
+    let alive = move || generation.load(Ordering::SeqCst) == my_gen;
+    std::thread::spawn(move || match load(&path, opts.offline, opts.force, &alive, &send) {
         Ok(l) => {
             let score = l.score.clone();
             send(LoadEvent::Done(Box::new(l)));
@@ -89,16 +92,17 @@ fn refine(path: &Path, mut score: VisualScore, cfg: &LlmConfig, send_music: bool
     send(LoadEvent::Refined(path.to_path_buf(), Box::new(refined)));
 }
 
-fn load(path: &Path, offline: bool, force: bool, send: &impl Fn(LoadEvent)) -> anyhow::Result<Loaded> {
+fn load(path: &Path, offline: bool, force: bool, alive: &impl Fn() -> bool, send: &impl Fn(LoadEvent)) -> anyhow::Result<Loaded> {
     send(LoadEvent::Progress("デコード中…".into()));
     let audio = decode::decode_file(path)?;
+    anyhow::ensure!(alive(), "キャンセルしました");
 
     let cache = cache_path(path);
     let cached = (!force).then(|| read_cache(cache.as_deref())).flatten();
 
     let (score, from_cache) = match cached {
         Some(s) => (s, true),
-        None => (analyze_and_cache(path, &audio, offline, cache.as_deref(), |m| send(LoadEvent::Progress(m)))?, false),
+        None => (analyze_and_cache(path, &audio, offline, cache.as_deref(), alive, |m| send(LoadEvent::Progress(m)))?, false),
     };
     Ok(Loaded {
         path: path.to_path_buf(),
@@ -115,8 +119,16 @@ fn read_cache(cache: Option<&Path>) -> Option<VisualScore> {
     serde_json::from_slice::<VisualScore>(&b).ok().filter(|s| s.version == SCORE_VERSION)
 }
 
-fn analyze_and_cache(path: &Path, audio: &decode::DecodedAudio, offline: bool, cache: Option<&Path>, progress: impl Fn(String)) -> anyhow::Result<VisualScore> {
+fn analyze_and_cache(
+    path: &Path,
+    audio: &decode::DecodedAudio,
+    offline: bool,
+    cache: Option<&Path>,
+    alive: &impl Fn() -> bool,
+    progress: impl Fn(String),
+) -> anyhow::Result<VisualScore> {
     let features = analysis::analyze(audio, |stage| progress(format!("解析中: {stage}")));
+    anyhow::ensure!(alive(), "キャンセルしました");
     progress("歌詞を探しています…".into());
     let src = lyrics::find_lyrics(path, &audio.meta, audio.duration(), offline);
     let lyr = src.map(|s| lyrics::analyze(s, audio.duration()));
@@ -140,13 +152,14 @@ pub fn score_has_lyrics(score: &VisualScore) -> bool {
 
 /// 再生せずに解析だけしてキャッシュに保存する (ライブラリの裏での一括解析用)。
 /// 戻り値は歌詞の演出が付いたか。キャッシュが既にあれば解析しない。
-pub fn analyze_only(path: &Path, offline: bool) -> anyhow::Result<bool> {
+pub fn analyze_only(path: &Path, offline: bool, alive: &impl Fn() -> bool) -> anyhow::Result<bool> {
     let cache = cache_path(path);
     if let Some(s) = read_cache(cache.as_deref()) {
         return Ok(score_has_lyrics(&s));
     }
     let audio = decode::decode_file(path)?;
-    let score = analyze_and_cache(path, &audio, offline, cache.as_deref(), |_| {})?;
+    anyhow::ensure!(alive(), "キャンセルしました");
+    let score = analyze_and_cache(path, &audio, offline, cache.as_deref(), alive, |_| {})?;
     Ok(score_has_lyrics(&score))
 }
 

@@ -228,6 +228,9 @@ pub struct Gui {
     score: score_view::ScoreState,
     /// 歌詞の手入力ダイアログ (曲, 曲名, 本文)
     lyrics_editor: Option<(PathBuf, String, String)>,
+    /// 今の画面と、それに切り替えた時刻 (画面遷移のフェード用)
+    view_since: (ViewMode, f64),
+    fade: bool,
 }
 
 const BOLD: &str = "bold";
@@ -242,7 +245,9 @@ impl Gui {
     /// ウィンドウなしで作る (画面のプレビュー書き出し用)。
     #[cfg(test)]
     pub fn headless(fonts: (Option<FontBytes>, Option<FontBytes>)) -> Self {
-        Self::with_state(egui::Context::default(), None, fonts)
+        let mut g = Self::with_state(egui::Context::default(), None, fonts);
+        g.fade = false;
+        g
     }
 
     fn with_state(ctx: egui::Context, state: Option<egui_winit::State>, fonts: (Option<FontBytes>, Option<FontBytes>)) -> Self {
@@ -269,6 +274,8 @@ impl Gui {
             stage_chrome_override: None,
             score: Default::default(),
             lyrics_editor: None,
+            view_since: (ViewMode::Home, f64::NEG_INFINITY),
+            fade: true,
         }
     }
 
@@ -360,6 +367,16 @@ impl Gui {
         }
         nav_panel(ui, input, &pal, out);
         mini_player(ui, input, &pal, &mut self.art, out);
+        // 画面を切り替えたら中身を短くフェードインする (要件定義書 8.10)
+        let now = ui.ctx().input(|i| i.time);
+        if self.view_since.0 != input.view {
+            self.view_since = (input.view, now);
+        }
+        let k = ((now - self.view_since.1) / 0.18).clamp(0.0, 1.0) as f32;
+        if k < 1.0 && self.fade {
+            ui.multiply_opacity(k * (2.0 - k));
+            ui.ctx().request_repaint();
+        }
         match input.view {
             ViewMode::Home => *visual_rect = Some(self.home(ui, input, &pal, out)),
             ViewMode::Library => self.library(ui, input, &pal, out),
@@ -508,7 +525,10 @@ impl Gui {
                     } else if let Some((done, total)) = input.batch_progress {
                         ui.spinner();
                         ui.label(RichText::new(format!("裏で解析中 {done}/{total}")).color(pal.dim))
-                            .on_hover_text("未解析の曲を順に解析しています。設定 › ライブラリで止められます");
+                            .on_hover_text("未解析の曲を順に解析しています");
+                        if ui.small_button("止める").on_hover_text("裏での解析をやめる (設定 › ライブラリで再開できます)").clicked() {
+                            out.push(UiAction::ToggleBackgroundAnalysis);
+                        }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let q = if input.queue.is_empty() { "キュー".to_string() } else { format!("キュー ({})", input.queue.len()) };
@@ -1325,8 +1345,21 @@ fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, arts: &mut ArtCac
                     });
                 } else {
                     ui.painter().rect_filled(art, CornerRadius::same(pal.radius.min(8)), pal.panel_hi);
-                    let msg = input.loading.map(|(p, _)| format!("読み込み中: {}", file_label(p))).unwrap_or_else(|| "再生していません".into());
-                    ui.add(egui::Label::new(RichText::new(msg).color(pal.dim)).truncate());
+                    if let Some((p, msg)) = input.loading {
+                        ui.vertical(|ui| {
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(RichText::new(file_label(p)).color(pal.text)).truncate());
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.add(egui::Label::new(RichText::new(msg).color(pal.dim).size(12.0)).truncate());
+                                if ui.small_button("やめる").on_hover_text("読み込みと解析をやめる").clicked() {
+                                    out.push(UiAction::CancelLoad);
+                                }
+                            });
+                        });
+                    } else {
+                        ui.add(egui::Label::new(RichText::new("再生していません").color(pal.dim)).truncate());
+                    }
                 }
             });
 

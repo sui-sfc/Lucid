@@ -100,6 +100,8 @@ pub enum UiAction {
     SetStageDisplay(String),
     /// 歌詞の位置 ("bottom" | "center")
     SetLyricsPosition(String),
+    /// 曲の読み込み・解析をやめる
+    CancelLoad,
     /// 枠のないウィンドウをドラッグで動かす
     DragWindow,
     ToggleOffline,

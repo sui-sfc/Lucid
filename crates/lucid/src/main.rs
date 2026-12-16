@@ -47,7 +47,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 enum AppEvent {
-    Load(LoadEvent),
+    /// 読み込みの番号 (キャンセル・別の曲を開いた後に届いた古い結果を捨てる) と出来事
+    Load(u64, LoadEvent),
     Library(ScanResult),
     LlmTestDone(Result<String, String>),
     Batch(batch::BatchEvent),
@@ -143,6 +144,9 @@ struct App {
     rng_state: u64,
     /// Desktop モードに入る前のウィンドウの状態 (戻すときに使う)
     desktop_restore: Option<WindowRestore>,
+    /// GPU を作り直すときに使う
+    display: Option<winit::event_loop::OwnedDisplayHandle>,
+    gpu_retry_at: Option<Instant>,
 }
 
 /// Desktop モード (小型の常時最前面ウィンドウ) から戻すための、元のウィンドウの状態。
@@ -260,6 +264,7 @@ impl App {
             w.set_fullscreen(None);
             w.set_maximized(false);
             w.set_decorations(false);
+            w.set_min_inner_size(Some(LogicalSize::new(240.0, 135.0)));
             w.set_window_level(WindowLevel::AlwaysOnTop);
             let [dw, dh] = self.cfg.stage.desktop_size;
             let _ = w.request_inner_size(LogicalSize::new(dw.clamp(240.0, 1600.0), dh.clamp(135.0, 900.0)));
@@ -284,6 +289,7 @@ impl App {
             config::save_stage(&self.cfg.stage);
             w.set_window_level(WindowLevel::Normal);
             w.set_decorations(true);
+            w.set_min_inner_size(Some(LogicalSize::new(720.0, 480.0)));
             let _ = w.request_inner_size(r.size);
             if let Some(p) = r.pos {
                 w.set_outer_position(p);
@@ -442,10 +448,21 @@ impl App {
 
     // ───────────── 再生 ─────────────
 
-    fn open(&mut self, path: PathBuf, force: bool) {
-        if self.loading {
+    /// 読み込み・解析をやめる (要件定義書 12.2)。裏のスレッドは次の段階に進まずに終わる。
+    fn cancel_load(&mut self) {
+        if !self.loading {
             return;
         }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.loading = false;
+        self.pending_path = None;
+        self.status = None;
+        self.batch.set_paused(false);
+    }
+
+    fn open(&mut self, path: PathBuf, force: bool) {
+        // 読み込み中に別の曲を選んだら、前の読み込みをやめて新しい曲を開く
+        self.cancel_load();
         if let Some(s) = &self.song {
             s.source.set_playing(false);
         }
@@ -454,13 +471,13 @@ impl App {
         self.pending_path = Some(path.clone());
         self.status = Some("解析の準備中…".into());
         self.llm_status = None;
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.batch.set_paused(true);
         let proxy = self.proxy.clone();
         let llm = self.llm_enabled.then(|| self.llm_override.clone());
         let opts = LoadOptions { offline: self.offline, force, llm, send_music: self.cfg.ai.send_music, generation: self.generation.clone() };
         loader::spawn(path, opts, move |ev| {
-            let _ = proxy.send_event(AppEvent::Load(ev));
+            let _ = proxy.send_event(AppEvent::Load(my_gen, ev));
         });
     }
 
@@ -992,6 +1009,10 @@ impl App {
                 self.cfg.stage.lyrics_position = k;
                 config::save_stage(&self.cfg.stage);
             }
+            UiAction::CancelLoad => {
+                self.cancel_load();
+                self.ui.notify("読み込みをやめました");
+            }
             UiAction::DragWindow => {
                 if let Some(w) = &self.window {
                     let _ = w.drag_window();
@@ -1164,7 +1185,34 @@ impl App {
         }
     }
 
+    /// GPU デバイスを失ったら、描画とその上の egui を作り直す。
+    fn recover_gpu(&mut self) {
+        // 作り直しに失敗したときは 1 秒おきにやり直す
+        let need = match &self.renderer {
+            Some(r) => r.is_lost(),
+            None => self.window.is_some() && self.gpu_retry_at.is_none_or(|t| t.elapsed() > Duration::from_secs(1)),
+        };
+        if !need {
+            return;
+        }
+        self.gpu_retry_at = Some(Instant::now());
+        let (Some(window), Some(display)) = (self.window.clone(), self.display.clone()) else { return };
+        // 古いデバイスの資源を先に捨てる
+        self.gui = None;
+        self.renderer = None;
+        let perf = &self.cfg.performance;
+        match pollster::block_on(Renderer::new(window.clone(), display, &perf.gpu, perf.vsync)) {
+            Ok(r) => {
+                self.gui = Some(Gui::new(&window, r.ui_fonts()));
+                self.renderer = Some(r);
+                self.ui.notify("GPU をリセットしたので描画を作り直しました");
+            }
+            Err(e) => eprintln!("GPU を作り直せません: {e:#}"),
+        }
+    }
+
     fn frame(&mut self) {
+        self.recover_gpu();
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
@@ -1533,6 +1581,7 @@ impl ApplicationHandler<AppEvent> for App {
             _ => {}
         }
         let window = Arc::new(el.create_window(attrs).expect("ウィンドウを作れません"));
+        self.display = Some(el.owned_display_handle());
         let perf = &self.cfg.performance;
         match pollster::block_on(Renderer::new(window.clone(), el.owned_display_handle(), &perf.gpu, perf.vsync)) {
             Ok(r) => {
@@ -1569,7 +1618,9 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn user_event(&mut self, _el: &ActiveEventLoop, ev: AppEvent) {
         match ev {
-            AppEvent::Load(lev) => match lev {
+            AppEvent::Load(gen_, lev)
+                if gen_ != self.generation.load(Ordering::SeqCst) && matches!(lev, LoadEvent::Progress(_) | LoadEvent::Done(_) | LoadEvent::Failed(_)) => {}
+            AppEvent::Load(_, lev) => match lev {
                 LoadEvent::Progress(msg) => self.status = Some(msg),
                 LoadEvent::Done(l) => self.on_loaded(*l),
                 LoadEvent::LlmStatus(path, msg) => {
@@ -1815,6 +1866,8 @@ fn main() -> anyhow::Result<()> {
         last_frame: Instant::now(),
         rng_state: seed,
         desktop_restore: None,
+        display: None,
+        gpu_retry_at: None,
         cfg,
     };
     event_loop.run_app(&mut app)?;

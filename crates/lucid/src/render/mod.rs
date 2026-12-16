@@ -490,6 +490,8 @@ pub struct Renderer {
     /// 使っている GPU の名前と、選べる GPU の名前
     pub adapter_name: String,
     pub adapter_names: Vec<String>,
+    /// GPU デバイスを失った (ドライバーのリセットなど)。作り直しが要る
+    lost: Arc<std::sync::atomic::AtomicBool>,
     // wgpu のサーフェスより後に破棄されるよう、ウィンドウは最後に置く
     window: Arc<Window>,
 }
@@ -520,6 +522,15 @@ impl Renderer {
             .request_device(&wgpu::DeviceDescriptor { label: Some("lucid"), ..Default::default() })
             .await
             .context("GPU を初期化できません")?;
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |reason, msg| {
+            // Destroyed は自分で破棄したとき (作り直し・終了) なので無視する
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                eprintln!("GPU デバイスを失いました: {msg}");
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
@@ -537,7 +548,12 @@ impl Renderer {
         };
         surface.configure(&device, &config);
         let core = CoreRenderer::new(device, queue, format, config.width, config.height);
-        Ok(Self { instance, surface, config, core, adapter_name, adapter_names, window })
+        Ok(Self { instance, surface, config, core, adapter_name, adapter_names, lost, window })
+    }
+
+    /// GPU デバイスを失ったか (要件定義書 12.2: 描画を作り直して復帰する)。
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {

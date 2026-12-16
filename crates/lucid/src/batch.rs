@@ -22,6 +22,8 @@ struct Shared {
     wake: Condvar,
     paused: AtomicBool,
     offline: AtomicBool,
+    /// 今の曲の解析をやめる (次の段階に進まない)
+    cancel: AtomicBool,
 }
 
 pub struct BatchAnalyzer {
@@ -39,6 +41,7 @@ impl BatchAnalyzer {
             wake: Condvar::new(),
             paused: AtomicBool::new(false),
             offline: AtomicBool::new(offline),
+            cancel: AtomicBool::new(false),
         });
         let s = shared.clone();
         let _ = std::thread::Builder::new().name("batch-analysis".into()).spawn(move || worker(s, send));
@@ -58,7 +61,9 @@ impl BatchAnalyzer {
         self.shared.wake.notify_one();
     }
 
+    /// 待っている曲を空にして、解析中の曲もやめる。
     pub fn clear(&mut self) {
+        self.shared.cancel.store(true, Ordering::SeqCst);
         self.set_queue(Vec::new());
     }
 
@@ -110,10 +115,13 @@ fn worker(s: Arc<Shared>, send: impl Fn(BatchEvent)) {
                 q = s.wake.wait_timeout(q, Duration::from_millis(500)).unwrap().0;
             }
         };
+        s.cancel.store(false, Ordering::SeqCst);
         send(BatchEvent::Started(path.clone()));
-        let state = match loader::analyze_only(&path, s.offline.load(Ordering::SeqCst)) {
+        let alive = || !s.cancel.load(Ordering::SeqCst);
+        let state = match loader::analyze_only(&path, s.offline.load(Ordering::SeqCst), &alive) {
             Ok(true) => AnalysisState::Completed,
             Ok(false) => AnalysisState::LyricsMissing,
+            Err(_) if !alive() => AnalysisState::NotAnalyzed,
             Err(_) => AnalysisState::Failed,
         };
         send(BatchEvent::Finished(path, state));
