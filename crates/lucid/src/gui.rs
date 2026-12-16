@@ -3,11 +3,14 @@
 //! 要件定義書の不変条件 4: 操作画面は「使いやすさ」を優先し、Visual Stage (`ui.rs`) とは明確に分ける。
 //! この画面は状態を持たない描画関数の集まりで、操作はすべて `UiAction` としてアプリに返す。
 
+use crate::ui::{LibLayout, SceneParam};
+use lucid_core::semantics::SceneId;
+use crate::i18n::tr;
 use crate::art::ArtCache;
 #[path = "gui_score.rs"]
 mod score_view;
 pub use score_view::ScoreView;
-use crate::config::{AI_PROVIDERS, GeneralConfig, MotionLevel, PerformanceConfig, RepeatMode, STAGE_DISPLAYS, StageConfig, UiTheme};
+use crate::config::{VisualConfig, AI_PROVIDERS, GeneralConfig, MotionLevel, PerformanceConfig, RepeatMode, STAGE_DISPLAYS, StageConfig, UiTheme};
 use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
 use crate::library_db::Folder;
 use crate::render::GuiFrame;
@@ -78,6 +81,10 @@ pub struct GuiInput<'a> {
     pub motion: MotionLevel,
     pub lyric_kinetic: bool,
     /// 歌詞のワイヤーフレームを描くか・その強さ
+    /// 映像の設定 (情景レイヤーなど)
+    pub visual_cfg: &'a VisualConfig,
+    /// 今の情景 (Scene Layer がオフなら None)
+    pub scene: Option<SceneId>,
     pub wire_on: bool,
     pub wire_intensity: f32,
     /// 前景とリングの選択 (設定の文字列: auto / off / 型のキー)
@@ -96,7 +103,7 @@ pub struct GuiInput<'a> {
     pub offline: bool,
     pub recursive: bool,
     pub filter_lyrics: bool,
-    pub grid_layout: bool,
+    pub layout: LibLayout,
     pub default_view: ViewMode,
     pub toast: Option<&'a str>,
 }
@@ -125,12 +132,12 @@ impl SortKey {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Title => "曲名",
-            Self::Artist => "アーティスト",
-            Self::Album => "アルバム",
-            Self::Duration => "長さ",
-            Self::Added => "追加日",
-            Self::LastPlayed => "最近再生",
+            Self::Title => tr("曲名"),
+            Self::Artist => tr("アーティスト"),
+            Self::Album => tr("アルバム"),
+            Self::Duration => tr("長さ"),
+            Self::Added => tr("追加日"),
+            Self::LastPlayed => tr("最近再生"),
         }
     }
 }
@@ -234,6 +241,8 @@ pub struct Gui {
     score: score_view::ScoreState,
     /// 歌詞の手入力ダイアログ (曲, 曲名, 本文)
     lyrics_editor: Option<(PathBuf, String, String)>,
+    /// アルバム表示で開いているアルバム
+    open_album: Option<(String, PathBuf)>,
     /// 今の画面と、それに切り替えた時刻 (画面遷移のフェード用)
     view_since: (ViewMode, f64),
     fade: bool,
@@ -258,6 +267,8 @@ impl Gui {
 
     fn with_state(ctx: egui::Context, state: Option<egui_winit::State>, fonts: (Option<FontBytes>, Option<FontBytes>)) -> Self {
         install_fonts(&ctx, fonts);
+        // 拡大率は設定 (文字の大きさ) で決めるので、egui 標準の Ctrl +/- による拡大は使わない
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         Self {
             ctx,
             state,
@@ -280,6 +291,7 @@ impl Gui {
             stage_chrome_override: None,
             score: Default::default(),
             lyrics_editor: None,
+            open_album: None,
             view_since: (ViewMode::Home, f64::NEG_INFINITY),
             fade: true,
         }
@@ -291,8 +303,14 @@ impl Gui {
     }
 
     /// 文字入力欄にフォーカスがあるか (アプリのショートカットを止めるため)。
+    /// 操作画面の拡大率 (egui の論理ピクセル 1 つが、OS の論理ピクセルいくつになるか)
+    pub fn zoom(&self) -> f32 {
+        self.ctx.zoom_factor()
+    }
+
+    /// 文字入力欄にフォーカスがあるか。ボタンなどがフォーカスを持っているだけならショートカットを効かせる
     pub fn wants_keyboard(&self) -> bool {
-        self.ctx.egui_wants_keyboard_input()
+        self.ctx.text_edit_focused()
     }
 
     pub fn focus_search(&mut self) {
@@ -305,6 +323,12 @@ impl Gui {
     }
 
     pub fn run(&mut self, window: &Window, input: &GuiInput) -> GuiOutput {
+        // 文字の大きさ (大中小 × ウィンドウの大きさ) を反映する
+        let logical = window.inner_size().to_logical::<f32>(window.scale_factor());
+        let zoom = input.general.ui_zoom((logical.width, logical.height));
+        if (self.ctx.zoom_factor() - zoom).abs() > 0.005 {
+            self.ctx.set_zoom_factor(zoom);
+        }
         let raw = match &mut self.state {
             Some(s) => s.take_egui_input(window),
             None => egui::RawInput::default(),
@@ -428,6 +452,11 @@ impl Gui {
     }
 
     #[cfg(test)]
+    pub fn set_open_album(&mut self, key: Option<(String, PathBuf)>) {
+        self.open_album = key;
+    }
+
+    #[cfg(test)]
     pub fn set_stage_chrome_override(&mut self, on: Option<bool>) {
         self.stage_chrome_override = on;
     }
@@ -444,10 +473,10 @@ impl Gui {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(side), |ui| {
                     card_frame(pal).show(ui, |ui| {
                         ui.set_width(side_w - 32.0);
-                        ui.label(RichText::new("最近再生した曲").color(pal.dim).size(13.0));
+                        ui.label(RichText::new(tr("最近再生した曲")).color(pal.dim).size(13.0));
                         ui.add_space(6.0);
                         if input.recent.is_empty() {
-                            ui.label(RichText::new("まだありません").color(pal.dim));
+                            ui.label(RichText::new(tr("まだありません")).color(pal.dim));
                         }
                         for p in input.recent.iter().take(8) {
                             let t = input.tracks.iter().find(|t| &t.path == p);
@@ -458,7 +487,7 @@ impl Gui {
                             }
                         }
                         ui.add_space(8.0);
-                        if ui.button("ライブラリを開く  →").clicked() {
+                        if ui.button(tr("ライブラリを開く  →")).clicked() {
                             out.push(UiAction::SwitchView(ViewMode::Library));
                         }
                     });
@@ -470,10 +499,11 @@ impl Gui {
             ui.scope_builder(egui::UiBuilder::new().max_rect(info).layout(Layout::bottom_up(Align::Min)), |ui| {
                 if let Some(now) = &input.now {
                     let m = &now.score.music;
-                    let sec = now.score.section_at(now.t).map(|s| format!("{:?}", s.kind)).unwrap_or_default();
+                    let sec = now.score.section_at(now.t).map(|s| score_view::section_name(s.kind)).unwrap_or_default();
+                    let scene = input.scene.map(|sc| format!("  ·  {}", tr(sc.label_ja()))).unwrap_or_default();
                     ui.label(
                         RichText::new(format!(
-                            "{}  ·  {:.0} BPM  ·  {}{}",
+                            "{}  ·  {:.0} BPM  ·  {}{}{scene}",
                             m.key.name(),
                             m.bpm,
                             input.mode.label(),
@@ -490,17 +520,17 @@ impl Gui {
                 } else if let Some((p, msg)) = input.loading {
                     ui.label(RichText::new(msg).color(pal.dim));
                     ui.label(RichText::new(file_label(p)).family(bold()).color(pal.text).size(26.0));
-                    ui.label(RichText::new("読み込み中").color(pal.accent));
+                    ui.label(RichText::new(tr("読み込み中")).color(pal.accent));
                 } else {
                     ui.horizontal(|ui| {
-                        if ui.add(accent_button(pal, "フォルダを追加")).clicked() {
+                        if ui.add(accent_button(pal, tr("フォルダを追加"))).clicked() {
                             out.push(UiAction::PickFolder);
                         }
-                        if ui.button("ファイルを開く").clicked() {
+                        if ui.button(tr("ファイルを開く")).clicked() {
                             out.push(UiAction::OpenFile);
                         }
                     });
-                    ui.label(RichText::new("音楽ファイルやフォルダをウィンドウにドロップしても追加できます").color(pal.dim));
+                    ui.label(RichText::new(tr("音楽ファイルやフォルダをウィンドウにドロップしても追加できます")).color(pal.dim));
                     ui.label(RichText::new("See what you feel.").family(bold()).color(pal.text).size(34.0));
                 }
             });
@@ -523,31 +553,31 @@ impl Gui {
             .show(ui, |ui| {
                 // 見出しと操作
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("ライブラリ").family(bold()).size(24.0).color(pal.text));
-                    ui.label(RichText::new(format!("{} 曲", input.tracks.len())).color(pal.dim));
+                    ui.label(RichText::new(tr("ライブラリ")).family(bold()).size(24.0).color(pal.text));
+                    ui.label(RichText::new(trf!("{} 曲", input.tracks.len())).color(pal.dim));
                     if input.scanning {
                         ui.spinner();
-                        ui.label(RichText::new("フォルダを読み込み中").color(pal.dim));
+                        ui.label(RichText::new(tr("フォルダを読み込み中")).color(pal.dim));
                     } else if let Some((done, total)) = input.batch_progress {
                         ui.spinner();
-                        ui.label(RichText::new(format!("裏で解析中 {done}/{total}")).color(pal.dim))
-                            .on_hover_text("未解析の曲を順に解析しています");
-                        if ui.small_button("止める").on_hover_text("裏での解析をやめる (設定 › ライブラリで再開できます)").clicked() {
+                        ui.label(RichText::new(trf!("裏で解析中 {}/{}", done, total)).color(pal.dim))
+                            .on_hover_text(tr("未解析の曲を順に解析しています"));
+                        if ui.small_button(tr("止める")).on_hover_text(tr("裏での解析をやめる (設定 › ライブラリで再開できます)")).clicked() {
                             out.push(UiAction::ToggleBackgroundAnalysis);
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let q = if input.queue.is_empty() { "キュー".to_string() } else { format!("キュー ({})", input.queue.len()) };
+                        let q = if input.queue.is_empty() { tr("キュー").to_string() } else { trf!("キュー ({})", input.queue.len()) };
                         if ui.selectable_label(self.show_queue, q).clicked() {
                             self.show_queue = !self.show_queue;
                         }
-                        if ui.button("再読み込み").on_hover_text("登録フォルダを読み直す").clicked() {
+                        if ui.button(tr("再読み込み")).on_hover_text(tr("登録フォルダを読み直す")).clicked() {
                             out.push(UiAction::RescanLibrary);
                         }
-                        if ui.button("+ ファイル").clicked() {
+                        if ui.button(tr("+ ファイル")).clicked() {
                             out.push(UiAction::AddFiles);
                         }
-                        if ui.add(accent_button(pal, "+ フォルダ")).clicked() {
+                        if ui.add(accent_button(pal, tr("+ フォルダ"))).clicked() {
                             out.push(UiAction::PickFolder);
                         }
                     });
@@ -561,7 +591,7 @@ impl Gui {
                 ui.horizontal(|ui| {
                     let search = ui.add(
                         egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("曲名・アーティスト・アルバムで検索  (Ctrl+F)")
+                            .hint_text(tr("曲名・アーティスト・アルバムで検索  (Ctrl+F)"))
                             .desired_width(300.0),
                     );
                     if std::mem::take(&mut self.focus_search) {
@@ -571,27 +601,32 @@ impl Gui {
                         self.search.clear();
                     }
                     ui.add_space(12.0);
-                    egui::ComboBox::from_id_salt("sort").selected_text(format!("並べ替え: {}", self.sort.label())).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("sort").selected_text(trf!("並べ替え: {}", self.sort.label())).show_ui(ui, |ui| {
                         for k in SortKey::ALL {
                             ui.selectable_value(&mut self.sort, k, k.label());
                         }
                     });
-                    if ui.button(if self.sort_desc { "↓" } else { "↑" }).on_hover_text("昇順 / 降順").clicked() {
+                    if ui.button(if self.sort_desc { "↓" } else { "↑" }).on_hover_text(tr("昇順 / 降順")).clicked() {
                         self.sort_desc = !self.sort_desc;
                     }
                     ui.add_space(12.0);
-                    ui.selectable_value(&mut self.state_filter, StateFilter::All, "すべて");
-                    ui.selectable_value(&mut self.state_filter, StateFilter::NotAnalyzed, "未解析");
-                    ui.selectable_value(&mut self.state_filter, StateFilter::Failed, "解析失敗");
-                    if ui.selectable_label(input.filter_lyrics, "歌詞ありのみ").clicked() {
+                    ui.selectable_value(&mut self.state_filter, StateFilter::All, tr("すべて"));
+                    ui.selectable_value(&mut self.state_filter, StateFilter::NotAnalyzed, tr("未解析"));
+                    ui.selectable_value(&mut self.state_filter, StateFilter::Failed, tr("解析失敗"));
+                    if ui.selectable_label(input.filter_lyrics, tr("歌詞ありのみ")).clicked() {
                         out.push(UiAction::ToggleFilterLyrics);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.selectable_label(input.grid_layout, "グリッド").clicked() && !input.grid_layout {
-                            out.push(UiAction::SetGridLayout(true));
-                        }
-                        if ui.selectable_label(!input.grid_layout, "リスト").clicked() && input.grid_layout {
-                            out.push(UiAction::SetGridLayout(false));
+                        // 右から並ぶので逆順に置く
+                        for (l, label) in [(LibLayout::Albums, tr("アルバム")), (LibLayout::Grid, tr("グリッド")), (LibLayout::List, tr("リスト"))] {
+                            if ui.selectable_label(input.layout == l, label).clicked() {
+                                if input.layout != l {
+                                    out.push(UiAction::SetLibraryLayout(l));
+                                }
+                                if l == LibLayout::Albums {
+                                    self.open_album = None;
+                                }
+                            }
                         }
                     });
                 });
@@ -603,8 +638,10 @@ impl Gui {
                     empty_library(ui, pal, out);
                 } else if rows.is_empty() {
                     ui.add_space(40.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new("条件に合う曲がありません").color(pal.dim)));
-                } else if input.grid_layout {
+                    ui.vertical_centered(|ui| ui.label(RichText::new(tr("条件に合う曲がありません")).color(pal.dim)));
+                } else if input.layout == LibLayout::Albums {
+                    self.albums_view(ui, input, pal, &rows, out);
+                } else if input.layout == LibLayout::Grid {
                     self.grid_view(ui, input, pal, &rows, out);
                 } else {
                     self.list_view(ui, input, pal, &rows, out);
@@ -659,14 +696,14 @@ impl Gui {
         let (head, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
         let p = ui.painter();
         let f = FontId::proportional(12.0);
-        p.text(egui::pos2(head.min.x + cols.title, head.center().y), Align2::LEFT_CENTER, "曲名", f.clone(), pal.dim);
-        p.text(egui::pos2(head.min.x + cols.artist, head.center().y), Align2::LEFT_CENTER, "アーティスト", f.clone(), pal.dim);
+        p.text(egui::pos2(head.min.x + cols.title, head.center().y), Align2::LEFT_CENTER, tr("曲名"), f.clone(), pal.dim);
+        p.text(egui::pos2(head.min.x + cols.artist, head.center().y), Align2::LEFT_CENTER, tr("アーティスト"), f.clone(), pal.dim);
         if cols.album > 0.0 {
-            p.text(egui::pos2(head.min.x + cols.album, head.center().y), Align2::LEFT_CENTER, "アルバム", f.clone(), pal.dim);
+            p.text(egui::pos2(head.min.x + cols.album, head.center().y), Align2::LEFT_CENTER, tr("アルバム"), f.clone(), pal.dim);
         }
-        p.text(egui::pos2(head.min.x + cols.time, head.center().y), Align2::RIGHT_CENTER, "時間", f.clone(), pal.dim);
-        p.text(egui::pos2(head.min.x + cols.format, head.center().y), Align2::LEFT_CENTER, "形式", f.clone(), pal.dim);
-        p.text(egui::pos2(head.min.x + cols.state, head.center().y), Align2::LEFT_CENTER, "解析", f, pal.dim);
+        p.text(egui::pos2(head.min.x + cols.time, head.center().y), Align2::RIGHT_CENTER, tr("時間"), f.clone(), pal.dim);
+        p.text(egui::pos2(head.min.x + cols.format, head.center().y), Align2::LEFT_CENTER, tr("形式"), f.clone(), pal.dim);
+        p.text(egui::pos2(head.min.x + cols.state, head.center().y), Align2::LEFT_CENTER, tr("解析"), f, pal.dim);
         ui.painter().hline(head.x_range(), head.max.y, Stroke::new(1.0, pal.line));
 
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, rows.len(), |ui, range| {
@@ -731,6 +768,98 @@ impl Gui {
         });
     }
 
+    /// アルバムごとのカード。クリックで開くと収録曲の一覧になる。
+    fn albums_view(&mut self, ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, rows: &[usize], out: &mut Vec<UiAction>) {
+        let albums = group_albums(input.tracks, rows, self.sort_desc);
+        if let Some(key) = self.open_album.clone() {
+            match albums.iter().find(|a| a.key == key) {
+                Some(a) => return self.album_detail(ui, input, pal, a, out),
+                // 絞り込みで消えたら一覧に戻る
+                None => self.open_album = None,
+            }
+        }
+        // 再生の前後の曲は、アルバム順・収録順に並べる
+        self.visible = albums.iter().flat_map(|a| a.tracks.iter().map(|&i| input.tracks[i].path.clone())).collect();
+
+        const CARD_W: f32 = 168.0;
+        const CARD_H: f32 = 232.0;
+        const GAP: f32 = 16.0;
+        let w = ui.available_width();
+        let per_row = (((w + GAP) / (CARD_W + GAP)).floor() as usize).max(1);
+        let n_rows = albums.len().div_ceil(per_row);
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, CARD_H + GAP, n_rows, |ui, range| {
+            for r in range {
+                let (line, _) = ui.allocate_exact_size(Vec2::new(w, CARD_H + GAP), Sense::hover());
+                for c in 0..per_row {
+                    let Some(a) = albums.get(r * per_row + c) else { break };
+                    let first = &input.tracks[a.tracks[0]];
+                    let rect = egui::Rect::from_min_size(egui::pos2(line.min.x + c as f32 * (CARD_W + GAP), line.min.y), Vec2::new(CARD_W, CARD_H));
+                    let resp = ui.interact(rect, ui.scope_id().with(("album", r * per_row + c)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let p = ui.painter_at(rect);
+                    if resp.hovered() {
+                        p.rect_filled(rect, CornerRadius::same(pal.radius), pal.panel_hi);
+                    }
+                    let art = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::splat(CARD_W - 16.0));
+                    art_or_placeholder(&p, &mut self.art, art, first, pal);
+                    let playing = input.now.as_ref().is_some_and(|n| a.tracks.iter().any(|&i| input.tracks[i].path == n.path));
+                    clip_text(&p, egui::pos2(art.min.x, art.max.y + 16.0), &a.title, FontId::proportional(14.0), if playing { pal.accent } else { pal.text }, art.width());
+                    clip_text(&p, egui::pos2(art.min.x, art.max.y + 36.0), &a.artist, FontId::proportional(12.5), pal.dim, art.width());
+                    p.text(egui::pos2(art.min.x, art.max.y + 56.0), Align2::LEFT_CENTER, trf!("{} 曲", a.tracks.len()), FontId::proportional(12.0), pal.dim);
+                    if resp.clicked() {
+                        self.open_album = Some(a.key.clone());
+                    }
+                    if resp.double_clicked() {
+                        self.visible = a.tracks.iter().map(|&i| input.tracks[i].path.clone()).collect();
+                        out.push(UiAction::PlayInContext(first.path.clone()));
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(tr("アルバムを再生")).clicked() {
+                            self.visible = a.tracks.iter().map(|&i| input.tracks[i].path.clone()).collect();
+                            out.push(UiAction::PlayInContext(first.path.clone()));
+                            ui.close();
+                        }
+                        if ui.button(tr("キューに追加")).clicked() {
+                            out.extend(a.tracks.iter().map(|&i| UiAction::QueueAdd(input.tracks[i].path.clone())));
+                            ui.close();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn album_detail(&mut self, ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, a: &Album, out: &mut Vec<UiAction>) {
+        self.visible = a.tracks.iter().map(|&i| input.tracks[i].path.clone()).collect();
+        let first = &input.tracks[a.tracks[0]];
+        if ui.button(tr("← アルバム一覧")).clicked() {
+            self.open_album = None;
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let (art, _) = ui.allocate_exact_size(Vec2::splat(140.0), Sense::hover());
+            art_or_placeholder(ui.painter(), &mut self.art, art, first, pal);
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(&a.title).family(bold()).size(26.0).color(pal.text));
+                ui.label(RichText::new(&a.artist).size(15.0).color(pal.dim));
+                let total: f64 = a.tracks.iter().filter_map(|&i| input.tracks[i].duration).sum();
+                ui.label(RichText::new(format!("{}  ·  {}", trf!("{} 曲", a.tracks.len()), mmss(total))).color(pal.dim));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(accent_button(pal, tr("▶ 再生"))).clicked() {
+                        out.push(UiAction::PlayInContext(first.path.clone()));
+                    }
+                    if ui.button(tr("キューに追加")).clicked() {
+                        out.extend(a.tracks.iter().map(|&i| UiAction::QueueAdd(input.tracks[i].path.clone())));
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+        self.list_view(ui, input, pal, &a.tracks, out);
+    }
+
     fn track_interactions(&mut self, resp: &egui::Response, t: &LibraryTrack, out: &mut Vec<UiAction>) {
         if resp.clicked() {
             self.selected = Some(t.path.clone());
@@ -739,29 +868,29 @@ impl Gui {
             out.push(UiAction::PlayInContext(t.path.clone()));
         }
         resp.context_menu(|ui| {
-            if ui.button("再生").clicked() {
+            if ui.button(tr("再生")).clicked() {
                 out.push(UiAction::PlayInContext(t.path.clone()));
                 ui.close();
             }
-            if ui.button("次に再生").clicked() {
+            if ui.button(tr("次に再生")).clicked() {
                 out.push(UiAction::QueuePlayNext(t.path.clone()));
                 ui.close();
             }
-            if ui.button("キューに追加").clicked() {
+            if ui.button(tr("キューに追加")).clicked() {
                 out.push(UiAction::QueueAdd(t.path.clone()));
                 ui.close();
             }
-            if ui.button("歌詞を入力・編集…").clicked() {
+            if ui.button(tr("歌詞を入力・編集…")).clicked() {
                 let existing = lucid_core::lyrics::lyric_candidates(&t.path).iter().find_map(|p| lucid_core::lyrics::read_text(p)).unwrap_or_default();
                 self.lyrics_editor = Some((t.path.clone(), t.title.clone(), existing));
                 ui.close();
             }
-            if ui.button("Visual Score を開く").clicked() {
+            if ui.button(tr("Visual Score を開く")).clicked() {
                 out.push(UiAction::OpenScore(t.path.clone()));
                 ui.close();
             }
             ui.separator();
-            if ui.button("ライブラリから外す…").clicked() {
+            if ui.button(tr("ライブラリから外す…")).clicked() {
                 self.confirm = Some(Confirm::RemoveTrack(t.path.clone(), t.title.clone()));
                 ui.close();
             }
@@ -774,7 +903,7 @@ impl Gui {
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(pal.panel).inner_margin(Margin { left: 24, right: 24, top: 20, bottom: 8 }))
             .show(ui, |ui| {
-                ui.label(RichText::new("設定").family(bold()).size(24.0).color(pal.text));
+                ui.label(RichText::new(tr("設定")).family(bold()).size(24.0).color(pal.text));
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     ui.set_max_width(720.0);
@@ -784,39 +913,54 @@ impl Gui {
     }
 
     fn settings_body(&mut self, ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiAction>) {
-        section(ui, pal, "一般");
-        setting_row(ui, pal, "UI テーマ", |ui| {
+        section(ui, pal, tr("一般"));
+        setting_row(ui, pal, "言語 / Language", |ui| {
+            for (k, l) in [("auto", tr("自動 (OS に合わせる)")), ("ja", "日本語"), ("en", "English")] {
+                if ui.selectable_label(input.general.language == k, l).clicked() {
+                    out.push(UiAction::SetLanguage(k.into()));
+                }
+            }
+        });
+        setting_row(ui, pal, tr("文字の大きさ"), |ui| {
+            for (k, l) in [("small", tr("小")), ("medium", tr("中")), ("large", tr("大"))] {
+                if ui.selectable_label(input.general.ui_size == k, l).clicked() {
+                    out.push(UiAction::SetUiSize(k.into()));
+                }
+            }
+        });
+        toggle_row(ui, pal, tr("文字の大きさをウィンドウの大きさに合わせる (4K などで小さくなりすぎない)"), input.general.ui_follow_window, UiAction::ToggleUiFollowWindow, out);
+        setting_row(ui, pal, tr("UI テーマ"), |ui| {
             for t in [UiTheme::Standard, UiTheme::Cyberpunk] {
                 if ui.selectable_label(input.ui_theme == t, t.label()).clicked() {
                     out.push(UiAction::SetUiTheme(t));
                 }
             }
         });
-        setting_row(ui, pal, "起動時の画面", |ui| {
-            for (v, l) in [(ViewMode::Home, "ホーム"), (ViewMode::Library, "ライブラリ"), (ViewMode::Stage, "ステージ")] {
+        setting_row(ui, pal, tr("起動時の画面"), |ui| {
+            for (v, l) in [(ViewMode::Home, tr("ホーム")), (ViewMode::Library, tr("ライブラリ")), (ViewMode::Stage, tr("ステージ"))] {
                 if ui.selectable_label(input.default_view == v, l).clicked() {
                     out.push(UiAction::SetDefaultView(v));
                 }
             }
         });
-        setting_row(ui, pal, "起動時のウィンドウ", |ui| {
-            for (k, l) in [("remember", "前回の大きさ"), ("maximized", "最大化"), ("fullscreen", "全画面")] {
+        setting_row(ui, pal, tr("起動時のウィンドウ"), |ui| {
+            for (k, l) in [("remember", tr("前回の大きさ")), ("maximized", tr("最大化")), ("fullscreen", tr("全画面"))] {
                 if ui.selectable_label(input.general.window_mode == k, l).clicked() {
                     out.push(UiAction::SetWindowMode(k.into()));
                 }
             }
         });
-        toggle_row(ui, pal, "起動時に前回の曲を続きから開く (一時停止で)", input.general.resume_last, UiAction::ToggleResumeLast, out);
+        toggle_row(ui, pal, tr("起動時に前回の曲を続きから開く (一時停止で)"), input.general.resume_last, UiAction::ToggleResumeLast, out);
 
-        section(ui, pal, "再生");
-        setting_row(ui, pal, "音量", |ui| {
+        section(ui, pal, tr("再生"));
+        setting_row(ui, pal, tr("音量"), |ui| {
             let mut v = input.volume;
             if ui.add(egui::Slider::new(&mut v, 0.0..=1.5).custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
                 out.push(UiAction::SetVolume(v));
             }
         });
-        setting_row(ui, pal, "リピート", |ui| {
-            for (m, l) in [(RepeatMode::Off, "オフ"), (RepeatMode::All, "すべて"), (RepeatMode::One, "1 曲")] {
+        setting_row(ui, pal, tr("リピート"), |ui| {
+            for (m, l) in [(RepeatMode::Off, tr("オフ")), (RepeatMode::All, tr("すべて")), (RepeatMode::One, tr("1 曲"))] {
                 if ui.selectable_label(input.repeat == m, l).clicked() && input.repeat != m {
                     // CycleRepeat を目的の値になるまで回す
                     let mut cur = input.repeat;
@@ -827,21 +971,21 @@ impl Gui {
                 }
             }
         });
-        toggle_row(ui, pal, "シャッフル", input.shuffle, UiAction::ToggleShuffle, out);
-        toggle_row(ui, pal, "曲が終わったら次の曲へ", input.auto_next, UiAction::ToggleAutoNext, out);
-        setting_row(ui, pal, "出力デバイス", |ui| {
-            const DEFAULT: &str = "既定 (Windows の設定に従う)";
+        toggle_row(ui, pal, tr("シャッフル"), input.shuffle, UiAction::ToggleShuffle, out);
+        toggle_row(ui, pal, tr("曲が終わったら次の曲へ"), input.auto_next, UiAction::ToggleAutoNext, out);
+        setting_row(ui, pal, tr("出力デバイス"), |ui| {
+            let default_label = tr("既定 (Windows の設定に従う)");
             let current = match input.output_device {
-                None => DEFAULT.to_string(),
+                None => default_label.to_string(),
                 Some(id) => input
                     .output_devices
                     .iter()
                     .find(|(d, _)| d == id)
                     .map(|(_, n)| n.clone())
-                    .unwrap_or_else(|| "見つかりません (既定を使用中)".into()),
+                    .unwrap_or_else(|| tr("見つかりません (既定を使用中)").into()),
             };
             egui::ComboBox::from_id_salt("output-device").width(320.0).selected_text(current).show_ui(ui, |ui| {
-                if ui.selectable_label(input.output_device.is_none(), DEFAULT).clicked() {
+                if ui.selectable_label(input.output_device.is_none(), default_label).clicked() {
                     out.push(UiAction::SetOutputDevice(None));
                 }
                 for (id, name) in input.output_devices {
@@ -850,63 +994,95 @@ impl Gui {
                     }
                 }
             });
-            if ui.small_button("更新").on_hover_text("デバイスの一覧を読み直す").clicked() {
+            if ui.small_button(tr("更新")).on_hover_text(tr("デバイスの一覧を読み直す")).clicked() {
                 out.push(UiAction::RefreshOutputDevices);
             }
         });
 
-        section(ui, pal, "映像");
-        setting_row(ui, pal, "モード", |ui| {
+        section(ui, pal, tr("映像"));
+        setting_row(ui, pal, tr("モード"), |ui| {
             for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora] {
                 if ui.selectable_label(input.mode == m, m.label()).clicked() {
                     out.push(UiAction::SetMode(m));
                 }
             }
         });
-        toggle_row(ui, pal, "前景 (歌詞に合わせて動く最前面の表現。W キーでも切り替え)", input.wire_on, UiAction::ToggleWire, out);
-        setting_row(ui, pal, "前景の種類", |ui| {
+        toggle_row(ui, pal, tr("前景 (歌詞に合わせて動く最前面の表現。W キーでも切り替え)"), input.wire_on, UiAction::ToggleWire, out);
+        setting_row(ui, pal, tr("前景の種類"), |ui| {
             ui.add_enabled_ui(input.wire_on, |ui| foreground_choices(ui, input.foreground, out));
         });
-        setting_row(ui, pal, "中央のリング", |ui| ring_choices(ui, input.ring, out));
-        setting_row(ui, pal, "前景の強さ", |ui| {
+        setting_row(ui, pal, tr("中央のリング"), |ui| ring_choices(ui, input.ring, out));
+        setting_row(ui, pal, tr("前景の強さ"), |ui| {
             let mut v = input.wire_intensity;
             let r = ui.add_enabled(input.wire_on, egui::Slider::new(&mut v, 0.0..=1.5).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)));
             if r.changed() {
                 out.push(UiAction::SetWireIntensity(v));
             }
         });
-        setting_row(ui, pal, "カラーテーマ", |ui| {
+        let vc = input.visual_cfg;
+        toggle_row(ui, pal, tr("情景 (曲に合わせた背景の風景。Scene Layer)"), vc.scene_layer, UiAction::ToggleSceneLayer, out);
+        setting_row(ui, pal, tr("既定の情景"), |ui| {
+            let cur = SceneId::parse(vc.scene.trim()).map_or(tr("自動 (曲ごとに選ぶ)"), |s| tr(s.label_ja()));
+            ui.add_enabled_ui(vc.scene_layer, |ui| {
+                egui::ComboBox::from_id_salt("default-scene").width(200.0).selected_text(cur).show_ui(ui, |ui| {
+                    if ui.selectable_label(SceneId::parse(vc.scene.trim()).is_none(), tr("自動 (曲ごとに選ぶ)")).clicked() {
+                        out.push(UiAction::SetDefaultScene("auto".into()));
+                    }
+                    for sc in SceneId::ALL {
+                        if ui.selectable_label(vc.scene == sc.key(), tr(sc.label_ja())).clicked() {
+                            out.push(UiAction::SetDefaultScene(sc.key().into()));
+                        }
+                    }
+                });
+            });
+        });
+        for (param, label, v, max) in [
+            (SceneParam::SceneIntensity, tr("情景の強さ"), vc.scene_intensity, 1.5),
+            (SceneParam::AbstractIntensity, tr("抽象背景の強さ"), vc.abstract_intensity, 2.0),
+            (SceneParam::Saturation, tr("彩度"), vc.saturation, 2.0),
+            (SceneParam::CameraMovement, tr("カメラの動き"), vc.camera_movement, 1.0),
+            (SceneParam::FilmGrain, tr("フィルムグレイン"), vc.film_grain, 1.0),
+        ] {
+            setting_row(ui, pal, label, |ui| {
+                let mut x = v;
+                let r = ui.add_enabled(vc.scene_layer, egui::Slider::new(&mut x, 0.0..=max).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)));
+                if r.changed() {
+                    out.push(UiAction::SetSceneParam(param, x));
+                }
+            });
+        }
+        setting_row(ui, pal, tr("カラーテーマ"), |ui| {
             for t in [Theme::Original, Theme::Cyberpunk, Theme::NeonTokyo, Theme::Matrix] {
                 if ui.selectable_label(input.theme == t, t.label()).clicked() {
                     out.push(UiAction::SetTheme(t));
                 }
             }
         });
-        setting_row(ui, pal, "エフェクト強度", |ui| {
+        setting_row(ui, pal, tr("エフェクト強度"), |ui| {
             for f in [FxLevel::Minimal, FxLevel::Normal, FxLevel::Overdrive] {
                 if ui.selectable_label(input.fx == f, f.label()).clicked() {
                     out.push(UiAction::SetFx(f));
                 }
             }
         });
-        setting_row(ui, pal, "動きの強さ", |ui| {
+        setting_row(ui, pal, tr("動きの強さ"), |ui| {
             for m in [MotionLevel::Calm, MotionLevel::Balanced, MotionLevel::Dynamic] {
                 if ui.selectable_label(input.motion == m, m.label()).clicked() {
                     out.push(UiAction::SetMotion(m));
                 }
             }
         });
-        toggle_row(ui, pal, "歌詞を表示", input.show_lyrics, UiAction::ToggleLyrics, out);
-        toggle_row(ui, pal, "曲の展開に合わせた歌詞演出 (カットイン)", input.lyric_kinetic, UiAction::ToggleLyricKinetic, out);
-        toggle_row(ui, pal, "ステージで解析情報 (HUD) を表示", input.show_hud, UiAction::ToggleHud, out);
-        setting_row(ui, pal, "歌詞の位置", |ui| {
-            for (k, l) in [("bottom", "下部"), ("center", "中央")] {
+        toggle_row(ui, pal, tr("歌詞を表示"), input.show_lyrics, UiAction::ToggleLyrics, out);
+        toggle_row(ui, pal, tr("曲の展開に合わせた歌詞演出 (カットイン)"), input.lyric_kinetic, UiAction::ToggleLyricKinetic, out);
+        toggle_row(ui, pal, tr("ステージで解析情報 (HUD) を表示"), input.show_hud, UiAction::ToggleHud, out);
+        setting_row(ui, pal, tr("歌詞の位置"), |ui| {
+            for (k, l) in [("bottom", tr("下部")), ("center", tr("中央"))] {
                 if ui.selectable_label(input.stage.lyrics_position == k, l).clicked() {
                     out.push(UiAction::SetLyricsPosition(k.into()));
                 }
             }
         });
-        setting_row(ui, pal, "ステージの表示", |ui| {
+        setting_row(ui, pal, tr("ステージの表示"), |ui| {
             for (k, l) in STAGE_DISPLAYS {
                 if ui.selectable_label(input.stage.display == k, l).on_hover_text(stage_display_help(k)).clicked() {
                     out.push(UiAction::SetStageDisplay(k.into()));
@@ -914,25 +1090,34 @@ impl Gui {
             }
         });
 
-        section(ui, pal, "描画と性能");
-        setting_row(ui, pal, "FPS の上限", |ui| {
-            for (n, l) in [(0, "なし"), (30, "30"), (60, "60"), (120, "120"), (144, "144")] {
+        section(ui, pal, tr("描画と性能"));
+        setting_row(ui, pal, tr("情景の解像度"), |ui| {
+            let mut x = input.visual_cfg.scene_resolution_scale;
+            let r = ui
+                .add(egui::Slider::new(&mut x, 0.25..=1.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)))
+                .on_hover_text(tr("情景を描く内部解像度。下げると軽くなる (ワイヤーと文字は常に画面の解像度)"));
+            if r.changed() {
+                out.push(UiAction::SetSceneParam(SceneParam::ResolutionScale, x));
+            }
+        });
+        setting_row(ui, pal, tr("FPS の上限"), |ui| {
+            for (n, l) in [(0, tr("なし")), (30, "30"), (60, "60"), (120, "120"), (144, "144")] {
                 if ui.selectable_label(input.perf.fps_limit == n, l).clicked() {
                     out.push(UiAction::SetFpsLimit(n));
                 }
             }
         });
-        toggle_row(ui, pal, "垂直同期 (画面のリフレッシュレートに合わせる。オフだとより多く描くがティアリングが出ることがある)", input.perf.vsync, UiAction::ToggleVsync, out);
-        setting_row(ui, pal, "ブルーム (発光)", |ui| {
+        toggle_row(ui, pal, tr("垂直同期 (画面のリフレッシュレートに合わせる。オフだとより多く描くがティアリングが出ることがある)"), input.perf.vsync, UiAction::ToggleVsync, out);
+        setting_row(ui, pal, tr("ブルーム (発光)"), |ui| {
             let mut b = input.perf.bloom;
             if ui.add(egui::Slider::new(&mut b, 0.0..=2.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
                 out.push(UiAction::SetBloom(b));
             }
         });
         setting_row(ui, pal, "GPU", |ui| {
-            let selected = if input.perf.gpu.is_empty() { format!("自動 ({})", input.gpu_in_use) } else { input.perf.gpu.clone() };
+            let selected = if input.perf.gpu.is_empty() { trf!("自動 ({})", input.gpu_in_use) } else { input.perf.gpu.clone() };
             egui::ComboBox::from_id_salt("gpu").width(320.0).selected_text(selected).show_ui(ui, |ui| {
-                if ui.selectable_label(input.perf.gpu.is_empty(), "自動 (高性能な GPU)").clicked() {
+                if ui.selectable_label(input.perf.gpu.is_empty(), tr("自動 (高性能な GPU)")).clicked() {
                     out.push(UiAction::SetGpu(String::new()));
                 }
                 for g in input.gpus {
@@ -942,15 +1127,15 @@ impl Gui {
                 }
             });
         });
-        setting_row(ui, pal, "音声バッファ", |ui| {
-            for (n, l) in [(0, "既定"), (256, "256"), (512, "512"), (1024, "1024"), (2048, "2048")] {
-                if ui.selectable_label(input.buffer_frames == n, l).on_hover_text("小さいほど映像との遅れが減り、大きいほど音が途切れにくい").clicked() {
+        setting_row(ui, pal, tr("音声バッファ"), |ui| {
+            for (n, l) in [(0, tr("既定")), (256, "256"), (512, "512"), (1024, "1024"), (2048, "2048")] {
+                if ui.selectable_label(input.buffer_frames == n, l).on_hover_text(tr("小さいほど映像との遅れが減り、大きいほど音が途切れにくい")).clicked() {
                     out.push(UiAction::SetBufferFrames(n));
                 }
             }
         });
-        setting_row(ui, pal, "解析キャッシュ", |ui| {
-            ui.label(RichText::new(format!("{:.1} MB 使用中 / 上限", input.cache_bytes as f64 / 1_048_576.0)).color(pal.text).size(13.0));
+        setting_row(ui, pal, tr("解析キャッシュ"), |ui| {
+            ui.label(RichText::new(trf!("{} MB 使用中 / 上限", format!("{:.1}", input.cache_bytes as f64 / 1_048_576.0))).color(pal.text).size(13.0));
             egui::ComboBox::from_id_salt("cache-limit").width(90.0).selected_text(format!("{} MB", input.perf.cache_mb)).show_ui(ui, |ui| {
                 for mb in [256, 512, 1024, 2048, 4096] {
                     if ui.selectable_label(input.perf.cache_mb == mb, format!("{mb} MB")).clicked() {
@@ -958,77 +1143,77 @@ impl Gui {
                     }
                 }
             });
-            if ui.small_button("すべて消す").on_hover_text("曲は次に再生したとき (または裏の解析で) 解析し直します").clicked() {
+            if ui.small_button(tr("すべて消す")).on_hover_text(tr("曲は次に再生したとき (または裏の解析で) 解析し直します")).clicked() {
                 out.push(UiAction::ClearCache);
             }
         });
 
-        section(ui, pal, "ライブラリ");
+        section(ui, pal, tr("ライブラリ"));
         if input.folders.is_empty() {
-            ui.label(RichText::new("登録されたフォルダはありません").color(pal.dim));
+            ui.label(RichText::new(tr("登録されたフォルダはありません")).color(pal.dim));
         }
         for f in input.folders {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(f.path.display().to_string()).color(pal.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("登録を外す…").clicked() {
+                    if ui.small_button(tr("登録を外す…")).clicked() {
                         self.confirm = Some(Confirm::RemoveFolder(f.path.clone()));
                     }
                 });
             });
         }
         ui.horizontal(|ui| {
-            if ui.button("+ フォルダを追加").clicked() {
+            if ui.button(tr("+ フォルダを追加")).clicked() {
                 out.push(UiAction::PickFolder);
             }
-            if ui.button("再読み込み").clicked() {
+            if ui.button(tr("再読み込み")).clicked() {
                 out.push(UiAction::RescanLibrary);
             }
         });
-        toggle_row(ui, pal, "サブフォルダも読み込む", input.recursive, UiAction::ToggleRecursive, out);
-        toggle_row(ui, pal, "歌詞ファイル (.lrc / .txt) がある曲だけを取り込む", input.import_lyrics_only, UiAction::ToggleImportLyricsOnly, out);
-        toggle_row(ui, pal, "未解析の曲を裏で解析しておく", input.background_analysis, UiAction::ToggleBackgroundAnalysis, out);
+        toggle_row(ui, pal, tr("サブフォルダも読み込む"), input.recursive, UiAction::ToggleRecursive, out);
+        toggle_row(ui, pal, tr("歌詞ファイル (.lrc / .txt) がある曲だけを取り込む"), input.import_lyrics_only, UiAction::ToggleImportLyricsOnly, out);
+        toggle_row(ui, pal, tr("未解析の曲を裏で解析しておく"), input.background_analysis, UiAction::ToggleBackgroundAnalysis, out);
 
-        section(ui, pal, "歌詞");
-        toggle_row(ui, pal, "見つからないときに LRCLIB で自動で探す (曲名・アーティスト・長さを送信)", !input.offline, UiAction::ToggleOffline, out);
-        setting_row(ui, pal, "歌詞フォルダ", |ui| {
+        section(ui, pal, tr("歌詞"));
+        toggle_row(ui, pal, tr("見つからないときに LRCLIB で自動で探す (曲名・アーティスト・長さを送信)"), !input.offline, UiAction::ToggleOffline, out);
+        setting_row(ui, pal, tr("歌詞フォルダ"), |ui| {
             match input.lyrics_dir {
                 Some(d) => {
                     ui.label(RichText::new(d.display().to_string()).color(pal.text).size(13.0));
-                    if ui.small_button("解除").clicked() {
+                    if ui.small_button(tr("解除")).clicked() {
                         out.push(UiAction::ClearLyricsDir);
                     }
                 }
                 None => {
-                    ui.label(RichText::new("指定なし (音声ファイルの隣だけ)").color(pal.dim).size(13.0));
+                    ui.label(RichText::new(tr("指定なし (音声ファイルの隣だけ)")).color(pal.dim).size(13.0));
                 }
             }
-            if ui.small_button("選ぶ…").clicked() {
+            if ui.small_button(tr("選ぶ…")).clicked() {
                 out.push(UiAction::PickLyricsDir);
             }
         });
-        setting_row(ui, pal, "言語の優先", |ui| {
-            for (code, label) in [("", "指定なし"), ("ja", "日本語"), ("en", "英語")] {
-                if ui.selectable_label(input.lyrics_lang == code, label).on_hover_text("「曲名.ja.lrc」のように言語の付いたファイルを先に使う").clicked() {
+        setting_row(ui, pal, tr("言語の優先"), |ui| {
+            for (code, label) in [("", tr("指定なし")), ("ja", tr("日本語")), ("en", tr("英語"))] {
+                if ui.selectable_label(input.lyrics_lang == code, label).on_hover_text(tr("「曲名.ja.lrc」のように言語の付いたファイルを先に使う")).clicked() {
                     out.push(UiAction::SetLyricsLang(code.into()));
                 }
             }
         });
-        ui.label(RichText::new("歌詞はライブラリで曲を右クリック →「歌詞を入力・編集…」から手で入れることもできます。").color(pal.dim).size(12.5));
+        ui.label(RichText::new(tr("歌詞はライブラリで曲を右クリック →「歌詞を入力・編集…」から手で入れることもできます。")).color(pal.dim).size(12.5));
 
-        section(ui, pal, "AI (任意)");
+        section(ui, pal, tr("AI (任意)"));
         ui.label(
-            RichText::new("LLM は演出のパラメータを決めるだけで、映像は Lucid が描きます。使わなくてもすべての機能が動きます。")
+            RichText::new(tr("LLM は演出のパラメータを決めるだけで、映像は Lucid が描きます。使わなくてもすべての機能が動きます。"))
                 .color(pal.dim)
                 .size(12.5),
         );
         ui.add_space(4.0);
-        toggle_row(ui, pal, "LLM で歌詞を解析する", input.llm_enabled, UiAction::ToggleLlm, out);
+        toggle_row(ui, pal, tr("LLM で歌詞を解析する"), input.llm_enabled, UiAction::ToggleLlm, out);
         setting_row(ui, pal, "Provider", |ui| {
-            let current = AI_PROVIDERS.iter().find(|(k, ..)| *k == input.ai_provider).map(|(_, l, _)| *l).unwrap_or("自動");
+            let current = AI_PROVIDERS.iter().find(|(k, ..)| *k == input.ai_provider).map(|(_, l, _)| tr(l)).unwrap_or(tr("自動"));
             egui::ComboBox::from_id_salt("ai-provider").width(260.0).selected_text(current).show_ui(ui, |ui| {
                 for (key, label, endpoint) in AI_PROVIDERS {
-                    if ui.selectable_label(input.ai_provider == key, label).clicked() {
+                    if ui.selectable_label(input.ai_provider == key, tr(label)).clicked() {
                         if key != "custom" {
                             // 入力欄にも既定の URL を出す
                             self.llm_edit[0] = endpoint.unwrap_or("").to_string();
@@ -1039,14 +1224,14 @@ impl Gui {
             });
         });
         let fields = [
-            (LlmField::Endpoint, "エンドポイント", "空欄ならローカル (Ollama / LM Studio / llama.cpp) を自動で探す"),
-            (LlmField::Model, "モデル", "空欄ならサーバーのモデルから選ぶ"),
-            (LlmField::ApiKey, "API キー", "Windows の資格情報マネージャーに保存します"),
+            (LlmField::Endpoint, tr("エンドポイント"), tr("空欄ならローカル (Ollama / LM Studio / llama.cpp) を自動で探す")),
+            (LlmField::Model, tr("モデル"), tr("空欄ならサーバーのモデルから選ぶ")),
+            (LlmField::ApiKey, tr("API キー"), tr("Windows の資格情報マネージャーに保存します")),
         ];
         for (i, (field, label, hint)) in fields.into_iter().enumerate() {
             setting_row(ui, pal, label, |ui| {
                 let is_key = field == LlmField::ApiKey;
-                let hint = if is_key && input.llm_key_display != "(NONE)" { format!("設定済み {}", input.llm_key_display) } else { hint.to_string() };
+                let hint = if is_key && input.llm_key_display != "(NONE)" { trf!("設定済み {}", input.llm_key_display) } else { hint.to_string() };
                 let r = ui.add(egui::TextEdit::singleline(&mut self.llm_edit[i]).password(is_key).hint_text(hint).desired_width(360.0));
                 let commit = r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if commit && (!is_key || !self.llm_edit[i].is_empty()) {
@@ -1055,18 +1240,18 @@ impl Gui {
                         self.llm_edit[i].clear();
                     }
                 }
-                if is_key && input.llm_key_display != "(NONE)" && ui.small_button("削除").clicked() {
+                if is_key && input.llm_key_display != "(NONE)" && ui.small_button(tr("削除")).clicked() {
                     out.push(UiAction::SetLlmField(field, String::new()));
                 }
             });
         }
         ui.horizontal(|ui| {
-            if ui.button("接続テスト").clicked() {
+            if ui.button(tr("接続テスト")).clicked() {
                 out.push(UiAction::TestLlmConnection);
             }
             if ui
-                .add_enabled(input.now.is_some(), egui::Button::new("再生中の曲を解析し直す"))
-                .on_hover_text("モデルや API を変えたあとに使います (Visual Stage では R キー)")
+                .add_enabled(input.now.is_some(), egui::Button::new(tr("再生中の曲を解析し直す")))
+                .on_hover_text(tr("モデルや API を変えたあとに使います (Visual Stage では R キー)"))
                 .clicked()
             {
                 out.push(UiAction::Reanalyze);
@@ -1080,32 +1265,32 @@ impl Gui {
             ui.label(RichText::new(s).color(pal.dim).size(12.5));
         }
         ui.add_space(6.0);
-        ui.label(RichText::new("LLM に送るデータ").color(pal.text).size(14.0));
-        ui.add_enabled(false, egui::Checkbox::new(&mut true, "歌詞 (解析に必須)"));
+        ui.label(RichText::new(tr("LLM に送るデータ")).color(pal.text).size(14.0));
+        ui.add_enabled(false, egui::Checkbox::new(&mut true, tr("歌詞 (解析に必須)")));
         let mut music = input.ai_send_music;
-        if ui.checkbox(&mut music, "曲の解析結果 (BPM・キー・コード進行・区間・エネルギー・転調)").on_hover_text("オフにすると歌詞だけで解析します").changed() {
+        if ui.checkbox(&mut music, tr("曲の解析結果 (BPM・キー・コード進行・区間・エネルギー・転調)")).on_hover_text(tr("オフにすると歌詞だけで解析します")).changed() {
             out.push(UiAction::ToggleSendMusic);
         }
         ui.label(
-            RichText::new("曲名・アーティスト名・ファイルの場所・音声ファイルは送りません。手元の LLM (localhost) なら外へは何も出ません。")
+            RichText::new(tr("曲名・アーティスト名・ファイルの場所・音声ファイルは送りません。手元の LLM (localhost) なら外へは何も出ません。"))
                 .color(pal.dim)
                 .size(12.5),
         );
 
-        section(ui, pal, "キーボード");
+        section(ui, pal, tr("キーボード"));
         for (k, d) in [
-            ("Space", "再生 / 一時停止"),
-            ("Ctrl + O", "ファイルを開く"),
-            ("Ctrl + Shift + O", "フォルダを追加"),
-            ("Ctrl + F", "検索"),
-            ("Ctrl + 1 / 2 / 3", "ホーム / ライブラリ / ステージ"),
-            ("Ctrl + ,", "設定"),
-            ("F11", "全画面"),
-            ("Esc", "全画面解除 / ステージを閉じる"),
-            ("← / →", "5 秒シーク"),
-            ("↑ / ↓", "音量"),
-            ("M", "ミュート"),
-            ("V / T / G", "ステージ: モード / カラーテーマ / エフェクト強度"),
+            ("Space", tr("再生 / 一時停止")),
+            ("Ctrl + O", tr("ファイルを開く")),
+            ("Ctrl + Shift + O", tr("フォルダを追加")),
+            ("Ctrl + F", tr("検索")),
+            ("Ctrl + 1 / 2 / 3", tr("ホーム / ライブラリ / ステージ")),
+            ("Ctrl + ,", tr("設定")),
+            ("F11", tr("全画面")),
+            ("Esc", tr("全画面解除 / ステージを閉じる")),
+            ("← / →", tr("5 秒シーク")),
+            ("↑ / ↓", tr("音量")),
+            ("M", tr("ミュート")),
+            ("V / T / G", tr("ステージ: モード / カラーテーマ / エフェクト強度")),
         ] {
             setting_row(ui, pal, k, |ui| {
                 ui.label(RichText::new(d).color(pal.dim));
@@ -1119,23 +1304,23 @@ impl Gui {
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("lyrics-editor")).show(ui.ctx(), |ui| {
             ui.set_width(560.0);
-            ui.label(RichText::new(format!("歌詞: {title}")).family(bold()).size(17.0).color(pal.text));
+            ui.label(RichText::new(trf!("歌詞: {}", title)).family(bold()).size(17.0).color(pal.text));
             ui.label(
-                RichText::new("[mm:ss.xx] の時刻を付けると再生に合わせて表示します (LRC 形式)。時刻が無ければ曲全体の雰囲気の解析にだけ使います。")
+                RichText::new(tr("[mm:ss.xx] の時刻を付けると再生に合わせて表示します (LRC 形式)。時刻が無ければ曲全体の雰囲気の解析にだけ使います。"))
                     .color(pal.dim)
                     .size(12.5),
             );
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(text).desired_width(f32::INFINITY).desired_rows(16).hint_text("[00:12.50] 最初の行\n[00:18.20] 次の行"));
+                ui.add(egui::TextEdit::multiline(text).desired_width(f32::INFINITY).desired_rows(16).hint_text(tr("[00:12.50] 最初の行\n[00:18.20] 次の行")));
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add(accent_button(pal, "保存して解析し直す")).clicked() {
+                if ui.add(accent_button(pal, tr("保存して解析し直す"))).clicked() {
                     out.push(UiAction::SaveLyrics(path.clone(), text.clone()));
                     close = true;
                 }
-                if ui.button("キャンセル").clicked() {
+                if ui.button(tr("キャンセル")).clicked() {
                     close = true;
                 }
             });
@@ -1148,9 +1333,9 @@ impl Gui {
     fn confirm_dialog(&mut self, ui: &mut egui::Ui, pal: &Pal, out: &mut Vec<UiAction>) {
         let Some(c) = &self.confirm else { return };
         let (msg, action) = match c {
-            Confirm::RemoveTrack(p, title) => (format!("「{title}」をライブラリから外しますか？\nファイルは削除されません。"), UiAction::RemoveTrack(p.clone())),
+            Confirm::RemoveTrack(p, title) => (trf!("「{}」をライブラリから外しますか？\nファイルは削除されません。", title), UiAction::RemoveTrack(p.clone())),
             Confirm::RemoveFolder(p) => (
-                format!("フォルダの登録を外しますか？\n{}\nこのフォルダの曲はライブラリから外れます。ファイルは削除されません。", p.display()),
+                trf!("フォルダの登録を外しますか？\n{}\nこのフォルダの曲はライブラリから外れます。ファイルは削除されません。", p.display()),
                 UiAction::RemoveFolder(p.clone()),
             ),
         };
@@ -1160,11 +1345,11 @@ impl Gui {
             ui.label(RichText::new(msg).color(pal.text));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.add(accent_button(pal, "外す")).clicked() {
+                if ui.add(accent_button(pal, tr("外す"))).clicked() {
                     out.push(action);
                     close = true;
                 }
-                if ui.button("キャンセル").clicked() {
+                if ui.button(tr("キャンセル")).clicked() {
                     close = true;
                 }
             });
@@ -1190,11 +1375,11 @@ fn nav_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiAct
             ui.label(RichText::new(if k > 0.5 { "LUCID" } else { "L" }).family(bold()).size(18.0).color(pal.accent));
             ui.add_space(22.0);
             let items = [
-                (ViewMode::Home, "🏠", "ホーム"),
-                (ViewMode::Library, "♫", "ライブラリ"),
-                (ViewMode::Stage, "◉", "ステージ"),
+                (ViewMode::Home, "🏠", tr("ホーム")),
+                (ViewMode::Library, "♫", tr("ライブラリ")),
+                (ViewMode::Stage, "◉", tr("ステージ")),
                 (ViewMode::Score, "📊", "Visual Score"),
-                (ViewMode::Settings, "⚙", "設定"),
+                (ViewMode::Settings, "⚙", tr("設定")),
             ];
             for (v, icon, label) in items {
                 let active = input.view == v;
@@ -1224,10 +1409,10 @@ fn nav_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiAct
 
 fn stage_display_help(k: &str) -> &'static str {
     match k {
-        "immersive" => "操作 UI と解析情報を隠し、画面の端にカーソルを寄せたときだけ出す",
-        "fullscreen" => "ステージを開くと全画面にする",
-        "desktop" => "小さな常時最前面のウィンドウにする。映像をドラッグで移動",
-        _ => "マウスを動かすと操作 UI を出す",
+        "immersive" => tr("操作 UI と解析情報を隠し、画面の端にカーソルを寄せたときだけ出す"),
+        "fullscreen" => tr("ステージを開くと全画面にする"),
+        "desktop" => tr("小さな常時最前面のウィンドウにする。映像をドラッグで移動"),
+        _ => tr("マウスを動かすと操作 UI を出す"),
     }
 }
 
@@ -1246,7 +1431,22 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.menu_button(format!("映像: {}", input.mode.label()), |ui| {
+                        ui.menu_button(trf!("映像: {}", input.mode.label()), |ui| {
+                            if ui.checkbox(&mut input.visual_cfg.scene_layer.clone(), tr("情景")).clicked() {
+                                out.push(UiAction::ToggleSceneLayer);
+                            }
+                            if input.visual_cfg.scene_layer {
+                                let auto = SceneId::parse(input.visual_cfg.scene.trim()).is_none();
+                                if ui.selectable_label(auto, tr("自動 (曲ごとに選ぶ)")).clicked() {
+                                    out.push(UiAction::SetDefaultScene("auto".into()));
+                                }
+                                for sc in SceneId::ALL {
+                                    if ui.selectable_label(input.visual_cfg.scene == sc.key(), tr(sc.label_ja())).clicked() {
+                                        out.push(UiAction::SetDefaultScene(sc.key().into()));
+                                    }
+                                }
+                            }
+                            ui.separator();
                             for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora] {
                                 if ui.selectable_label(input.mode == m, m.label()).clicked() {
                                     out.push(UiAction::SetMode(m));
@@ -1265,12 +1465,12 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                                 }
                             }
                         });
-                        ui.menu_button("前景", |ui| {
-                            if ui.checkbox(&mut input.wire_on.clone(), "表示する (W)").clicked() {
+                        ui.menu_button(tr("前景"), |ui| {
+                            if ui.checkbox(&mut input.wire_on.clone(), tr("表示する (W)")).clicked() {
                                 out.push(UiAction::ToggleWire);
                             }
                             let mut v = input.wire_intensity;
-                            if ui.add_enabled(input.wire_on, egui::Slider::new(&mut v, 0.0..=1.5).text("強さ").custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
+                            if ui.add_enabled(input.wire_on, egui::Slider::new(&mut v, 0.0..=1.5).text(tr("強さ")).custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
                                 out.push(UiAction::SetWireIntensity(v));
                             }
                             ui.separator();
@@ -1278,36 +1478,36 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                                 ui.vertical(|ui| foreground_choices(ui, input.foreground, out));
                             });
                         });
-                        ui.menu_button("リング", |ui| {
+                        ui.menu_button(tr("リング"), |ui| {
                             ui.vertical(|ui| ring_choices(ui, input.ring, out));
                         });
-                        ui.menu_button("歌詞", |ui| {
-                            if ui.checkbox(&mut input.show_lyrics.clone(), "表示する").clicked() {
+                        ui.menu_button(tr("歌詞"), |ui| {
+                            if ui.checkbox(&mut input.show_lyrics.clone(), tr("表示する")).clicked() {
                                 out.push(UiAction::ToggleLyrics);
                             }
-                            if ui.checkbox(&mut input.lyric_kinetic.clone(), "展開に合わせた演出").clicked() {
+                            if ui.checkbox(&mut input.lyric_kinetic.clone(), tr("展開に合わせた演出")).clicked() {
                                 out.push(UiAction::ToggleLyricKinetic);
                             }
                             ui.separator();
-                            for (k, l) in [("bottom", "下部"), ("center", "中央")] {
+                            for (k, l) in [("bottom", tr("下部")), ("center", tr("中央"))] {
                                 if ui.selectable_label(input.stage.lyrics_position == k, l).clicked() {
                                     out.push(UiAction::SetLyricsPosition(k.into()));
                                 }
                             }
                         });
                         let cur = STAGE_DISPLAYS.iter().find(|(k, _)| *k == input.stage.display).map_or("Standard", |d| d.1);
-                        ui.menu_button(format!("表示: {cur}"), |ui| {
+                        ui.menu_button(trf!("表示: {}", cur), |ui| {
                             for (k, l) in STAGE_DISPLAYS {
                                 if ui.selectable_label(input.stage.display == k, l).on_hover_text(stage_display_help(k)).clicked() {
                                     out.push(UiAction::SetStageDisplay(k.into()));
                                 }
                             }
                             ui.separator();
-                            if ui.checkbox(&mut input.show_hud.clone(), "解析情報 (HUD)").clicked() {
+                            if ui.checkbox(&mut input.show_hud.clone(), tr("解析情報 (HUD)")).clicked() {
                                 out.push(UiAction::ToggleHud);
                             }
                         });
-                        if icon_button(ui, pal, "⚙", false, "設定").clicked() {
+                        if icon_button(ui, pal, "⚙", false, tr("設定")).clicked() {
                             out.push(UiAction::SwitchView(ViewMode::Settings));
                         }
                     });
@@ -1331,19 +1531,19 @@ fn desktop_bar(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32, out: 
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let playing = input.now.as_ref().is_some_and(|n| n.playing);
-                        if icon_button(ui, pal, "⏮", false, "前の曲").clicked() {
+                        if icon_button(ui, pal, "⏮", false, tr("前の曲")).clicked() {
                             out.push(UiAction::PrevTrack);
                         }
-                        if icon_button(ui, pal, if playing { "⏸" } else { "▶" }, true, "再生 / 一時停止").clicked() {
+                        if icon_button(ui, pal, if playing { "⏸" } else { "▶" }, true, tr("再生 / 一時停止")).clicked() {
                             out.push(UiAction::TogglePlay);
                         }
-                        if icon_button(ui, pal, "⏭", false, "次の曲").clicked() {
+                        if icon_button(ui, pal, "⏭", false, tr("次の曲")).clicked() {
                             out.push(UiAction::NextTrack);
                         }
-                        if icon_button(ui, pal, "⛶", false, "Standard 表示に戻す").clicked() {
+                        if icon_button(ui, pal, "⛶", false, tr("Standard 表示に戻す")).clicked() {
                             out.push(UiAction::SetStageDisplay("standard".into()));
                         }
-                        if icon_button(ui, pal, "✕", false, "ステージを閉じる").clicked() {
+                        if icon_button(ui, pal, "✕", false, tr("ステージを閉じる")).clicked() {
                             out.push(UiAction::ExitStage);
                         }
                     });
@@ -1386,13 +1586,13 @@ fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, arts: &mut ArtCac
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.add(egui::Label::new(RichText::new(msg).color(pal.dim).size(12.0)).truncate());
-                                if ui.small_button("やめる").on_hover_text("読み込みと解析をやめる").clicked() {
+                                if ui.small_button(tr("やめる")).on_hover_text(tr("読み込みと解析をやめる")).clicked() {
                                     out.push(UiAction::CancelLoad);
                                 }
                             });
                         });
                     } else {
-                        ui.add(egui::Label::new(RichText::new("再生していません").color(pal.dim)).truncate());
+                        ui.add(egui::Label::new(RichText::new(tr("再生していません")).color(pal.dim)).truncate());
                     }
                 }
             });
@@ -1403,27 +1603,27 @@ fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, arts: &mut ArtCac
                 ui.horizontal(|ui| {
                     let bw = 5.0 * 34.0 + 4.0 * ui.spacing().item_spacing.x;
                     ui.add_space(((ui.available_width() - bw) * 0.5).max(0.0));
-                    if icon_button(ui, pal, "⇄", input.shuffle, "シャッフル").clicked() {
+                    if icon_button(ui, pal, "⇄", input.shuffle, tr("シャッフル")).clicked() {
                         out.push(UiAction::ToggleShuffle);
                     }
-                    if icon_button(ui, pal, "⏮", false, "前の曲").clicked() {
+                    if icon_button(ui, pal, "⏮", false, tr("前の曲")).clicked() {
                         out.push(UiAction::PrevTrack);
                     }
                     let playing = input.now.as_ref().is_some_and(|n| n.playing);
-                    if icon_button(ui, pal, if playing { "⏸" } else { "▶" }, true, "再生 / 一時停止 (Space)").clicked() {
+                    if icon_button(ui, pal, if playing { "⏸" } else { "▶" }, true, tr("再生 / 一時停止 (Space)")).clicked() {
                         out.push(UiAction::TogglePlay);
                     }
-                    if icon_button(ui, pal, "⏹", false, "停止 (先頭に戻る)").clicked() {
+                    if icon_button(ui, pal, "⏹", false, tr("停止 (先頭に戻る)")).clicked() {
                         out.push(UiAction::Stop);
                     }
-                    if icon_button(ui, pal, "⏭", false, "次の曲").clicked() {
+                    if icon_button(ui, pal, "⏭", false, tr("次の曲")).clicked() {
                         out.push(UiAction::NextTrack);
                     }
                     let rep = match input.repeat {
                         RepeatMode::One => "🔂",
                         _ => "🔁",
                     };
-                    if icon_button(ui, pal, rep, input.repeat != RepeatMode::Off, "リピート").clicked() {
+                    if icon_button(ui, pal, rep, input.repeat != RepeatMode::Off, tr("リピート")).clicked() {
                         out.push(UiAction::CycleRepeat);
                     }
                 });
@@ -1446,10 +1646,10 @@ fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, arts: &mut ArtCac
             let right = egui::Rect::from_min_size(egui::pos2(full.max.x - right_w, full.min.y), Vec2::new(right_w, full.height()));
             ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)), |ui| {
                 if input.view == ViewMode::Stage {
-                    if ui.add(accent_button(pal, "戻る")).on_hover_text("元の画面に戻る (Esc / Tab)").clicked() {
+                    if ui.add(accent_button(pal, tr("戻る"))).on_hover_text(tr("元の画面に戻る (Esc / Tab)")).clicked() {
                         out.push(UiAction::ExitStage);
                     }
-                } else if ui.add(accent_button(pal, "ステージ ⛶")).on_hover_text("映像だけを表示 (Ctrl+3)").clicked() {
+                } else if ui.add(accent_button(pal, tr("ステージ ⛶"))).on_hover_text(tr("映像だけを表示 (Ctrl+3)")).clicked() {
                     out.push(UiAction::SwitchView(ViewMode::Stage));
                 }
                 ui.spacing_mut().slider_width = 90.0;
@@ -1458,7 +1658,7 @@ fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, arts: &mut ArtCac
                     out.push(UiAction::SetVolume(v));
                 }
                 let icon = if input.muted || input.volume <= 0.001 { "🔇" } else { "🔊" };
-                if icon_button(ui, pal, icon, false, "ミュート (M)").clicked() {
+                if icon_button(ui, pal, icon, false, tr("ミュート (M)")).clicked() {
                     out.push(UiAction::ToggleMute);
                 }
             });
@@ -1467,16 +1667,16 @@ fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, arts: &mut ArtCac
 
 fn queue_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiAction>) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("再生キュー").family(bold()).size(16.0).color(pal.text));
+        ui.label(RichText::new(tr("再生キュー")).family(bold()).size(16.0).color(pal.text));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !input.queue.is_empty() && ui.small_button("すべて消す").clicked() {
+            if !input.queue.is_empty() && ui.small_button(tr("すべて消す")).clicked() {
                 out.push(UiAction::QueueClear);
             }
         });
     });
     ui.add_space(6.0);
     if input.queue.is_empty() {
-        ui.label(RichText::new("曲を右クリックして「キューに追加」で、次に流す曲を並べられます").color(pal.dim).size(12.5));
+        ui.label(RichText::new(tr("曲を右クリックして「キューに追加」で、次に流す曲を並べられます")).color(pal.dim).size(12.5));
         return;
     }
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1491,10 +1691,10 @@ fn queue_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiA
                     ui.add(egui::Label::new(RichText::new(artist).color(pal.dim).size(12.0)).truncate());
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("キューから外す").clicked() {
+                    if ui.small_button("×").on_hover_text(tr("キューから外す")).clicked() {
                         out.push(UiAction::QueueRemove(i));
                     }
-                    if i > 0 && ui.small_button("↑").on_hover_text("前へ").clicked() {
+                    if i > 0 && ui.small_button("↑").on_hover_text(tr("前へ")).clicked() {
                         out.push(UiAction::QueueMoveUp(i));
                     }
                 });
@@ -1506,11 +1706,11 @@ fn queue_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiA
 fn empty_library(ui: &mut egui::Ui, pal: &Pal, out: &mut Vec<UiAction>) {
     ui.add_space(60.0);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new("ライブラリは空です").family(bold()).size(20.0).color(pal.text));
+        ui.label(RichText::new(tr("ライブラリは空です")).family(bold()).size(20.0).color(pal.text));
         ui.add_space(6.0);
-        ui.label(RichText::new("音楽フォルダを追加すると、曲と歌詞ファイル (.lrc / .txt) を読み込みます").color(pal.dim));
+        ui.label(RichText::new(tr("音楽フォルダを追加すると、曲と歌詞ファイル (.lrc / .txt) を読み込みます")).color(pal.dim));
         ui.add_space(14.0);
-        if ui.add(accent_button(pal, "フォルダを追加")).clicked() {
+        if ui.add(accent_button(pal, tr("フォルダを追加"))).clicked() {
             out.push(UiAction::PickFolder);
         }
     });
@@ -1619,6 +1819,46 @@ fn state_badge(p: &egui::Painter, left_center: egui::Pos2, s: AnalysisState, pal
 }
 
 /// アルバムアート。まだ読めていないか無い曲は色と頭文字の代用表示。
+/// ライブラリのアルバム。同じフォルダにある同じアルバム名の曲をまとめる (同名の別アルバムを混ぜないため)。
+struct Album {
+    key: (String, PathBuf),
+    title: String,
+    artist: String,
+    /// 収録順 (タグのディスク・トラック番号、無ければファイル名順)
+    tracks: Vec<usize>,
+}
+
+fn group_albums(tracks: &[LibraryTrack], rows: &[usize], desc: bool) -> Vec<Album> {
+    let mut map: std::collections::HashMap<(String, PathBuf), Vec<usize>> = std::collections::HashMap::new();
+    for &i in rows {
+        let t = &tracks[i];
+        let dir = t.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        map.entry((t.album.trim().to_string(), dir)).or_default().push(i);
+    }
+    let mut albums: Vec<Album> = map
+        .into_iter()
+        .map(|(key, mut ids)| {
+            // タグのトラック番号順。番号の無い曲はファイル名順で後ろに並べる
+            ids.sort_by_cached_key(|&i| {
+                (tracks[i].track_no.unwrap_or(u32::MAX), tracks[i].path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default())
+            });
+            let a0 = &tracks[ids[0]].artist;
+            let artist = if ids.iter().all(|&i| &tracks[i].artist == a0) { a0.clone() } else { tr("複数のアーティスト").to_string() };
+            let title = if key.0.is_empty() {
+                key.1.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("アルバム名なし").to_string())
+            } else {
+                key.0.clone()
+            };
+            Album { key, title, artist, tracks: ids }
+        })
+        .collect();
+    albums.sort_by_cached_key(|a| (a.title.to_lowercase(), a.artist.to_lowercase()));
+    if desc {
+        albums.reverse();
+    }
+    albums
+}
+
 fn art_or_placeholder(p: &egui::Painter, arts: &mut ArtCache, rect: egui::Rect, t: &LibraryTrack, pal: &Pal) {
     match arts.get(&t.path) {
         Some(tex) => paint_texture(p, rect, tex, pal),
@@ -1768,11 +2008,11 @@ fn apply_style(ctx: &egui::Context, theme: UiTheme) {
 /// 前景の型の選択肢 (自動 = 曲ごとに Visual Score が選ぶ)。
 fn foreground_choices(ui: &mut egui::Ui, current: &str, out: &mut Vec<UiAction>) {
     use lucid_core::semantics::ForegroundStyle;
-    if ui.selectable_label(current == "auto", "自動").on_hover_text("曲の雰囲気に合わせて選ぶ").clicked() {
+    if ui.selectable_label(current == "auto", tr("自動")).on_hover_text(tr("曲の雰囲気に合わせて選ぶ")).clicked() {
         out.push(UiAction::SetForeground("auto".into()));
     }
     for f in ForegroundStyle::ALL {
-        if ui.selectable_label(current == f.key(), f.label_ja()).clicked() {
+        if ui.selectable_label(current == f.key(), tr(f.label_ja())).clicked() {
             out.push(UiAction::SetForeground(f.key().into()));
         }
     }
@@ -1781,15 +2021,15 @@ fn foreground_choices(ui: &mut egui::Ui, current: &str, out: &mut Vec<UiAction>)
 /// 中央リングの型の選択肢。
 fn ring_choices(ui: &mut egui::Ui, current: &str, out: &mut Vec<UiAction>) {
     use lucid_core::semantics::RingStyle;
-    if ui.selectable_label(current == "auto", "自動").on_hover_text("曲ごとに選び、サビで切り替える").clicked() {
+    if ui.selectable_label(current == "auto", tr("自動")).on_hover_text(tr("曲ごとに選び、サビで切り替える")).clicked() {
         out.push(UiAction::SetRing("auto".into()));
     }
     for r in RingStyle::ALL {
-        if ui.selectable_label(current == r.key(), r.label_ja()).clicked() {
+        if ui.selectable_label(current == r.key(), tr(r.label_ja())).clicked() {
             out.push(UiAction::SetRing(r.key().into()));
         }
     }
-    if ui.selectable_label(current == "off", "なし").clicked() {
+    if ui.selectable_label(current == "off", tr("なし")).clicked() {
         out.push(UiAction::SetRing("off".into()));
     }
 }

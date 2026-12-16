@@ -6,6 +6,8 @@
 // リリースビルドでは Windows のコンソール窓を出さない
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[macro_use]
+mod i18n;
 mod art;
 mod audio_source;
 mod batch;
@@ -23,6 +25,7 @@ mod wire;
 mod wire_shapes;
 
 use audio_source::{AudioSource, LocalAudioSource};
+use i18n::tr;
 use config::{Config, MotionLevel, RepeatMode, UiTheme};
 use gui::{Gui, GuiInput, NowPlaying};
 use library::{AUDIO_EXTS, AnalysisState, LibraryTrack, ScanResult};
@@ -125,7 +128,7 @@ struct App {
     tracks: Vec<LibraryTrack>,
     recent: Vec<PathBuf>,
     filter_lyrics: bool,
-    grid_layout: bool,
+    layout: ui::LibLayout,
     recursive: bool,
     scans_in_flight: usize,
     scan_error: Option<String>,
@@ -182,7 +185,7 @@ impl App {
         if let Some(s) = &self.song {
             s.source.set_volume(self.effective_volume());
         }
-        self.ui.notify(if self.muted { "ミュート".into() } else { format!("音量 {:.0}%", self.volume * 100.0) });
+        self.ui.notify(if self.muted { tr("ミュート").into() } else { trf!("音量 {}%", format!("{:.0}", self.volume * 100.0)) });
     }
 
     fn flush_audio_prefs(&mut self) {
@@ -207,10 +210,19 @@ impl App {
         config::save_visual(&self.cfg.visual);
     }
 
+    /// 情景レイヤーの設定を描画に反映して保存する。
+    fn apply_scene_settings(&mut self) {
+        self.visual.scene_settings = self.cfg.visual.scene_settings();
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_scene_scale(self.cfg.visual.scene_scale());
+        }
+        self.save_visual_prefs();
+    }
+
     fn save_library_prefs(&mut self) {
         self.cfg.library.filter_lyrics = self.filter_lyrics;
         self.cfg.library.recursive = self.recursive;
-        self.cfg.library.layout = if self.grid_layout { "grid".into() } else { "list".into() };
+        self.cfg.library.layout = self.layout.key().into();
         self.cfg.library.background_analysis = self.background_analysis;
         config::save_library(&self.cfg.library);
     }
@@ -365,7 +377,7 @@ impl App {
         let n = res.tracks.len();
         if let Some(db) = &mut self.db {
             if let Err(e) = db.apply_scan(&res.folder, &res.tracks, loader::has_cache) {
-                self.scan_error = Some(format!("ライブラリに保存できません: {e:#}"));
+                self.scan_error = Some(trf!("ライブラリに保存できません: {}", format!("{:#}", e)));
             }
             self.reload_library();
         } else {
@@ -375,7 +387,7 @@ impl App {
             self.refresh_batch();
         }
         if self.scans_in_flight == 0 {
-            self.ui.notify(format!("ライブラリを更新しました ({} 曲)", self.tracks.len().max(n)));
+            self.ui.notify(trf!("ライブラリを更新しました ({} 曲)", self.tracks.len().max(n)));
         }
     }
 
@@ -417,7 +429,7 @@ impl App {
     }
 
     fn pick_folder_dialog(&mut self) {
-        let mut dlg = rfd::FileDialog::new().set_title("音楽フォルダを追加");
+        let mut dlg = rfd::FileDialog::new().set_title(tr("音楽フォルダを追加"));
         if let Some(dir) = self.folders.last().map(|f| f.path.clone())
             && dir.is_dir()
         {
@@ -429,7 +441,7 @@ impl App {
     }
 
     fn open_dialog(&mut self) {
-        let picked = rfd::FileDialog::new().add_filter("音声ファイル", &AUDIO_EXTS).set_title("曲を開く").pick_file();
+        let picked = rfd::FileDialog::new().add_filter(tr("音声ファイル"), &AUDIO_EXTS).set_title(tr("曲を開く")).pick_file();
         if let Some(p) = picked {
             self.add_file(&p);
             self.open(p, false);
@@ -437,13 +449,13 @@ impl App {
     }
 
     fn add_files_dialog(&mut self) {
-        let Some(files) = rfd::FileDialog::new().add_filter("音声ファイル", &AUDIO_EXTS).set_title("ライブラリに曲を追加").pick_files() else {
+        let Some(files) = rfd::FileDialog::new().add_filter(tr("音声ファイル"), &AUDIO_EXTS).set_title(tr("ライブラリに曲を追加")).pick_files() else {
             return;
         };
         for f in &files {
             self.add_file(f);
         }
-        self.ui.notify(format!("{} 曲を追加しました", files.len()));
+        self.ui.notify(trf!("{} 曲を追加しました", files.len()));
     }
 
     // ───────────── 再生 ─────────────
@@ -469,7 +481,7 @@ impl App {
         self.song = None;
         self.loading = true;
         self.pending_path = Some(path.clone());
-        self.status = Some("解析の準備中…".into());
+        self.status = Some(tr("解析の準備中…").into());
         self.llm_status = None;
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.batch.set_paused(true);
@@ -569,7 +581,7 @@ impl App {
         let stem = audio.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let target = lucid_core::lyrics::lyric_candidates(audio).into_iter().find(|p| p.is_file()).unwrap_or_else(|| audio.with_extension(ext));
         let written = std::fs::write(&target, text).map(|_| target.clone()).or_else(|_| {
-            let dir = config::app_lyrics_dir().ok_or_else(|| std::io::Error::other("保存先がありません"))?;
+            let dir = config::app_lyrics_dir().ok_or_else(|| std::io::Error::other(tr("保存先がありません")))?;
             std::fs::create_dir_all(&dir)?;
             let p = dir.join(format!("{stem}.{ext}"));
             std::fs::write(&p, text).map(|_| p)
@@ -584,7 +596,7 @@ impl App {
                 if let Some(old) = self.tracks.iter_mut().find(|x| x.path == audio) {
                     *old = LibraryTrack { analysis: AnalysisState::NotAnalyzed, ..t };
                 }
-                self.ui.notify(format!("歌詞を保存しました ({})", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
+                self.ui.notify(trf!("歌詞を保存しました ({})", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
                 if self.song.as_ref().is_some_and(|s| s.path == audio) {
                     self.start_at = self.song.as_ref().map(|s| s.source.position()).unwrap_or(0.0);
                     self.open(audio.to_path_buf(), true);
@@ -592,7 +604,7 @@ impl App {
                     self.refresh_batch();
                 }
             }
-            Err(e) => self.ui.notify(format!("歌詞を保存できません: {e}")),
+            Err(e) => self.ui.notify(trf!("歌詞を保存できません: {}", e)),
         }
     }
 
@@ -620,7 +632,7 @@ impl App {
         } else if let Some(sc) = loader::cached_score(&p) {
             self.score_other = Some((p, sc));
         } else {
-            self.ui.notify("まだ解析されていない曲です。再生すると解析します");
+            self.ui.notify(tr("まだ解析されていない曲です。再生すると解析します"));
             return;
         }
         self.switch_view(ViewMode::Score);
@@ -750,7 +762,7 @@ impl App {
                     self.pick_folder_dialog();
                 } else {
                     self.scan_all();
-                    self.ui.notify("ライブラリを読み直しています");
+                    self.ui.notify(tr("ライブラリを読み直しています"));
                 }
             }
             UiAction::RemoveTrack(p) => {
@@ -762,7 +774,7 @@ impl App {
                     None => self.tracks.retain(|t| t.path != p),
                 }
                 self.queue.retain(|q| q != &p);
-                self.ui.notify("ライブラリから外しました");
+                self.ui.notify(tr("ライブラリから外しました"));
             }
             UiAction::RemoveFolder(f) => {
                 match &self.db {
@@ -775,14 +787,14 @@ impl App {
                         self.tracks.retain(|t| !t.path.starts_with(&f));
                     }
                 }
-                self.ui.notify("フォルダの登録を外しました");
+                self.ui.notify(tr("フォルダの登録を外しました"));
             }
             UiAction::ToggleFilterLyrics => {
                 self.filter_lyrics = !self.filter_lyrics;
                 self.save_library_prefs();
             }
-            UiAction::SetGridLayout(on) => {
-                self.grid_layout = on;
+            UiAction::SetLibraryLayout(l) => {
+                self.layout = l;
                 self.save_library_prefs();
             }
             UiAction::SetOutputDevice(id) => {
@@ -798,14 +810,14 @@ impl App {
                 self.save_library_prefs();
                 self.scan_all();
                 self.ui.notify(if self.cfg.library.import_lyrics_only {
-                    "歌詞ファイルがある曲だけを取り込み直します"
+                    tr("歌詞ファイルがある曲だけを取り込み直します")
                 } else {
-                    "すべての曲を取り込み直します"
+                    tr("すべての曲を取り込み直します")
                 });
             }
             UiAction::SaveLyrics(p, text) => self.save_lyrics(&p, &text),
             UiAction::PickLyricsDir => {
-                if let Some(d) = rfd::FileDialog::new().set_title("歌詞フォルダを選ぶ").pick_folder() {
+                if let Some(d) = rfd::FileDialog::new().set_title(tr("歌詞フォルダを選ぶ")).pick_folder() {
                     self.cfg.lyrics.dir = Some(d);
                     self.apply_lyrics_prefs();
                 }
@@ -838,11 +850,11 @@ impl App {
             }
             UiAction::QueueAdd(p) => {
                 self.queue.push(p);
-                self.ui.notify(format!("キューに追加しました ({} 曲)", self.queue.len()));
+                self.ui.notify(trf!("キューに追加しました ({} 曲)", self.queue.len()));
             }
             UiAction::QueuePlayNext(p) => {
                 self.queue.insert(0, p);
-                self.ui.notify("次に再生します");
+                self.ui.notify(tr("次に再生します"));
             }
             UiAction::QueueRemove(i) => {
                 if i < self.queue.len() {
@@ -859,19 +871,19 @@ impl App {
                 self.mode = m;
                 self.visual.set_mode(m);
                 self.save_visual_prefs();
-                self.ui.notify(format!("モード: {}", m.label()));
+                self.ui.notify(trf!("モード: {}", m.label()));
             }
             UiAction::SetTheme(t) => {
                 self.theme = t;
                 self.visual.set_theme(t);
                 self.save_visual_prefs();
-                self.ui.notify(format!("カラーテーマ: {}", t.label()));
+                self.ui.notify(trf!("カラーテーマ: {}", t.label()));
             }
             UiAction::SetFx(fx) => {
                 self.fx_level = fx;
                 self.visual.set_fx_level(fx);
                 self.save_visual_prefs();
-                self.ui.notify(format!("エフェクト強度: {}", fx.label()));
+                self.ui.notify(trf!("エフェクト強度: {}", fx.label()));
             }
             UiAction::SetMotion(m) => {
                 self.motion = m;
@@ -880,6 +892,19 @@ impl App {
             UiAction::SetUiTheme(t) => {
                 self.ui_theme = t;
                 self.save_visual_prefs();
+            }
+            UiAction::SetUiSize(k) => {
+                self.cfg.general.ui_size = k;
+                config::save_general(&self.cfg.general);
+            }
+            UiAction::ToggleUiFollowWindow => {
+                self.cfg.general.ui_follow_window = !self.cfg.general.ui_follow_window;
+                config::save_general(&self.cfg.general);
+            }
+            UiAction::SetLanguage(k) => {
+                i18n::set_language(&k);
+                self.cfg.general.language = k;
+                config::save_general(&self.cfg.general);
             }
             UiAction::SetDefaultView(v) => {
                 self.default_view = v;
@@ -890,18 +915,38 @@ impl App {
                 self.cfg.visual.wire_layer = !self.cfg.visual.wire_layer;
                 self.visual.wire_user = self.cfg.visual.wire_scale();
                 self.visual.scene_settings = self.cfg.visual.scene_settings();
-                self.ui.notify(if self.cfg.visual.wire_layer { "前景: オン" } else { "前景: オフ" });
+                self.ui.notify(if self.cfg.visual.wire_layer { tr("前景: オン") } else { tr("前景: オフ") });
                 self.save_visual_prefs();
             }
             UiAction::SetForeground(k) => {
                 self.cfg.visual.foreground = k;
-                self.visual.scene_settings = self.cfg.visual.scene_settings();
-                self.save_visual_prefs();
+                self.apply_scene_settings();
             }
             UiAction::SetRing(k) => {
                 self.cfg.visual.ring = k;
                 self.visual.scene_settings = self.cfg.visual.scene_settings();
                 self.save_visual_prefs();
+            }
+            UiAction::ToggleSceneLayer => {
+                self.cfg.visual.scene_layer = !self.cfg.visual.scene_layer;
+                self.apply_scene_settings();
+                self.ui.notify(if self.cfg.visual.scene_layer { tr("情景: オン") } else { tr("情景: オフ") });
+            }
+            UiAction::SetDefaultScene(k) => {
+                self.cfg.visual.scene = k;
+                self.apply_scene_settings();
+            }
+            UiAction::SetSceneParam(p, v) => {
+                let c = &mut self.cfg.visual;
+                match p {
+                    ui::SceneParam::SceneIntensity => c.scene_intensity = v,
+                    ui::SceneParam::AbstractIntensity => c.abstract_intensity = v,
+                    ui::SceneParam::Saturation => c.saturation = v,
+                    ui::SceneParam::CameraMovement => c.camera_movement = v,
+                    ui::SceneParam::FilmGrain => c.film_grain = v,
+                    ui::SceneParam::ResolutionScale => c.scene_resolution_scale = v,
+                }
+                self.apply_scene_settings();
             }
             UiAction::SetWireIntensity(v) => {
                 self.cfg.visual.wire_intensity = v.clamp(0.0, 1.5);
@@ -915,12 +960,12 @@ impl App {
             UiAction::ToggleLyrics => {
                 self.show_lyrics = !self.show_lyrics;
                 self.save_visual_prefs();
-                self.ui.notify(if self.show_lyrics { "歌詞: 表示" } else { "歌詞: 非表示" });
+                self.ui.notify(if self.show_lyrics { tr("歌詞: 表示") } else { tr("歌詞: 非表示") });
             }
             UiAction::ToggleHud => {
                 self.show_hud = !self.show_hud;
                 self.save_visual_prefs();
-                self.ui.notify(if self.show_hud { "HUD: 表示" } else { "HUD: 非表示" });
+                self.ui.notify(if self.show_hud { tr("HUD: 表示") } else { tr("HUD: 非表示") });
             }
             UiAction::CycleRepeat => {
                 self.repeat = self.repeat.next();
@@ -945,9 +990,9 @@ impl App {
                 self.persist_llm_settings();
                 self.llm_test_status = None;
                 self.ui.notify(match field {
-                    LlmField::Endpoint => "エンドポイントを保存しました",
-                    LlmField::Model => "モデルを保存しました",
-                    LlmField::ApiKey => "API キーを保存しました",
+                    LlmField::Endpoint => tr("エンドポイントを保存しました"),
+                    LlmField::Model => tr("モデルを保存しました"),
+                    LlmField::ApiKey => tr("API キーを保存しました"),
                 });
             }
             UiAction::SetFpsLimit(n) => {
@@ -969,7 +1014,7 @@ impl App {
             UiAction::SetGpu(name) => {
                 self.cfg.performance.gpu = name;
                 config::save_performance(&self.cfg.performance);
-                self.ui.notify("GPU の変更は次に起動したときに反映されます");
+                self.ui.notify(tr("GPU の変更は次に起動したときに反映されます"));
             }
             UiAction::SetCacheLimit(mb) => {
                 self.cfg.performance.cache_mb = mb;
@@ -983,7 +1028,7 @@ impl App {
                 let n = loader::clear_cache();
                 self.sync_analysis_with_cache();
                 self.cache_bytes = loader::cache_usage();
-                self.ui.notify(format!("解析キャッシュを {n} 件消しました"));
+                self.ui.notify(trf!("解析キャッシュを {} 件消しました", n));
             }
             UiAction::SetBufferFrames(n) => {
                 self.cfg.audio.buffer_frames = n;
@@ -1010,7 +1055,7 @@ impl App {
                         self.persist_llm_settings();
                     }
                     self.llm_test_status = None;
-                    self.ui.notify(format!("AI の接続先: {label}"));
+                    self.ui.notify(trf!("AI の接続先: {}", label));
                 }
                 self.cfg.ai.provider = key;
                 config::save_ai(&self.cfg.ai);
@@ -1033,7 +1078,7 @@ impl App {
             }
             UiAction::CancelLoad => {
                 self.cancel_load();
-                self.ui.notify("読み込みをやめました");
+                self.ui.notify(tr("読み込みをやめました"));
             }
             UiAction::DragWindow => {
                 if let Some(w) = &self.window {
@@ -1057,7 +1102,7 @@ impl App {
             UiAction::Reanalyze => {
                 if let Some(p) = self.song.as_ref().map(|s| s.path.clone()) {
                     self.open(p, true);
-                    self.ui.notify("曲を解析し直しています");
+                    self.ui.notify(tr("曲を解析し直しています"));
                 }
             }
         }
@@ -1091,7 +1136,7 @@ impl App {
     fn spawn_llm_test(&mut self) {
         let mut cfg = self.llm_override.clone();
         cfg.enabled = true;
-        self.llm_test_status = Some("接続を確認しています…".into());
+        self.llm_test_status = Some(tr("接続を確認しています…").into());
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let res = LlmClient::connect(&cfg).map(|c| c.summary_label());
@@ -1163,12 +1208,12 @@ impl App {
             Key::Named(NamedKey::ArrowUp) => {
                 let v = (self.volume + 0.05).min(1.5);
                 self.set_volume(v, true);
-                self.ui.notify(format!("音量 {:.0}%", self.volume * 100.0));
+                self.ui.notify(trf!("音量 {}%", format!("{:.0}", self.volume * 100.0)));
             }
             Key::Named(NamedKey::ArrowDown) => {
                 let v = (self.volume - 0.05).max(0.0);
                 self.set_volume(v, true);
-                self.ui.notify(format!("音量 {:.0}%", self.volume * 100.0));
+                self.ui.notify(trf!("音量 {}%", format!("{:.0}", self.volume * 100.0)));
             }
             Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
             Key::Named(NamedKey::Escape) => {
@@ -1225,10 +1270,11 @@ impl App {
         self.renderer = None;
         let perf = &self.cfg.performance;
         match pollster::block_on(Renderer::new(window.clone(), display, &perf.gpu, perf.vsync)) {
-            Ok(r) => {
+            Ok(mut r) => {
+                r.set_scene_scale(self.cfg.visual.scene_scale());
                 self.gui = Some(Gui::new(&window, r.ui_fonts()));
                 self.renderer = Some(r);
-                self.ui.notify("GPU をリセットしたので描画を作り直しました");
+                self.ui.notify(tr("GPU をリセットしたので描画を作り直しました"));
             }
             Err(e) => eprintln!("GPU を作り直せません: {e:#}"),
         }
@@ -1309,10 +1355,11 @@ impl App {
                         text.hud = Some(hud(s, t, playing, self.mode, self.theme, self.fx_level, &self.visual.globals, feats, self.llm_status.as_deref()));
                         // 左のナビゲーションが出ている間は HUD をその右へずらす
                         let scale = self.window.as_ref().map(|w| w.scale_factor() as f32).unwrap_or(1.0);
-                        text.hud_left = 26.0 + 72.0 * scale * self.ui.stage_chrome_alpha;
+                        let zoom = self.gui.as_ref().map_or(1.0, |g| g.zoom());
+                        text.hud_left = 26.0 + 72.0 * scale * zoom * self.ui.stage_chrome_alpha;
                     }
                     if !playing && t < 0.01 {
-                        text.center = Some("[ Space ] で再生".into());
+                        text.center = Some(tr("[ Space ] で再生").into());
                     }
                 }
             }
@@ -1322,7 +1369,7 @@ impl App {
                     text.center = Some(match (&self.status, &self.pending_path) {
                         (Some(st), Some(p)) => format!("{}\n{st}", file_name(p)),
                         (Some(st), None) => st.clone(),
-                        _ => "L U C I D\n\n[Esc] で戻る  /  音声ファイル・フォルダをドロップ".into(),
+                        _ => tr("L U C I D\n\n[Esc] で戻る  /  音声ファイル・フォルダをドロップ").into(),
                     });
                 }
             }
@@ -1403,6 +1450,8 @@ impl App {
                     fx: self.fx_level,
                     motion: self.motion,
                     lyric_kinetic: self.lyric_kinetic,
+                    visual_cfg: &self.cfg.visual,
+                    scene: self.cfg.visual.scene_layer.then_some(self.visual.current_scene).flatten(),
                     wire_on: self.cfg.visual.wire_layer,
                     wire_intensity: self.cfg.visual.wire_intensity,
                     foreground: &self.cfg.visual.foreground,
@@ -1419,7 +1468,7 @@ impl App {
                     offline: self.offline,
                     recursive: self.recursive,
                     filter_lyrics: self.filter_lyrics,
-                    grid_layout: self.grid_layout,
+                    layout: self.layout,
                     default_view: self.default_view,
                     toast: self.ui.toast(),
                 };
@@ -1519,7 +1568,7 @@ fn hud(
         .map(|(_, c)| format!("{} (T:{:.0}%)", c.name(), c.tension * 100.0))
         .unwrap_or_else(|| "-".into());
     let bpm = if m.bpm > 0.0 { format!("{:.0} BPM ({}/4)", m.bpm, m.beats_per_bar.max(1)) } else { "NO TEMPO".into() };
-    let mod_info = if m.modulations.is_empty() { String::new() } else { format!(" · 転調 ×{}", m.modulations.len()) };
+    let mod_info = if m.modulations.is_empty() { String::new() } else { trf!(" · 転調 ×{}", m.modulations.len()) };
     let prog_info = if m.summary.progressions.is_empty() { String::new() } else { format!(" · {}", m.summary.progressions.join(" / ")) };
     let lyrics = match &s.score.lyrics {
         Some(l) if l.lines.is_empty() => format!("LYRICS {} (PLAIN)", l.origin),
@@ -1554,8 +1603,9 @@ fn hud(
         String::new()
     };
     let sum = &m.summary;
+    let hint = tr("[Esc] 戻る [Space] 再生 [←→] 5秒 [↑↓] 音量 [M] ミュート [[]/[]] 前後曲 [V] モード [T] テーマ [G] FX [H] HUD");
     format!(
-        "[LUCID // {} // {} // FX:{}]\n{title}{artist}\n{} {} / {}   VOL {:.0}%{}\nKEY {} · {bpm} · SEC {section} · CHORD {chord}{mod_info}{prog_info}\nTENS {}  VOCAL {}  PERC {}  NOISE {}   SYNC {:.0}%  HARM {:.0}%\nPEAK {}  FLUX {}  WIDTH {}\nMOOD V:{:+.2} A:{:.2}   {lyrics}{wire}{}\n\n[Esc] 戻る [Space] 再生 [←→] 5秒 [↑↓] 音量 [M] ミュート [[]/[]] 前後曲 [V] モード [T] テーマ [G] FX [H] HUD",
+        "[LUCID // {} // {} // FX:{}]\n{title}{artist}\n{} {} / {}   VOL {:.0}%{}\nKEY {} · {bpm} · SEC {section} · CHORD {chord}{mod_info}{prog_info}\nTENS {}  VOCAL {}  PERC {}  NOISE {}   SYNC {:.0}%  HARM {:.0}%\nPEAK {}  FLUX {}  WIDTH {}\nMOOD V:{:+.2} A:{:.2}   {lyrics}{wire}{}\n\n{hint}",
         mode.label(),
         theme.label(),
         fx.label(),
@@ -1623,7 +1673,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.renderer = Some(r);
             }
             Err(e) => {
-                rfd::MessageDialog::new().set_title("Lucid").set_description(format!("GPU を初期化できません: {e:#}")).show();
+                rfd::MessageDialog::new().set_title("Lucid").set_description(trf!("GPU を初期化できません: {}", format!("{:#}", e))).show();
                 el.exit();
                 return;
             }
@@ -1673,8 +1723,8 @@ impl ApplicationHandler<AppEvent> for App {
                     if let Some(p) = self.pending_path.take() {
                         self.set_analysis(&p, AnalysisState::Failed);
                     }
-                    self.status = Some(format!("読み込みに失敗しました: {e}"));
-                    self.ui.notify("曲を読み込めませんでした");
+                    self.status = Some(trf!("読み込みに失敗しました: {}", e));
+                    self.ui.notify(tr("曲を読み込めませんでした"));
                 }
             },
             AppEvent::Library(res) => self.on_scanned(res),
@@ -1720,7 +1770,9 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let typing = self.gui.as_ref().is_some_and(|g| g.wants_keyboard());
-                if !typing && !gui_consumed {
+                // Tab は egui がフォーカス移動に使ってしまうので、文字入力中でなければ先に画面切替に使う
+                let is_tab = matches!(event.logical_key, Key::Named(NamedKey::Tab));
+                if !typing && (!gui_consumed || is_tab) {
                     self.on_key(&event.logical_key);
                 }
             }
@@ -1768,6 +1820,7 @@ fn main() -> anyhow::Result<()> {
     let takes_value = ["--start", "--llm-model", "--llm-endpoint", "--llm-api-key", "--mode", "--theme", "--fx"];
 
     let cfg = config::load();
+    i18n::set_language(&cfg.general.language);
     lucid_core::lyrics::set_search(cfg.lyrics.search());
     let mut llm_override = cfg.llm.clone();
     if let Some(m) = value("--llm-model") {
@@ -1888,7 +1941,7 @@ fn main() -> anyhow::Result<()> {
         tracks,
         recent,
         filter_lyrics: cfg.library.filter_lyrics,
-        grid_layout: cfg.library.layout == "grid",
+        layout: ui::LibLayout::parse(&cfg.library.layout),
         recursive: cfg.library.recursive,
         scans_in_flight: 0,
         scan_error: None,

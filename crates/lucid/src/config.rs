@@ -8,7 +8,7 @@
 //!   "general": { "default_view": "home" },
 //!   "visual": { "mode": "cyberwire", "theme": "original", "fx": "normal", "show_hud": true, "show_lyrics": true, "ui_theme": "standard" },
 //!   "audio": { "volume": 0.85, "repeat": "all", "shuffle": false, "auto_next": true },
-//!   "library": { "filter_lyrics": false, "recursive": true, "layout": "list" },
+//!   "library": { "filter_lyrics": false, "recursive": true, "layout": "list" | "grid" | "albums" },
 //!   "analysis": { "offline": false }
 //! }
 //! ```
@@ -317,11 +317,36 @@ pub struct GeneralConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_track: Option<PathBuf>,
     pub last_position: f64,
+    /// 表示言語: "auto" (OS に合わせる) | "ja" | "en"
+    pub language: String,
+    /// 操作画面の文字の大きさ: "small" | "medium" | "large"
+    pub ui_size: String,
+    /// 文字の大きさをウィンドウの大きさに合わせる (既定オン。4K などで小さくなりすぎないように)
+    pub ui_follow_window: bool,
+}
+
+impl GeneralConfig {
+    /// 操作画面の拡大率。`logical` はウィンドウの大きさ (Windows の拡大率を除いた論理ピクセル)。
+    /// ウィンドウに合わせるときは 1280×760 を等倍とし、大きくなるほど控えめに (0.75 乗で) 拡大する。
+    pub fn ui_zoom(&self, logical: (f32, f32)) -> f32 {
+        let base = match self.ui_size.as_str() {
+            "small" => 0.88,
+            "large" => 1.2,
+            _ => 1.0,
+        };
+        let follow = if self.ui_follow_window {
+            let k = (logical.0 / 1280.0).min(logical.1 / 760.0).max(0.01);
+            k.powf(0.75).clamp(0.85, 2.5)
+        } else {
+            1.0
+        };
+        (base * follow).clamp(0.6, 3.0)
+    }
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
-        Self { default_view: "home".into(), window_mode: "remember".into(), window_size: None, resume_last: false, last_track: None, last_position: 0.0 }
+        Self { default_view: "home".into(), window_mode: "remember".into(), window_size: None, resume_last: false, last_track: None, last_position: 0.0, language: "auto".into(), ui_size: "medium".into(), ui_follow_window: true }
     }
 }
 
@@ -600,6 +625,20 @@ fn default_true() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_zoom_follows_window_and_size() {
+        let mut g = GeneralConfig::default();
+        assert!((g.ui_zoom((1280.0, 760.0)) - 1.0).abs() < 1e-3);
+        // 4K を 100% で使うと大きくなる
+        let z4k = g.ui_zoom((3840.0, 2160.0));
+        assert!(z4k > 2.0 && z4k <= 2.5, "{z4k}");
+        g.ui_size = "large".into();
+        assert!(g.ui_zoom((1280.0, 760.0)) > 1.1);
+        g.ui_follow_window = false;
+        g.ui_size = "medium".into();
+        assert_eq!(g.ui_zoom((3840.0, 2160.0)), 1.0);
+    }
 
     #[test]
     fn defaults_show_all_tracks_and_preserve_volume() {
