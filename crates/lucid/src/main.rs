@@ -959,6 +959,16 @@ impl App {
                 self.apply_scene_settings();
                 self.ui.notify(if self.cfg.visual.scene_layer { tr("情景: オン") } else { tr("情景: オフ") });
             }
+            UiAction::ToggleScanLyrics => {
+                self.cfg.visual.scan_lyrics = !self.cfg.visual.scan_lyrics;
+                self.ui.notify(if self.cfg.visual.scan_lyrics { tr("スキャン都市の歌詞: オン") } else { tr("スキャン都市の歌詞: オフ") });
+                self.save_visual_prefs();
+            }
+            UiAction::ToggleScanRoute => {
+                self.cfg.visual.scan_route = !self.cfg.visual.scan_route;
+                self.ui.notify(if self.cfg.visual.scan_route { tr("スキャン都市の飛行ルート: オン") } else { tr("スキャン都市の飛行ルート: オフ") });
+                self.save_visual_prefs();
+            }
             UiAction::ToggleNextLyric => {
                 self.cfg.visual.show_next_lyric = !self.cfg.visual.show_next_lyric;
                 self.ui.notify(if self.cfg.visual.show_next_lyric { tr("次の歌詞: 表示") } else { tr("次の歌詞: 非表示") });
@@ -1381,6 +1391,8 @@ impl App {
                     spectrum = *s.spectrum.update(pcm, ch, frame_pos, if playing { dt } else { dt * 0.3 });
                 }
                 song_t = t;
+                self.visual.scan_lyrics = self.cfg.visual.scan_lyrics;
+                self.visual.scan_route = self.cfg.visual.scan_route;
                 self.visual.update(Some(&s.score), t, dt, size, playing, &spectrum);
 
                 if in_stage {

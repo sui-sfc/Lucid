@@ -12,7 +12,7 @@ use lucid_core::semantics::{self, ForegroundStyle, RingStyle, SceneEnv, SceneId}
 use lucid_core::spectrum::BANDS;
 use std::sync::Arc;
 
-use crate::city::{CityFrame, CityGeometry, CityPalette, CityPlan, CityProfile};
+use crate::city::{CityFrame, CityGeometry, CityPalette, CityPlan, CityProfile, LyricWall};
 
 /// 描画モード (V キーで切替)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -486,6 +486,21 @@ pub struct VisualState {
     pub city: Option<CityFrame>,
     /// アルバムアートを投影できるか (描画側に画像があるとき main が立てる)
     pub city_art: bool,
+    /// スキャン都市: 歌詞を壁に刻むか (設定)
+    pub scan_lyrics: bool,
+    /// スキャン都市: 一曲で街を横断する飛行ルートを使うか (設定)
+    pub scan_route: bool,
+    /// スキャン都市: 壁に刻む歌詞 (描画側は key が変わったら点を作り直す)
+    pub city_lyric: Option<CityLyric>,
+}
+
+/// スキャン都市の壁に刻む歌詞の行。
+#[derive(Clone, Debug)]
+pub struct CityLyric {
+    /// 行とカットの組から作る識別子
+    pub key: u64,
+    pub text: String,
+    pub wall: LyricWall,
 }
 
 impl VisualState {
@@ -528,6 +543,9 @@ impl VisualState {
             city_plan: None,
             city: None,
             city_art: false,
+            scan_lyrics: true,
+            scan_route: true,
+            city_lyric: None,
         }
     }
 
@@ -630,8 +648,8 @@ impl VisualState {
             self.city_plan = None;
         }
         let Some(geo) = self.city_geo.clone() else { return };
-        if self.city_plan.as_ref().is_none_or(|p| p.seed != seed) {
-            self.city_plan = Some(CityPlan::new(score, &geo));
+        if self.city_plan.as_ref().is_none_or(|p| p.seed != seed || p.route_on != self.scan_route) {
+            self.city_plan = Some(CityPlan::new(score, &geo, self.scan_route));
         }
         let Some(plan) = &self.city_plan else { return };
         let scan = SceneId::ScanCity.shader_id();
@@ -655,7 +673,41 @@ impl VisualState {
             let v = sp.iter().skip(b * per).take(per).fold(0.0f32, |a, &x| a.max(x));
             f.uniform.spec[b / 4][b % 4] = v;
         }
+        // 夜明け: 線を少し暖かい色に
+        let dawn = f.uniform.route[3];
+        if dawn > 0.0 {
+            let warm = [1.0, 0.62, 0.48];
+            for (c, w) in f.uniform.col_line.iter_mut().zip(warm) {
+                *c += (w - *c) * 0.45 * dawn;
+            }
+        }
+        self.update_city_lyric(score, t, size, &geo, &mut f);
         self.city = Some(f);
+    }
+
+    /// 今の歌詞の行を、カメラから見えている壁に刻む (行かカットが変わったら壁を選び直す)。
+    fn update_city_lyric(&mut self, score: &VisualScore, t: f64, size: (f32, f32), geo: &CityGeometry, f: &mut CityFrame) {
+        let line = score.lyrics.as_ref().filter(|_| self.scan_lyrics).and_then(|l| {
+            let i = l.lines.partition_point(|x| x.start <= t).checked_sub(1)?;
+            let ln = &l.lines[i];
+            let end = l.lines.get(i + 1).map_or(ln.end, |n| n.start.min(ln.end.max(ln.start + 0.5)));
+            (t < end && !ln.text.trim().is_empty()).then_some((i, ln.start, end, ln.text.trim().to_string()))
+        });
+        let Some((i, start, end, text)) = line else {
+            self.city_lyric = None;
+            return;
+        };
+        let key = (i as u64) << 32 ^ f.shot_start.to_bits().rotate_left(7);
+        if self.city_lyric.as_ref().is_none_or(|c| c.key != key) {
+            self.city_lyric = crate::city::lyric_wall(geo, f, size).map(|wall| CityLyric { key, text, wall });
+        }
+        if self.city_lyric.is_none() {
+            return;
+        }
+        // 左から現れ (行の頭の 4 割か 1.2 秒)、行の終わりに消える
+        let reveal = ((t - start) / ((end - start) * 0.4).clamp(0.2, 1.2)).clamp(0.0, 1.0) as f32;
+        let alpha = (((t - start) / 0.15).min((end - t) / 0.35)).clamp(0.0, 1.0) as f32;
+        f.uniform.lyric = [reveal, alpha, 0.0, 0.0];
     }
 
     /// 年輪・波紋・墨流しに渡す、音量の履歴と直近の強拍 (Visual Score から引くのでシークしても崩れない)。

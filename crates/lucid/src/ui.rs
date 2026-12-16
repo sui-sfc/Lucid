@@ -144,6 +144,8 @@ pub enum UiAction {
     /// 情景レイヤー (Scene Layer) のオン・オフ
     ToggleSceneLayer,
     ToggleScanHud,
+    ToggleScanLyrics,
+    ToggleScanRoute,
     ToggleNextLyric,
     /// 既定の情景 ("auto" または Scene ID)
     SetDefaultScene(String),

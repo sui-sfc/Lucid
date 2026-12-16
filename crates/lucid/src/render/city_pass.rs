@@ -25,6 +25,10 @@ pub struct CityPass {
     tile_buf: wgpu::Buffer,
     tile_bg: wgpu::BindGroup,
     geo: Option<(Arc<CityGeometry>, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)>,
+    /// 夜明けの空 (画面全体)
+    sky_pipeline: wgpu::RenderPipeline,
+    /// 壁の歌詞の点 (識別子, バッファ, 点の数)
+    lyric: Option<(u64, wgpu::Buffer, u32)>,
 }
 
 impl CityPass {
@@ -83,7 +87,8 @@ impl CityPass {
         });
         let tile_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("city_tiles"),
-            size: TILE_STRIDE * (TILES * TILES) as u64,
+            // 区画の数 + 歌詞の点用のずれなし 1 つ
+            size: TILE_STRIDE * (TILES * TILES + 1) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -156,8 +161,44 @@ impl CityPass {
         let face_pipeline = mk("city_face", "vs_face", "fs_face", &[Some(face_layout)], darken, true);
         let line_pipeline = mk("city_line", "vs_line", "fs_line", &[Some(seg_layout)], additive, false);
         let point_pipeline = mk("city_point", "vs_point", "fs_point", &[Some(point_layout)], additive, false);
+        let sky_pipeline = mk("city_sky", "vs_sky", "fs_sky", &[], additive, false);
         let depth_view = depth_texture(device, w, h);
-        Self { face_pipeline, line_pipeline, point_pipeline, uniform_buf, bgl, bind_group, sampler, art_view, depth_view, tile_buf, tile_bg, geo: None }
+        Self {
+            face_pipeline,
+            line_pipeline,
+            point_pipeline,
+            uniform_buf,
+            bgl,
+            bind_group,
+            sampler,
+            art_view,
+            depth_view,
+            tile_buf,
+            tile_bg,
+            geo: None,
+            sky_pipeline,
+            lyric: None,
+        }
+    }
+
+    /// 壁の歌詞の識別子 (同じなら点を作り直さなくてよい)
+    pub fn lyric_key(&self) -> Option<u64> {
+        self.lyric.as_ref().map(|l| l.0)
+    }
+
+    /// 壁の歌詞の点を載せる (None で消す)。
+    pub fn set_lyric(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lyric: Option<(u64, &[CityPoint])>) {
+        self.lyric = lyric.filter(|(_, p)| !p.is_empty()).map(|(key, pts)| {
+            let bytes: &[u8] = bytemuck::cast_slice(pts);
+            let b = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("city_lyric"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&b, 0, bytes);
+            (key, b, pts.len() as u32)
+        });
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {
@@ -207,11 +248,12 @@ impl CityPass {
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(u));
         // カメラのいる区画を中心に、近い順に敷く
         let span = 2.0 * crate::city::WORLD;
-        let (cx, cz) = ((u.cam[0] / span).round() as i32, (u.cam[2] / span).round() as i32);
+        let (cx, cz) = ((u.focus[0] / span).round() as i32, (u.focus[2] / span).round() as i32);
         let r = TILES / 2;
         let mut tiles: Vec<(i32, i32)> = (-r..=r).flat_map(|dx| (-r..=r).map(move |dz| (dx, dz))).collect();
         tiles.sort_by_key(|&(dx, dz)| dx * dx + dz * dz);
-        let mut bytes = vec![0u8; (TILE_STRIDE as usize) * tiles.len()];
+        // 最後の 1 つはずれなし (歌詞の点はワールド座標のまま置く)
+        let mut bytes = vec![0u8; (TILE_STRIDE as usize) * (tiles.len() + 1)];
         for (i, &(dx, dz)) in tiles.iter().enumerate() {
             let v = [(cx + dx) as f32 * span, (cz + dz) as f32 * span, 0.0f32, 0.0];
             let o = i * TILE_STRIDE as usize;
@@ -240,6 +282,12 @@ impl CityPass {
         });
         pass.set_bind_group(0, &self.bind_group, &[]);
         let offset = |i: usize| (i as u64 * TILE_STRIDE) as u32;
+        // 夜明けの空 (夜明けのときだけ)
+        if u.route[3] > 0.001 {
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(1, &self.tile_bg, &[offset(tiles.len())]);
+            pass.draw(0..3, 0..1);
+        }
         // 面を先に全部描いて深度を埋め、線と点はその後 (手前のビルが奥を隠す)
         pass.set_pipeline(&self.face_pipeline);
         pass.set_vertex_buffer(0, faces.slice(..));
@@ -261,6 +309,13 @@ impl CityPass {
             }
             pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
             pass.draw(0..6, 0..g.points.len() as u32);
+        }
+        if let Some((_, buf, n)) = &self.lyric
+            && u.lyric[1] > 0.001
+        {
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.set_bind_group(1, &self.tile_bg, &[offset(tiles.len())]);
+            pass.draw(0..6, 0..*n);
         }
     }
 }

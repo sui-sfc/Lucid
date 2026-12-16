@@ -82,6 +82,16 @@ pub struct CityUniform {
     pub scan2b: [f32; 4],
     /// スペアナの帯域ごとの強さ (SPEC_BANDS 個)
     pub spec: [[f32; 4]; SPEC_BANDS / 4],
+    /// 壁の歌詞: 現れた量 (左から 0..1), 濃さ, 予備, 予備
+    pub lyric: [f32; 4],
+    /// 停電: 暗さ (0..1), 点灯の前線 (カメラからの距離。これより遠い所から明かりが戻る), 予備, 予備
+    pub power: [f32; 4],
+    /// 飛行ルート: 向き x, z, 郊外の始まり, 夜明け (0..1)
+    pub route: [f32; 4],
+    /// 画面からワールドへの逆行列 (夜明けの空を描くため)
+    pub inv_view_proj: [[f32; 4]; 4],
+    /// 区画を敷く中心 (x, z)。望遠・ドリーズームで遠くを見るときは見ている方へずらす (奥のビルが途切れないように)
+    pub focus: [f32; 4],
 }
 
 /// 走査の前線の形 (セクションごとに変える)。
@@ -345,6 +355,10 @@ pub struct CityGeometry {
     hmap: Vec<f32>,
     /// いちばん高い建物の屋上
     pub max_height: f32,
+    /// 地面に建つ建物の箱 (x0, x1, z0, z1, 屋上の高さ)。歌詞を刻む壁を選ぶのに使う
+    pub walls: Vec<[f32; 5]>,
+    /// 屋上の高さ (ならさない。0.5 単位のマス)。歌詞を街に投影するときに使う
+    roofs: Vec<f32>,
 }
 
 const HMAP: usize = (2.0 * WORLD) as usize;
@@ -365,6 +379,39 @@ impl CityGeometry {
         let a = at(i, j) + (at(i + 1, j) - at(i, j)) * tx;
         let b = at(i, j + 1) + (at(i + 1, j + 1) - at(i, j + 1)) * tx;
         a + (b - a) * tz
+    }
+}
+
+const ROOF_RES: usize = 2 * HMAP;
+
+/// 屋上の高さの地図 (ならさない)
+fn build_roofs(boxes: &[[f32; 5]]) -> Vec<f32> {
+    let n = ROOF_RES as i64;
+    let k = ROOF_RES as f32 / (2.0 * WORLD);
+    let mut m = vec![0.0f32; ROOF_RES * ROOF_RES];
+    for b in boxes {
+        let (i0, i1) = (((b[0] + WORLD) * k).ceil() as i64, ((b[1] + WORLD) * k).floor() as i64);
+        let (j0, j1) = (((b[2] + WORLD) * k).ceil() as i64, ((b[3] + WORLD) * k).floor() as i64);
+        for i in i0..=i1 {
+            for j in j0..=j1 {
+                let idx = (i.rem_euclid(n) * n + j.rem_euclid(n)) as usize;
+                m[idx] = m[idx].max(b[4]);
+            }
+        }
+    }
+    m
+}
+
+impl CityGeometry {
+    /// (x, z) の真下の屋上 (建物が無ければ地面 0)
+    pub fn roof_at(&self, x: f32, z: f32) -> f32 {
+        if self.roofs.is_empty() {
+            return 0.0;
+        }
+        let n = ROOF_RES as i64;
+        let k = ROOF_RES as f32 / (2.0 * WORLD);
+        let (i, j) = (((x + WORLD) * k).round() as i64, ((z + WORLD) * k).round() as i64);
+        self.roofs[(i.rem_euclid(n) * n + j.rem_euclid(n)) as usize]
     }
 }
 
@@ -773,7 +820,9 @@ impl CityGeometry {
         let boxes: Vec<[f32; 5]> = blds.iter().map(|b| [b.x0, b.x1, b.z0, b.z1, b.y1]).collect();
         let hmap = build_hmap(&boxes);
         let max_height = tops.last().copied().unwrap_or(10.0);
-        Self { seed, profile: prof.clone(), segs, points, faces, streets, landmarks, hmap, max_height }
+        let walls: Vec<[f32; 5]> = blds.iter().filter(|b| b.y0 == 0.0).map(|b| [b.x0, b.x1, b.z0, b.z1, b.y1]).collect();
+        let roofs = build_roofs(&boxes);
+        Self { seed, profile: prof.clone(), segs, points, faces, streets, landmarks, hmap, max_height, walls, roofs }
     }
 }
 
@@ -810,6 +859,8 @@ pub enum ShotKind {
     Fisheye,
     /// 仰ぎ見: 高層ビルの谷間の地面から、ほぼ真上を見上げてゆっくり回る
     LookUp,
+    /// 旅立ち: 飛行ルートの最後。街の端から夜明けの郊外へ低く抜けていく
+    Departure,
 }
 
 impl ShotKind {
@@ -829,6 +880,7 @@ impl ShotKind {
             ShotKind::Tracking => "TRACKING / PROFILE",
             ShotKind::Fisheye => "WIDE / FISHEYE",
             ShotKind::LookUp => "GROUND / LOOK UP",
+            ShotKind::Departure => "ROUTE / DAYBREAK",
         }
     }
 }
@@ -879,11 +931,21 @@ struct Scan {
     palette: CityPalette,
     /// 光の壁が進む向き (rad)
     heading: f32,
+    /// 飛行ルートで街を進んだ量 (区画の繰り返しの倍数)。起点の目印に足す
+    shift: [f32; 2],
+    /// 停電: 街の明かりが落ちる静かな区間
+    blackout: bool,
 }
 
 /// 1 曲ぶんの演出の計画 (Visual Score と街から決まる)。
 pub struct CityPlan {
     pub seed: u32,
+    /// 飛行ルートを使うか (設定)。変わったら計画を作り直す
+    pub route_on: bool,
+    /// 飛行ルート: 進む向き (x, z) と、郊外が始まる位置 (向きに沿った距離)。ルートなしなら None
+    route: Option<([f32; 2], f32)>,
+    /// 夜明けの郊外へ抜ける最後のショットの開始時刻
+    depart: f64,
     shots: Vec<Shot>,
     scans: Vec<Scan>,
     downbeats: Vec<(f64, f32)>,
@@ -908,6 +970,12 @@ pub struct CityFrame {
     pub palette: CityPalette,
     /// 縦の画角 (rad)
     pub fov: f32,
+    /// 今のショットの開始時刻 (カットが変わったかを見る)
+    pub shot_start: f64,
+    /// カメラの向き (単位ベクトル)
+    pub cam_fwd: [f32; 3],
+    /// 画面の上に当たる向き
+    pub cam_up: [f32; 3],
 }
 
 fn shot_bars(kind: SectionKind, energy: f32) -> f64 {
@@ -1013,9 +1081,133 @@ fn mat_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     c
 }
 
+/// 4×4 行列の逆行列 (列優先)。逆が無ければ単位行列
+fn mat_inv(m: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let a: Vec<f64> = (0..16).map(|i| m[i / 4][i % 4] as f64).collect();
+    let mut inv = [0.0f64; 16];
+    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+    inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+    inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+    inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+    inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+    inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+    inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+    inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+    inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+    inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+    inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+    inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+    let det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    if det.abs() < 1e-12 {
+        return [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    }
+    let mut out = [[0.0f32; 4]; 4];
+    for i in 0..16 {
+        out[i / 4][i % 4] = (inv[i] / det) as f32;
+    }
+    out
+}
+
+/// 歌詞を刻む壁 (面の左下, 右向き, 上向き, 使える幅, 高さ)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LyricWall {
+    pub origin: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub width: f32,
+    pub height: f32,
+    /// 街に上から投影する (点の高さは真下の屋上か地面にそろえる)
+    pub drape: bool,
+}
+
+/// カメラから見えていて、こちらを向いた大きめの壁を選ぶ (歌詞を刻む場所)。
+pub fn lyric_wall(geo: &CityGeometry, f: &CityFrame, size: (f32, f32)) -> Option<LyricWall> {
+    let (w, h) = (size.0.max(1.0), size.1.max(1.0));
+    let cam = f.cam_pos;
+    let fwd = f.cam_fwd;
+    // 見下ろしているとき: 画面の中ほどの街に、上から光の文字を投影する (ビルの屋上と通りにまたがって刻まれる)
+    if fwd[1] < -0.3 {
+        let k = -cam[1] / fwd[1];
+        let hit = add(cam, scale(fwd, k * 0.92));
+        // 文字の右 = 画面の右、文字の上 = 画面の上を、地面に落とした向き
+        let side = norm(cross(fwd, f.cam_up));
+        let su = cross(side, fwd);
+        let side = norm([side[0], 0.0, side[2]]);
+        let upd = norm([su[0], 0.0, su[2]]);
+        let width = (0.6 * 2.0 * k * (f.fov * 0.5).tan() * (w / h)).clamp(12.0, 160.0);
+        let height = width * 0.5;
+        let origin = [hit[0] - side[0] * width * 0.5 - upd[0] * height * 0.5, 0.0, hit[2] - side[2] * width * 0.5 - upd[2] * height * 0.5];
+        return Some(LyricWall { origin, right: side, up: upd, width, height, drape: true });
+    }
+    let span = 2.0 * WORLD;
+    let vp = &f.uniform.view_proj;
+    let mut best: Option<(f32, LyricWall)> = None;
+    for b in &geo.walls {
+        let (cx, cz) = ((b[0] + b[1]) * 0.5, (b[2] + b[3]) * 0.5);
+        // カメラに近い区画の複製を使う
+        let (ox, oz) = (((cam[0] - cx) / span).round() * span, ((cam[2] - cz) / span).round() * span);
+        let top = b[4];
+        if top < 3.0 {
+            continue;
+        }
+        let faces = [
+            ([b[0], b[2]], [b[1], b[2]], [0.0, -1.0]),
+            ([b[1], b[2]], [b[1], b[3]], [1.0, 0.0]),
+            ([b[1], b[3]], [b[0], b[3]], [0.0, 1.0]),
+            ([b[0], b[3]], [b[0], b[2]], [-1.0, 0.0]),
+        ];
+        for (a, c, n) in faces {
+            let fw = ((c[0] - a[0]).powi(2) + (c[1] - a[1]).powi(2)).sqrt();
+            if fw < 3.0 {
+                continue;
+            }
+            let mid = [(a[0] + c[0]) * 0.5 + ox, top * 0.45, (a[1] + c[1]) * 0.5 + oz];
+            let v = sub(cam, mid);
+            let dist = len(v);
+            if !(8.0..=85.0).contains(&dist) {
+                continue;
+            }
+            let facing = (n[0] * v[0] + n[1] * v[2]) / dist;
+            if facing < 0.45 {
+                continue;
+            }
+            let Some(p) = project(vp, mid, w, h) else { continue };
+            if p[0] < w * 0.15 || p[0] > w * 0.85 || p[1] < h * 0.12 || p[1] > h * 0.8 {
+                continue;
+            }
+            // 画面に大きく映る壁ほど読みやすい (面の両端を画面に映した幅で比べる。画面の 2 割に満たない壁は使わない)
+            let pa = project(vp, [a[0] + ox, top * 0.45, a[1] + oz], w, h);
+            let pc = project(vp, [c[0] + ox, top * 0.45, c[1] + oz], w, h);
+            let (Some(pa), Some(pc)) = (pa, pc) else { continue };
+            let px_w = (pa[0] - pc[0]).abs();
+            if px_w < w * 0.2 {
+                continue;
+            }
+            let score = px_w * facing;
+            if best.as_ref().is_some_and(|(s, _)| *s >= score) {
+                continue;
+            }
+            let nn = [n[0], 0.0, n[1]];
+            let up = [0.0, 1.0, 0.0];
+            let right = cross(scale(nn, -1.0), up);
+            // 右向きに読めるよう、面の端のうち右向きの反対側を左端にする
+            let (l, r) = if dot(sub([c[0], 0.0, c[1]], [a[0], 0.0, a[1]]), right) > 0.0 { (a, c) } else { (c, a) };
+            let _ = r;
+            let height = (top * 0.45).min(fw * 0.45).max(1.0);
+            let y0 = (top * 0.5 - height * 0.5).clamp(0.5, (top - height - 0.3).max(0.5));
+            let origin = add([l[0] + ox, y0, l[1] + oz], add(scale(right, fw * 0.06), scale(nn, 0.06)));
+            best = Some((score, LyricWall { origin, right, up, width: fw * 0.88, height, drape: false }));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 /// ワールド座標を画面 (px) へ。カメラの後ろなら None
-#[cfg(test)]
-fn project(m: &[[f32; 4]; 4], p: [f32; 3], w: f32, h: f32) -> Option<[f32; 2]> {
+pub fn project(m: &[[f32; 4]; 4], p: [f32; 3], w: f32, h: f32) -> Option<[f32; 2]> {
     let v = [p[0], p[1], p[2], 1.0];
     let c: Vec<f32> = (0..4).map(|i| (0..4).map(|k| m[k][i] * v[k]).sum()).collect();
     if c[3] < 0.1 {
@@ -1049,7 +1241,7 @@ fn smooth(x: f32) -> f32 {
 }
 
 impl CityPlan {
-    pub fn new(score: &VisualScore, geo: &CityGeometry) -> Self {
+    pub fn new(score: &VisualScore, geo: &CityGeometry, route_on: bool) -> Self {
         let m = &score.music;
         let dur = m.duration.max(1.0);
         let bpb = m.beats_per_bar.max(1);
@@ -1067,6 +1259,18 @@ impl CityPlan {
         }
         let n_lm = geo.landmarks.len();
         let mut scans: Vec<Scan> = Vec::new();
+        // 飛行ルート: 種で決めた向きへ、一曲かけて区画 3 つぶん進む。区間ごとの起点は同じ目印の、先の区画の複製
+        let span = 2.0 * WORLD;
+        let ang = hash01(seed ^ 0x0A7E, 1) * std::f32::consts::TAU;
+        let dir = [ang.cos(), ang.sin()];
+        let route_len = 3.0 * span;
+        let shift_at = |q: f32| -> [f32; 2] {
+            if !route_on {
+                return [0.0, 0.0];
+            }
+            [(dir[0] * route_len * q / span).round() * span, (dir[1] * route_len * q / span).round() * span]
+        };
+        let n_sec = sections.len();
         for (i, (start, end, kind, label, energy)) in sections.iter().enumerate() {
             let li = if kind.is_peak() { (hash_u32(seed ^ i as u32) as usize) % n_lm.min(3) } else { (i * 5 + (seed as usize % 7)) % n_lm };
             let lm = geo.landmarks[li];
@@ -1089,11 +1293,17 @@ impl CityPlan {
                 render = RenderStyle::Spectrum;
             }
             let heading = hash01(seed ^ 0x4EAD, i as u32) * std::f32::consts::TAU;
+            let shift = shift_at(if i + 1 == n_sec { 1.0 } else { (*start / dur) as f32 });
+            // 停電: 間奏・ブレイク、または山場の直前の静かな区間 (最初と最後の区間は除く)
+            let next_peak = sections.get(i + 1).is_some_and(|n| n.2.is_peak());
+            let blackout = i > 0 && i + 1 < n_sec && (*kind == SectionKind::Break || (*energy < 0.4 && next_peak)) && end - start > bar_len * 2.0;
             scans.push(Scan {
                 start: *start,
                 end: *end,
                 sweep,
-                origin: lm.pos,
+                origin: [lm.pos[0] + shift[0], lm.pos[1], lm.pos[2] + shift[1]],
+                shift,
+                blackout,
                 kind: *kind,
                 label: label.clone(),
                 energy: *energy,
@@ -1149,14 +1359,39 @@ impl CityPlan {
                     next = end;
                 }
                 let h = hash01(seed ^ (si as u32).wrapping_mul(977), k);
-                let kind = pick_shot(sc.kind, h, prev);
+                #[allow(unused_mut)]
+                let mut kind = pick_shot(sc.kind, h, prev);
+                // プレビュー用: 撮り方を固定して確かめる
+                #[cfg(test)]
+                if si > 0 && std::env::var("LUCID_SCAN_SHOT").is_ok_and(|v| v == "dolly") {
+                    kind = ShotKind::DollyZoom;
+                }
                 shots.push(Shot { start: t, end: next, kind, seed: hash_u32(seed ^ (si as u32) << 8 ^ k), scan: si, pivot: t, lift: 0.0 });
                 prev = [Some(kind), prev[0]];
                 t = next;
                 k += 1;
             }
         }
-        let mut plan = Self { seed, shots, scans, downbeats, bar_len, beats_per_bar: bpb, beat_times };
+        // 飛行ルートの最後: 曲の終わりの少し前から、夜明けの郊外へ向かって一本のショットで抜ける
+        let mut depart = f64::INFINITY;
+        let mut route = None;
+        if route_on && let Some(last) = scans.last() {
+            let li = scans.len() - 1;
+            // 曲の最後の 1 割強 (区間の切れ目とは関係なく、小節頭から)
+            let ds = snap(dur * 0.86).max(bar_len * 4.0);
+            if dur - ds > 4.0 {
+                shots.retain(|s| s.start < ds - 0.05);
+                if let Some(l) = shots.last_mut() {
+                    l.end = ds;
+                }
+                shots.push(Shot { start: ds, end: dur + 1.0, kind: ShotKind::Departure, seed: hash_u32(seed ^ 0xDA77), scan: li, pivot: ds, lift: 0.0 });
+                depart = ds;
+            }
+            // 郊外は最後の起点の少し先から (それより先は建物が低くなる)
+            let s0 = last.origin[0] * dir[0] + last.origin[2] * dir[1] + 10.0;
+            route = Some((dir, s0));
+        }
+        let mut plan = Self { seed, route_on, route, depart, shots, scans, downbeats, bar_len, beats_per_bar: bpb, beat_times };
         // ショットの通り道でいちばん高い建物より上を飛ぶよう、ショットごとに持ち上げる量を決める
         // (動きの大きさの設定で経路の長さが変わるので、最小と最大の両方で調べる)
         let lifts: Vec<f32> = plan
@@ -1175,7 +1410,7 @@ impl CityPlan {
                             (0..=30).all(|k| {
                                 let tt = sh.start + (sh.end - sh.start) * k as f64 / 30.0;
                                 let (eye, ..) = plan.camera_raw(geo, &s2, tt, motion);
-                                geo.height_at(eye[0], eye[2]) < eye[1] - 1.0
+                                plan.ground(geo, eye[0], eye[2]) < eye[1] - 1.0
                             })
                         });
                         if clear {
@@ -1191,7 +1426,7 @@ impl CityPlan {
                         let (eye, look, ..) = plan.camera_raw(geo, sh, tt, motion);
                         // 真下の屋上より 5 (≒50m) 上、見ている方向の手前 (4〜16 先) の屋上より 3.5 上を飛ぶ
                         // (屋上すれすれだと黒い屋上の面が画面をふさぐ)
-                        need = need.max(geo.height_at(eye[0], eye[2]) + 5.0 - eye[1]);
+                        need = need.max(plan.ground(geo, eye[0], eye[2]) + 5.0 - eye[1]);
                         let f = sub(look, eye);
                         let fh = norm([f[0], 0.0, f[2]]);
                         let down = f[1] / len(f).max(1e-3);
@@ -1199,7 +1434,7 @@ impl CityPlan {
                             let p = add(eye, scale(fh, d));
                             // 見下ろす角度のぶん、前の点ではカメラより低い所を見ている
                             let ray_y = eye[1] + down * d;
-                            need = need.max(geo.height_at(p[0], p[2]) + 3.5 - ray_y.min(eye[1]));
+                            need = need.max(plan.ground(geo, p[0], p[2]) + 3.5 - ray_y.min(eye[1]));
                         }
                     }
                 }
@@ -1281,8 +1516,44 @@ impl CityPlan {
         let k = 2.0 + 1.5 * sc.energy.clamp(0.0, 1.0);
         let radius = if p >= 1.0 { 1e4 } else { r * (1.0 - (1.0 - p).powf(k)) };
         let lms = &geo.landmarks;
-        let origin = lms[(hash_u32(self.seed ^ n as u32) as usize) % lms.len().min(5)].pos;
+        let lp = lms[(hash_u32(self.seed ^ n as u32) as usize) % lms.len().min(5)].pos;
+        let origin = [lp[0] + sc.shift[0], lp[1], lp[2] + sc.shift[1]];
         Some(Front { origin, radius, heading: sc.heading + n as f32 * 2.4, prev: None })
+    }
+
+    /// 停電の暗さと、明かりが戻る前線 (カメラからの距離)。
+    /// 停電の区間に入ると一斉に (少しちらついて) 消え、次の区間の頭で遠くの端から 2 拍で一気に点く
+    fn power_at(&self, si: usize, t: f64) -> [f32; 4] {
+        let sc = &self.scans[si];
+        if sc.blackout {
+            let a = (t - sc.start) as f32;
+            let mut dark = smooth(a / 0.3);
+            if a < 0.6 && hash01(self.seed, (t * 24.0) as u32) < 0.35 {
+                dark *= 0.3;
+            }
+            return [dark, 1e4, 0.0, 0.0];
+        }
+        if si > 0 && self.scans[si - 1].blackout {
+            let beat = self.bar_len / self.beats_per_bar.max(1) as f64;
+            let p = ((t - sc.start) / (beat * 2.0).max(0.2)) as f32;
+            if p < 1.0 {
+                return [1.0, 260.0 * (1.0 - p).powf(1.6), 0.0, 0.0];
+            }
+        }
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    /// 郊外で建物が低くなる倍率 (1 = そのまま)
+    fn suburb_scale(&self, x: f32, z: f32) -> f32 {
+        match self.route {
+            Some((d, s0)) => 1.0 - 0.85 * smooth((x * d[0] + z * d[1] - (s0 - 60.0)) / 100.0),
+            None => 1.0,
+        }
+    }
+
+    /// (x, z) の建物の高さ (郊外で低くなるぶんも入れる)
+    fn ground(&self, geo: &CityGeometry, x: f32, z: f32) -> f32 {
+        geo.height_at(x, z) * self.suburb_scale(x, z)
     }
 
     fn scan_at(&self, t: f64) -> usize {
@@ -1298,7 +1569,7 @@ impl CityPlan {
                 look[1] += shot.lift;
             }
             // 念のため、その場の建物より上に (高さ地図はなめらかなので急に跳ねない)
-            let floor = geo.height_at(eye[0], eye[2]) + 3.0;
+            let floor = self.ground(geo, eye[0], eye[2]) + 3.0;
             if eye[1] < floor {
                 look[1] += floor - eye[1];
                 eye[1] = floor;
@@ -1314,10 +1585,12 @@ impl CityPlan {
         let u = (ts / dur).clamp(0.0, 1.0);
         let r = |k: u32| hash01(shot.seed, k);
         let mv = 0.35 + 0.9 * motion;
-        let target = sc.origin;
+        // 飛行ルートで先の区画にいるときは、元の区画で組み立ててからずらす (通りの線は元の区画にしかない)
+        let o = [sc.shift[0], 0.0, sc.shift[1]];
+        let target = sub(sc.origin, o);
         let a0 = r(1) * std::f32::consts::TAU;
         let up = [0.0, 1.0, 0.0];
-        match shot.kind {
+        let (eye, look, up_v, fov) = match shot.kind {
             ShotKind::Establish => {
                 let a = a0 + ts * 0.02 * mv;
                 let dist = 95.0 - 18.0 * u * mv;
@@ -1435,6 +1708,16 @@ impl CityPlan {
                 let roll = (r(7) - 0.5) * 0.35;
                 (eye, look, norm(add(up, scale(side, roll))), 1.25)
             }
+            ShotKind::Departure => {
+                // 街の端から飛行ルートの向きへ。だんだん低く、地平線の夜明けを見ながら
+                let d = self.route.map_or([a0.cos(), a0.sin()], |r| r.0);
+                let dir = [d[0], 0.0, d[1]];
+                let speed = 7.0 * (0.6 + 0.6 * motion);
+                let alt = 22.0 - 12.0 * smooth(ts / 20.0);
+                let eye = add(add(sub(target, scale(dir, 25.0)), scale(dir, speed * ts)), [0.0, alt - target[1], 0.0]);
+                let look = add(add(eye, scale(dir, 60.0)), [0.0, -alt * 0.5, 0.0]);
+                (eye, look, up, 1.0)
+            }
             ShotKind::LookUp => {
                 // 高い建物の足元の通りに立ち、ほぼ真上を見上げる。画面の上下の向きがゆっくり回る
                 let (center, dir, width) = street_near(geo, target, shot.seed, r(6) < 0.5);
@@ -1490,7 +1773,8 @@ impl CityPlan {
                 let look = add(add(eye, scale(dir, 22.0)), [0.0, -alt * 0.75, 0.0]);
                 (eye, look, up, 1.0)
             }
-        }
+        };
+        (add(eye, o), add(look, o), up_v, fov)
     }
 
     /// 再生位置 `t` の街の見え方。
@@ -1617,6 +1901,21 @@ impl CityPlan {
             scan2: prev.map_or([0.0; 4], |f| [f.origin[0], f.origin[2], f.radius, band]),
             scan2b: [prev.map_or(0.0, |f| f.heading), if prev.is_some() { 1.0 } else { 0.0 }, beat_hz as f32, trail],
             spec: [[0.0; 4]; SPEC_BANDS / 4],
+            lyric: [0.0; 4],
+            power: self.power_at(si, t),
+            route: match self.route {
+                // 夜明け: 最後のショットに入ってから 4 小節で明けていく
+                Some((d, s0)) => [d[0], d[1], s0, smooth(((t - self.depart) / (self.bar_len * 4.0).max(2.0)) as f32)],
+                None => [1.0, 0.0, 1e9, 0.0],
+            },
+            inv_view_proj: mat_inv(&vp),
+            focus: {
+                // 見ている点までの距離の 6 割 (最大 1 区画) だけ前へ。カメラのいる所は 5×5 の内側に残る
+                let fwd = norm(sub(look, eye));
+                let fh = norm([fwd[0], 0.0, fwd[2]]);
+                let d = (len(sub(look, eye)) * 0.6).min(2.0 * WORLD) * (1.0 - fwd[1].abs()).clamp(0.0, 1.0);
+                [eye[0] + fh[0] * d, eye[2] + fh[2] * d, 0.0, 0.0]
+            },
         };
         let bi = self.beat_times.partition_point(|&b| b <= t);
         let bpb = self.beats_per_bar.max(1) as usize;
@@ -1634,6 +1933,9 @@ impl CityPlan {
             render: sc.render,
             palette: sc.palette,
             fov,
+            shot_start: shot.start,
+            cam_fwd: norm(sub(look, eye)),
+            cam_up: up,
         }
     }
 

@@ -33,6 +33,15 @@ struct CityU {
     scan2b: vec4<f32>,
     // スペアナの帯域ごとの強さ (16 帯域)
     spec: array<vec4<f32>, 4>,
+    // 壁の歌詞: 現れた量 (左から), 濃さ
+    lyric: vec4<f32>,
+    // 停電: 暗さ, 明かりが戻る前線 (カメラからの距離)
+    power: vec4<f32>,
+    // 飛行ルート: 向き x, z, 郊外の始まり, 夜明け
+    route: vec4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    // 区画を敷く中心 (CPU だけが使う)
+    focus: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> c: CityU;
@@ -41,8 +50,28 @@ struct CityU {
 // 街の繰り返し: この描画で敷く区画のずれ (x, z)
 @group(1) @binding(0) var<uniform> tile: vec4<f32>;
 
+// 郊外 (飛行ルートの先) では建物が低くなる
+fn suburb(xz: vec2<f32>) -> f32 {
+    let s = dot(xz, c.route.xy) - (c.route.z - 60.0);
+    return 1.0 - 0.85 * smoothstep(0.0, 100.0, s);
+}
+
 fn tiled(p: vec3<f32>) -> vec3<f32> {
-    return p + vec3<f32>(tile.x, 0.0, tile.y);
+    let w = p + vec3<f32>(tile.x, 0.0, tile.y);
+    return vec3<f32>(w.x, w.y * suburb(w.xz), w.z);
+}
+
+// 停電の明るさの倍率 (1 = ふだん)。点灯の前線より遠い所から明かりが戻る
+fn power_mult(p: vec3<f32>) -> f32 {
+    let d = length(p.xz - c.cam.xz);
+    let lit = smoothstep(c.power.y - 8.0, c.power.y + 8.0, d);
+    return mix(1.0, 0.04, c.power.x * (1.0 - lit));
+}
+
+// 点灯の前線の光 (明かりが戻る境目が一瞬光る)
+fn power_rim(p: vec3<f32>) -> f32 {
+    let d = length(p.xz - c.cam.xz);
+    return c.power.x * exp(-abs(d - c.power.y) * 0.25) * step(c.power.y, 999.0);
 }
 
 const HEIGHT_W: f32 = 2.5;
@@ -218,11 +247,13 @@ fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
     col = mix(col, heat(0.08 + 0.12 * in.rnd) * 0.08, c.look.z);
     // スペアナ: 満ちた所の面をほのかに光らせる (下ほど明るい)
     let sf = spec_fill(in.world.y, in.bld.x, in.bld.y);
-    col = col + c.col_scan.rgb * (sf.x * (0.05 + 0.05 * (1.0 - in.world.y / max(in.bld.x, 0.1))) + sf.y * 0.12) * fog(in.world);
+    col = col + c.col_scan.rgb * (sf.x * (0.02 + 0.025 * (1.0 - in.world.y / max(in.bld.x, 0.1))) + sf.y * 0.06) * fog(in.world);
     let a = art_at(in.world);
     col = mix(col, a.rgb * 0.22, a.w * 0.5);
     let k = c.look.x * rv * fog(in.world);
     // rgb は加算ぶん、a は背後を暗くする量
+    // 停電: 面の光も落とす (前線が通る所だけ見える)
+    col = col * max(power_mult(in.world), 0.4 * sl.x) + c.col_scan.rgb * power_rim(in.world) * 0.08;
     return vec4<f32>(col * k, 0.9 * k);
 }
 
@@ -352,6 +383,8 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     // アルバムアートの投影
     let a = art_at(in.world);
     col = mix(col, a.rgb * (0.6 + 1.6 * base), a.w * 0.55);
+    // 停電: 明かりを落とし、走査の前線が通る所だけ輪郭を見せる。点灯の境目は白く光る
+    col = col * max(power_mult(in.world), 0.35 * sl.x) + (c.col_scan.rgb + vec3<f32>(0.6)) * power_rim(in.world) * base * 2.0;
     return vec4<f32>(col * aa * rv * c.look.x * fog(in.world), 0.0);
 }
 
@@ -372,7 +405,23 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
     var size = c.res.z;
     var col = vec3<f32>(0.0);
     let t = c.reveal.z;
-    if (kind > 1.5 && kind < 3.5) {
+    if (kind > 4.5) {
+        // 壁の歌詞: 左から現れ、現れた直後は白く、そのあと走査光の色で静かに瞬く
+        let u = v.x;
+        let edge = c.lyric.x - u;
+        if (edge < 0.0 || c.lyric.y < 0.01) {
+            return o;
+        }
+        let fresh = exp(-edge * 12.0);
+        let tw = 0.75 + 0.25 * sin(t * 6.0 + v.z * 40.0);
+        col = mix(c.col_scan.rgb * 2.0 * tw, vec3<f32>(1.0, 0.97, 0.9) * 2.6, fresh) * c.lyric.y;
+        // 点の大きさは点の間隔 (ワールド) を画面に映した大きさに合わせる (字がつぶれず、すき間も空かない)
+        let cl0 = c.view_proj * vec4<f32>(world, 1.0);
+        let cl1 = c.view_proj * vec4<f32>(world + vec3<f32>(0.0, v.y * 3.0, 0.0), 1.0);
+        if (cl0.w > 0.3 && cl1.w > 0.3) {
+            size = clamp(length(to_px(cl1) - to_px(cl0)) * 0.45, 0.7, 6.0);
+        }
+    } else if (kind > 1.5 && kind < 3.5) {
         // 人と車: 道路に沿って行き来する
         let ph = fract(v.w + t * v.z);
         let k = 1.0 - abs(ph * 2.0 - 1.0);
@@ -428,7 +477,9 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
     o.pos = from_px(px, clip);
     o.local = q * (size + 1.0) / max(size, 0.5);
     let a = art_at(world);
-    o.col = mix(col, a.rgb * 1.5 * length(col), a.w * 0.5) * fog(world) * c.look.x;
+    // 停電中は粒も消す (歌詞は残す)
+    let pm = select(power_mult(world), 1.0, kind > 4.5);
+    o.col = mix(col, a.rgb * 1.5 * length(col), a.w * 0.5) * fog(world) * c.look.x * pm;
     return o;
 }
 
@@ -440,4 +491,38 @@ fn fs_point(in: PointOut) -> @location(0) vec4<f32> {
         discard;
     }
     return vec4<f32>(in.col * a, 0.0);
+}
+
+// ───────────────────────── 4. 夜明けの空 ─────────────────────────
+
+struct SkyOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
+    var o: SkyOut;
+    let uv = vec2<f32>(f32((vid << 1u) & 2u), f32(vid & 2u));
+    let ndc = uv * 2.0 - vec2<f32>(1.0);
+    o.pos = vec4<f32>(ndc, 1.0, 1.0);
+    o.ndc = ndc;
+    return o;
+}
+
+@fragment
+fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+    // 画面の点から視線の向きを出す
+    let far = c.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+    let near = c.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
+    let dir = normalize(far.xyz / far.w - near.xyz / near.w);
+    let e = dir.y;
+    // 飛行ルートの向きの地平線に日が昇る
+    let sun_dir = normalize(vec3<f32>(c.route.x, 0.0, c.route.y));
+    let toward = max(dot(dir, sun_dir), 0.0);
+    let horizon = exp(-max(e, 0.0) * 7.0) * step(-0.08, e);
+    var col = vec3<f32>(0.05, 0.06, 0.16) * smoothstep(-0.05, 0.6, e);
+    col = col + vec3<f32>(0.95, 0.42, 0.28) * horizon * (0.25 + 0.75 * pow(toward, 2.0));
+    col = col + vec3<f32>(1.0, 0.8, 0.55) * pow(toward, 40.0) * horizon * 1.5;
+    return vec4<f32>(col * c.route.w * c.look.x * 0.6, 0.0);
 }
