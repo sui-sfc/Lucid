@@ -16,6 +16,9 @@ pub struct TrackMeta {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    /// トラック番号・ディスク番号 (アルバムの収録順に使う)
+    pub track: Option<u32>,
+    pub disc: Option<u32>,
 }
 
 /// デコード済みの音声。サンプルはインターリーブ形式の f32。
@@ -55,6 +58,8 @@ fn read_meta(format: &mut Box<dyn symphonia::core::formats::FormatReader>, path:
                     Some(StandardTag::TrackTitle(s)) => meta.title = Some(s.to_string()),
                     Some(StandardTag::Artist(s)) => meta.artist = Some(s.to_string()),
                     Some(StandardTag::Album(s)) => meta.album = Some(s.to_string()),
+                    Some(StandardTag::TrackNumber(n)) => meta.track = u32::try_from(*n).ok(),
+                    Some(StandardTag::DiscNumber(n)) => meta.disc = u32::try_from(*n).ok(),
                     _ => {}
                 }
             }

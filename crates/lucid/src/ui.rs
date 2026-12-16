@@ -22,11 +22,49 @@ pub enum ViewMode {
     Settings,
 }
 
+/// ライブラリの表示形式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibLayout {
+    List,
+    Grid,
+    /// アルバムごとにまとめ、開くと収録曲を出す
+    Albums,
+}
+
+impl LibLayout {
+    pub fn key(self) -> &'static str {
+        match self {
+            LibLayout::List => "list",
+            LibLayout::Grid => "grid",
+            LibLayout::Albums => "albums",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "grid" => LibLayout::Grid,
+            "albums" => LibLayout::Albums,
+            _ => LibLayout::List,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmField {
     Endpoint,
     Model,
     ApiKey,
+}
+
+/// Settings の映像の数値 (要件定義書 8.6 / 8.8)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneParam {
+    SceneIntensity,
+    AbstractIntensity,
+    Saturation,
+    CameraMovement,
+    FilmGrain,
+    ResolutionScale,
 }
 
 #[derive(Debug, Clone)]
@@ -54,7 +92,7 @@ pub enum UiAction {
     RemoveTrack(PathBuf),
     RemoveFolder(PathBuf),
     ToggleFilterLyrics,
-    SetGridLayout(bool),
+    SetLibraryLayout(LibLayout),
     ToggleRecursive,
     ToggleImportLyricsOnly,
     /// 手入力した歌詞を保存する (曲, 本文)
@@ -76,6 +114,11 @@ pub enum UiAction {
     SetMotion(MotionLevel),
     SetUiTheme(UiTheme),
     SetDefaultView(ViewMode),
+    /// 表示言語 ("auto" | "ja" | "en")
+    SetLanguage(String),
+    /// 文字の大きさ ("small" | "medium" | "large")
+    SetUiSize(String),
+    ToggleUiFollowWindow,
     ToggleLyricKinetic,
     ToggleLyrics,
     ToggleHud,
@@ -97,6 +140,12 @@ pub enum UiAction {
     SetForeground(String),
     /// 中央リングの型 (auto / off / 型のキー)
     SetRing(String),
+    /// 情景レイヤー (Scene Layer) のオン・オフ
+    ToggleSceneLayer,
+    /// 既定の情景 ("auto" または Scene ID)
+    SetDefaultScene(String),
+    /// 情景・画質の数値設定
+    SetSceneParam(SceneParam, f32),
     SetGpu(String),
     SetCacheLimit(u32),
     ClearCache,

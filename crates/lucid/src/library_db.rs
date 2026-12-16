@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 pub struct LibraryDb {
     conn: Connection,
@@ -64,7 +64,8 @@ impl LibraryDb {
                  added_at INTEGER NOT NULL,
                  last_played INTEGER,
                  play_count INTEGER NOT NULL DEFAULT 0,
-                 hidden INTEGER NOT NULL DEFAULT 0
+                 hidden INTEGER NOT NULL DEFAULT 0,
+                 track_no INTEGER
              );
              CREATE INDEX IF NOT EXISTS tracks_folder ON tracks(folder);
              CREATE TABLE IF NOT EXISTS history (
@@ -73,6 +74,11 @@ impl LibraryDb {
                  played_at INTEGER NOT NULL
              );",
         )?;
+        // v1 → v2: アルバムの収録順 (track_no) を足す。次のフォルダ読み込みで埋まる
+        let has_track_no = conn.prepare("SELECT track_no FROM tracks LIMIT 0").is_ok();
+        if !has_track_no {
+            conn.execute_batch("ALTER TABLE tracks ADD COLUMN track_no INTEGER;")?;
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
     }
@@ -108,7 +114,7 @@ impl LibraryDb {
     pub fn tracks(&self) -> Result<Vec<LibraryTrack>> {
         let mut st = self.conn.prepare(
             "SELECT path, title, artist, album, duration, format, lyrics, lyric_lines, subdir, analysis,
-                    added_at, last_played, play_count, mtime, size
+                    added_at, last_played, play_count, mtime, size, track_no
              FROM tracks WHERE hidden = 0
              ORDER BY lower(subdir), lower(title), path",
         )?;
@@ -129,6 +135,7 @@ impl LibraryDb {
                 play_count: r.get::<_, i64>(12)? as u32,
                 mtime: r.get(13)?,
                 size: r.get(14)?,
+                track_no: r.get::<_, Option<i64>>(15)?.and_then(|n| u32::try_from(n).ok()),
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -153,11 +160,11 @@ impl LibraryDb {
             }
             let mut upsert = tx.prepare(
                 "INSERT INTO tracks(path, folder, title, artist, album, duration, format, lyrics, lyric_lines, subdir,
-                                    mtime, size, analysis, added_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                                    mtime, size, analysis, added_at, track_no)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(path) DO UPDATE SET
                     folder = ?2, title = ?3, artist = ?4, album = ?5, duration = ?6, format = ?7, lyrics = ?8,
-                    lyric_lines = ?9, subdir = ?10, mtime = ?11, size = ?12,
+                    lyric_lines = ?9, subdir = ?10, mtime = ?11, size = ?12, track_no = ?15,
                     analysis = CASE WHEN tracks.mtime != ?11 OR tracks.size != ?12 THEN 'not_analyzed' ELSE tracks.analysis END",
             )?;
             for t in scanned {
@@ -181,6 +188,7 @@ impl LibraryDb {
                     t.size,
                     analysis.key(),
                     t.added_at,
+                    t.track_no,
                 ])?;
             }
         }
@@ -192,8 +200,8 @@ impl LibraryDb {
     pub fn add_track(&self, t: &LibraryTrack) -> Result<()> {
         self.conn.execute(
             "INSERT INTO tracks(path, folder, title, artist, album, duration, format, lyrics, lyric_lines, subdir,
-                                mtime, size, analysis, added_at)
-             VALUES(?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12)
+                                mtime, size, analysis, added_at, track_no)
+             VALUES(?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(path) DO UPDATE SET hidden = 0",
             params![
                 path_key(&t.path),
@@ -207,7 +215,8 @@ impl LibraryDb {
                 t.mtime,
                 t.size,
                 t.analysis.key(),
-                t.added_at
+                t.added_at,
+                t.track_no
             ],
         )?;
         Ok(())
@@ -270,6 +279,7 @@ mod tests {
 
     fn track(path: &str, lyrics: LyricsKind) -> LibraryTrack {
         LibraryTrack {
+            track_no: None,
             path: PathBuf::from(path),
             title: path.rsplit('/').next().unwrap().into(),
             artist: "A".into(),
@@ -286,6 +296,28 @@ mod tests {
             mtime: 1,
             size: 10,
         }
+    }
+
+    /// v1 (track_no 列なし) の DB を開くと列が足され、曲の収録順を保存・読み出せる。
+    #[test]
+    fn migrates_v1_and_keeps_track_no() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tracks (path TEXT PRIMARY KEY, folder TEXT, title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT NOT NULL,
+                 duration REAL, format TEXT NOT NULL, lyrics TEXT NOT NULL, lyric_lines INTEGER NOT NULL, subdir TEXT NOT NULL,
+                 mtime INTEGER NOT NULL, size INTEGER NOT NULL, analysis TEXT NOT NULL DEFAULT 'not_analyzed',
+                 added_at INTEGER NOT NULL, last_played INTEGER, play_count INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO tracks(path, title, artist, album, format, lyrics, lyric_lines, subdir, mtime, size, added_at)
+                 VALUES('/old.mp3', 'Old', 'A', 'Alb', 'MP3', 'none', 0, '', 0, 0, 0);",
+        )
+        .unwrap();
+        let db = LibraryDb::init(conn).unwrap();
+        assert_eq!(db.tracks().unwrap()[0].track_no, None);
+        let mut t = track("/Music/02 b.mp3", LyricsKind::None);
+        t.track_no = Some(1002);
+        db.add_track(&t).unwrap();
+        let got = db.tracks().unwrap().into_iter().find(|x| x.title == t.title).unwrap();
+        assert_eq!(got.track_no, Some(1002));
     }
 
     #[test]
