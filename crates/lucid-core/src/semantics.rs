@@ -13,7 +13,7 @@ use crate::score::{Mode, MusicFeatures, Section, SectionKind};
 use serde::{Deserialize, Serialize};
 
 /// シーンの数 (票の配列の長さ)。
-pub const N: usize = 7;
+pub const N: usize = 8;
 
 /// Scene Layer のシーン。`AbstractVoid` は情景を描かず、既存の抽象背景だけにする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -25,6 +25,8 @@ pub enum SceneId {
     Forest,
     Mountain,
     Sunset,
+    /// 線画の都市を光の前線が走査していく (SF のブリーフィング風)
+    ScanCity,
     AbstractVoid,
 }
 
@@ -36,6 +38,7 @@ impl SceneId {
         SceneId::Forest,
         SceneId::Mountain,
         SceneId::Sunset,
+        SceneId::ScanCity,
         SceneId::AbstractVoid,
     ];
 
@@ -47,6 +50,7 @@ impl SceneId {
             SceneId::Forest => "forest",
             SceneId::Mountain => "mountain",
             SceneId::Sunset => "sunset",
+            SceneId::ScanCity => "scan_city",
             SceneId::AbstractVoid => "abstract_void",
         }
     }
@@ -59,6 +63,7 @@ impl SceneId {
             SceneId::Forest => "森林",
             SceneId::Mountain => "山岳",
             SceneId::Sunset => "夕景",
+            SceneId::ScanCity => "スキャン都市",
             SceneId::AbstractVoid => "抽象空間",
         }
     }
@@ -72,6 +77,7 @@ impl SceneId {
             "forest" | "woods" | "trees" => Some(SceneId::Forest),
             "mountain" | "mountains" | "peaks" => Some(SceneId::Mountain),
             "sunset" | "dusk" | "evening" => Some(SceneId::Sunset),
+            "scan_city" | "scan" | "surveillance" | "briefing" | "map" => Some(SceneId::ScanCity),
             "abstract_void" | "abstract" | "void" => Some(SceneId::AbstractVoid),
             _ => None,
         }
@@ -80,6 +86,11 @@ impl SceneId {
     /// シェーダーに渡す番号。
     pub fn shader_id(self) -> f32 {
         self as u8 as f32
+    }
+
+    /// 曲ごとの自動選択・情景の一覧に出すか。スキャン都市は映像モード (SCAN CITY) で選ぶので出さない
+    pub fn auto_selectable(self) -> bool {
+        self != SceneId::ScanCity
     }
 
     fn idx(self) -> usize {
@@ -236,6 +247,10 @@ pub fn ring_for_song(music: &MusicFeatures, home_scene: SceneId, seed: u32) -> (
         SceneId::DeepOcean => v[2] += 0.2,
         SceneId::Sunset | SceneId::Mountain => v[4] += 0.2,
         SceneId::RainyCity | SceneId::AbstractVoid => v[5] += 0.15,
+        SceneId::ScanCity => {
+            v[1] += 0.15;
+            v[5] += 0.1;
+        }
         SceneId::Forest => {
             v[3] += 0.1;
             v[6] += 0.2;
@@ -629,56 +644,56 @@ fn slot_hits(text: &str) -> Vec<Slot> {
 
 fn location_votes(l: Location) -> [f32; N] {
     match l {
-        Location::City => [1.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.1],
-        Location::Sea => [0.0, 1.0, 0.0, 0.0, 0.0, 0.2, 0.0],
-        Location::Sky => [0.0, 0.0, 0.6, 0.0, 0.2, 0.25, 0.05],
-        Location::Forest => [0.0, 0.0, 0.0, 1.0, 0.15, 0.0, 0.0],
-        Location::Mountain => [0.0, 0.0, 0.1, 0.15, 1.0, 0.1, 0.0],
+        Location::City => [1.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.45, 0.1],
+        Location::Sea => [0.0, 1.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0],
+        Location::Sky => [0.0, 0.0, 0.6, 0.0, 0.2, 0.25, 0.05, 0.05],
+        Location::Forest => [0.0, 0.0, 0.0, 1.0, 0.15, 0.0, 0.0, 0.0],
+        Location::Mountain => [0.0, 0.0, 0.1, 0.15, 1.0, 0.1, 0.0, 0.0],
     }
 }
 
 fn time_votes(t: TimeOfDay) -> [f32; N] {
     match t {
-        TimeOfDay::Dawn => [0.0, 0.0, 0.0, 0.2, 0.6, 0.35, 0.0],
-        TimeOfDay::Day => [0.0, 0.1, 0.0, 0.45, 0.4, 0.0, 0.0],
-        TimeOfDay::Dusk => [0.1, 0.0, 0.0, 0.0, 0.1, 1.0, 0.0],
-        TimeOfDay::Night => [0.35, 0.05, 0.55, 0.05, 0.0, 0.0, 0.05],
+        TimeOfDay::Dawn => [0.0, 0.0, 0.0, 0.2, 0.6, 0.35, 0.0, 0.0],
+        TimeOfDay::Day => [0.0, 0.1, 0.0, 0.45, 0.4, 0.0, 0.05, 0.0],
+        TimeOfDay::Dusk => [0.1, 0.0, 0.0, 0.0, 0.1, 1.0, 0.0, 0.0],
+        TimeOfDay::Night => [0.35, 0.05, 0.55, 0.05, 0.0, 0.0, 0.2, 0.05],
     }
 }
 
 fn weather_votes(w: Weather) -> [f32; N] {
     match w {
-        Weather::Clear => [0.0, 0.0, 0.25, 0.1, 0.3, 0.25, 0.0],
-        Weather::Rain => [0.9, 0.1, 0.0, 0.15, 0.0, 0.0, 0.0],
-        Weather::Snow => [0.15, 0.0, 0.3, 0.05, 0.55, 0.0, 0.0],
-        Weather::Fog => [0.15, 0.2, 0.0, 0.4, 0.3, 0.0, 0.0],
-        Weather::Storm => [0.5, 0.1, 0.0, 0.0, 0.1, 0.0, 0.35],
-        Weather::Wind => [0.05, 0.0, 0.1, 0.25, 0.35, 0.1, 0.0],
+        Weather::Clear => [0.0, 0.0, 0.25, 0.1, 0.3, 0.25, 0.0, 0.0],
+        Weather::Rain => [0.9, 0.1, 0.0, 0.15, 0.0, 0.0, 0.05, 0.0],
+        Weather::Snow => [0.15, 0.0, 0.3, 0.05, 0.55, 0.0, 0.0, 0.0],
+        Weather::Fog => [0.15, 0.2, 0.0, 0.4, 0.3, 0.0, 0.05, 0.0],
+        Weather::Storm => [0.5, 0.1, 0.0, 0.0, 0.1, 0.0, 0.15, 0.35],
+        Weather::Wind => [0.05, 0.0, 0.1, 0.25, 0.35, 0.1, 0.0, 0.0],
     }
 }
 
 /// モチーフがどのシーンをどれだけ指すか ([`SceneId::ALL`] の並び)。
 fn motif_votes(m: Motif) -> [f32; N] {
-    //                       rain  ocean night forest mount sunset abstract
+    //                       rain  ocean night forest mount sunset scan abstract
     match m {
-        Motif::Rain => [1.0, 0.15, 0.0, 0.15, 0.0, 0.0, 0.0],
-        Motif::City => [1.0, 0.0, 0.15, 0.0, 0.0, 0.1, 0.1],
-        Motif::Tears => [0.55, 0.35, 0.1, 0.0, 0.0, 0.15, 0.0],
-        Motif::Night => [0.45, 0.0, 0.6, 0.05, 0.0, 0.0, 0.0],
-        Motif::Star => [0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 0.0],
-        Motif::Moon => [0.05, 0.1, 0.9, 0.05, 0.1, 0.0, 0.0],
-        Motif::Dream => [0.0, 0.45, 0.5, 0.2, 0.0, 0.1, 0.1],
-        Motif::Snow => [0.15, 0.0, 0.5, 0.05, 0.6, 0.0, 0.0],
-        Motif::World => [0.0, 0.1, 0.45, 0.0, 0.4, 0.1, 0.25],
-        Motif::Sea => [0.0, 1.0, 0.1, 0.0, 0.0, 0.25, 0.0],
-        Motif::Mirror => [0.2, 0.45, 0.1, 0.0, 0.0, 0.0, 0.2],
-        Motif::Wind => [0.1, 0.1, 0.2, 0.35, 0.5, 0.1, 0.0],
-        Motif::Flower => [0.0, 0.1, 0.15, 0.7, 0.05, 0.25, 0.0],
-        Motif::Heart => [0.15, 0.1, 0.15, 0.1, 0.0, 0.35, 0.05],
-        Motif::Sun => [0.0, 0.1, 0.0, 0.2, 0.4, 0.8, 0.1],
-        Motif::Fire => [0.15, 0.0, 0.05, 0.0, 0.0, 0.45, 0.4],
-        Motif::Cyber => [0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.85],
-        Motif::Blade => [0.1, 0.0, 0.0, 0.0, 0.1, 0.0, 0.8],
+        Motif::Rain => [1.0, 0.15, 0.0, 0.15, 0.0, 0.0, 0.05, 0.0],
+        Motif::City => [1.0, 0.0, 0.15, 0.0, 0.0, 0.1, 0.55, 0.1],
+        Motif::Tears => [0.55, 0.35, 0.1, 0.0, 0.0, 0.15, 0.0, 0.0],
+        Motif::Night => [0.45, 0.0, 0.6, 0.05, 0.0, 0.0, 0.2, 0.0],
+        Motif::Star => [0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 0.0, 0.0],
+        Motif::Moon => [0.05, 0.1, 0.9, 0.05, 0.1, 0.0, 0.0, 0.0],
+        Motif::Dream => [0.0, 0.45, 0.5, 0.2, 0.0, 0.1, 0.0, 0.1],
+        Motif::Snow => [0.15, 0.0, 0.5, 0.05, 0.6, 0.0, 0.0, 0.0],
+        Motif::World => [0.0, 0.1, 0.45, 0.0, 0.4, 0.1, 0.3, 0.25],
+        Motif::Sea => [0.0, 1.0, 0.1, 0.0, 0.0, 0.25, 0.0, 0.0],
+        Motif::Mirror => [0.2, 0.45, 0.1, 0.0, 0.0, 0.0, 0.15, 0.2],
+        Motif::Wind => [0.1, 0.1, 0.2, 0.35, 0.5, 0.1, 0.0, 0.0],
+        Motif::Flower => [0.0, 0.1, 0.15, 0.7, 0.05, 0.25, 0.0, 0.0],
+        Motif::Heart => [0.15, 0.1, 0.15, 0.1, 0.0, 0.35, 0.0, 0.05],
+        Motif::Sun => [0.0, 0.1, 0.0, 0.2, 0.4, 0.8, 0.0, 0.1],
+        Motif::Fire => [0.15, 0.0, 0.05, 0.0, 0.0, 0.45, 0.1, 0.4],
+        Motif::Cyber => [0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.65, 0.85],
+        Motif::Blade => [0.1, 0.0, 0.0, 0.0, 0.1, 0.0, 0.35, 0.8],
     }
 }
 
@@ -708,6 +723,8 @@ fn music_prior(music: &MusicFeatures) -> [f32; N] {
         0.25 * s.dynamic_range + 0.18 * s.harmonic_complexity + 0.12 * energy + 0.08 * major,
         // 夕景: 長調・中速・歌もの・温かい音色 (明るすぎない)
         0.2 * major + 0.15 * mid_tempo + 0.12 * s.vocal_presence + 0.12 * (1.0 - (bright - 0.5).abs() * 2.0),
+        // スキャン都市: 張り詰めた短調・速めで打ち込み寄り・歌が前に出すぎない
+        0.16 * minor * tempo + 0.16 * (s.percussiveness * tempo).sqrt() + 0.1 * (1.0 - s.vocal_presence) + 0.08 * s.noisiness - 0.1 * slow * major,
         // 抽象空間: 激しく・打楽器と歪みが強い (EDM・ロック) ときだけ
         0.32 * (arousal * s.percussiveness).sqrt() * s.noisiness.max(0.2) + 0.12 * (arousal - 0.6).max(0.0),
     ]
@@ -829,6 +846,8 @@ fn gather(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, sec: &Section)
         .flatten()
         .filter(|s| llm_votes[s.idx()] >= 0.5 * llm_total);
     let slots = SceneSlots { location: most(&locs), time: most(&times), weather: most(&weathers) };
+    mask_manual_only(&mut votes);
+    let llm = llm.filter(|s| s.auto_selectable());
     SectionInfo { votes, llm, emotion, motifs, slots, lyric_weight }
 }
 
@@ -866,7 +885,15 @@ pub fn song_votes(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, seed: 
             add_votes(&mut v, llm.map(|x| x / total), 0.9);
         }
     }
+    mask_manual_only(&mut v);
     SceneVotes(v)
+}
+
+/// 自動では選ばない情景 (スキャン都市) の票を消す。
+fn mask_manual_only(v: &mut [f32; N]) {
+    for s in SceneId::ALL.into_iter().filter(|s| !s.auto_selectable()) {
+        v[s.idx()] = -1e6;
+    }
 }
 
 /// 感情の転換点 (要件書 5.3): 隣り合う行の感情ベクトルが大きく変わる所で、長い区間を 2 つに分ける。
@@ -990,6 +1017,13 @@ pub fn scene_events(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, seed
                 light: 0.35 + 0.3 * e.love + 0.2 * e.joy + 0.25 * energy,
                 motion: 0.1 + 0.25 * energy + 0.15 * e.tension,
             },
+            SceneId::ScanCity => SceneEnv {
+                // density = 街の密度, fog = 遠景の霞, light = 走査光の強さ, motion = 走査の速さ
+                density: 0.45 + 0.3 * energy + 0.15 * e.tension,
+                fog: 0.2 + 0.3 * e.nostalgia + 0.2 * e.calm,
+                light: 0.35 + 0.45 * energy + if climax { 0.15 } else { 0.0 },
+                motion: 0.25 + 0.4 * energy + 0.25 * e.tension,
+            },
             SceneId::AbstractVoid => SceneEnv { density: 0.3 + 0.5 * energy, fog: 0.2, light: 0.3 + 0.5 * energy, motion: 0.3 + 0.5 * e.tension },
         }
         .clamped();
@@ -1005,6 +1039,8 @@ pub fn scene_events(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, seed
         // サビでは抽象 (ワイヤー・グリッド) を強めて「一気に開放」、静かな区間は情景を主役に
         let abstract_mix = match scene {
             SceneId::AbstractVoid => 1.0,
+            // 線画の都市が主役。抽象背景はうっすら残すだけ
+            SceneId::ScanCity => (0.05 + 0.12 * energy + if climax { 0.08 } else { 0.0 }).clamp(0.04, 0.3),
             _ => (0.1 + 0.22 * energy + if climax { 0.15 } else { 0.0 } - if quiet { 0.05 } else { 0.0 }).clamp(0.06, 0.55),
         };
         let prev_scene = out.last().map(|p| p.scene);

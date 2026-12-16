@@ -106,6 +106,8 @@ pub struct GuiInput<'a> {
     pub layout: LibLayout,
     pub default_view: ViewMode,
     pub toast: Option<&'a str>,
+    /// FPS 表示 (FPS, 1 フレームの ms)。None なら出さない
+    pub fps: Option<(f32, f32)>,
 }
 
 pub struct GuiOutput {
@@ -393,6 +395,7 @@ impl Gui {
             if let Some(msg) = input.toast {
                 toast(ui, &pal, msg);
             }
+            fps_badge(ui, input.fps);
             return;
         }
         nav_panel(ui, input, &pal, out);
@@ -419,6 +422,7 @@ impl Gui {
         if let Some(msg) = input.toast {
             toast(ui, &pal, msg);
         }
+        fps_badge(ui, input.fps);
     }
 
     /// Stage の操作 UI の表示度合いを更新し、描くなら true。
@@ -1001,7 +1005,7 @@ impl Gui {
 
         section(ui, pal, tr("映像"));
         setting_row(ui, pal, tr("モード"), |ui| {
-            for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora] {
+            for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora, VisualMode::ScanCity] {
                 if ui.selectable_label(input.mode == m, m.label()).clicked() {
                     out.push(UiAction::SetMode(m));
                 }
@@ -1028,7 +1032,7 @@ impl Gui {
                     if ui.selectable_label(SceneId::parse(vc.scene.trim()).is_none(), tr("自動 (曲ごとに選ぶ)")).clicked() {
                         out.push(UiAction::SetDefaultScene("auto".into()));
                     }
-                    for sc in SceneId::ALL {
+                    for sc in SceneId::ALL.into_iter().filter(|s| s.auto_selectable()) {
                         if ui.selectable_label(vc.scene == sc.key(), tr(sc.label_ja())).clicked() {
                             out.push(UiAction::SetDefaultScene(sc.key().into()));
                         }
@@ -1051,6 +1055,7 @@ impl Gui {
                 }
             });
         }
+        toggle_row(ui, pal, tr("スキャン都市の計器表示 (時刻・テンポなど)"), vc.scan_hud, UiAction::ToggleScanHud, out);
         setting_row(ui, pal, tr("カラーテーマ"), |ui| {
             for t in [Theme::Original, Theme::Cyberpunk, Theme::NeonTokyo, Theme::Matrix] {
                 if ui.selectable_label(input.theme == t, t.label()).clicked() {
@@ -1108,6 +1113,7 @@ impl Gui {
             }
         });
         toggle_row(ui, pal, tr("垂直同期 (画面のリフレッシュレートに合わせる。オフだとより多く描くがティアリングが出ることがある)"), input.perf.vsync, UiAction::ToggleVsync, out);
+        toggle_row(ui, pal, tr("FPS を表示 (F3)"), input.perf.show_fps, UiAction::ToggleShowFps, out);
         setting_row(ui, pal, tr("ブルーム (発光)"), |ui| {
             let mut b = input.perf.bloom;
             if ui.add(egui::Slider::new(&mut b, 0.0..=2.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
@@ -1440,14 +1446,14 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                                 if ui.selectable_label(auto, tr("自動 (曲ごとに選ぶ)")).clicked() {
                                     out.push(UiAction::SetDefaultScene("auto".into()));
                                 }
-                                for sc in SceneId::ALL {
+                                for sc in SceneId::ALL.into_iter().filter(|s| s.auto_selectable()) {
                                     if ui.selectable_label(input.visual_cfg.scene == sc.key(), tr(sc.label_ja())).clicked() {
                                         out.push(UiAction::SetDefaultScene(sc.key().into()));
                                     }
                                 }
                             }
                             ui.separator();
-                            for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora] {
+                            for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora, VisualMode::ScanCity] {
                                 if ui.selectable_label(input.mode == m, m.label()).clicked() {
                                     out.push(UiAction::SetMode(m));
                                 }
@@ -1714,6 +1720,19 @@ fn empty_library(ui: &mut egui::Ui, pal: &Pal, out: &mut Vec<UiAction>) {
             out.push(UiAction::PickFolder);
         }
     });
+}
+
+/// 画面上端の中央に FPS と 1 フレームの時間を小さく出す (確認用)
+fn fps_badge(ui: &mut egui::Ui, fps: Option<(f32, f32)>) {
+    let Some((f, ms)) = fps else { return };
+    egui::Area::new(egui::Id::unique("fps-badge")).anchor(Align2::CENTER_TOP, Vec2::new(0.0, 6.0)).interactable(false).order(egui::Order::Foreground).show(
+        ui.ctx(),
+        |ui| {
+            egui::Frame::NONE.fill(egui::Color32::from_black_alpha(160)).inner_margin(Margin::symmetric(8, 3)).corner_radius(4.0).show(ui, |ui| {
+                ui.label(RichText::new(format!("{f:5.1} FPS  {ms:5.2} ms")).monospace().size(12.0).color(egui::Color32::from_rgb(170, 255, 170)));
+            });
+        },
+    );
 }
 
 fn toast(ui: &mut egui::Ui, pal: &Pal, msg: &str) {

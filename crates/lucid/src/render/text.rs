@@ -33,6 +33,20 @@ pub struct TextFrame {
     pub time: f32,
     pub main_col: [f32; 3],
     pub accent: [f32; 3],
+    /// 映像の一部として置く小さな文字 (スキャン都市の HUD)
+    pub labels: Vec<HudLabel>,
+}
+
+/// 画面の好きな位置に置く 1 行の文字 (等幅)。
+#[derive(Clone, PartialEq, Debug)]
+pub struct HudLabel {
+    pub text: String,
+    /// 左端 (右寄せなら右端) と上端 (px)
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub color: [u8; 4],
+    pub right: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -490,6 +504,8 @@ pub struct TextLayer {
     hud: Buffer,
     center: Buffer,
     key: LayoutKey,
+    /// HUD ラベルの文字 (前のフレームと同じ文字なら組み直さない)
+    labels: Vec<(String, f32, Buffer, f32)>,
 }
 
 const FONT_CANDIDATES: [&str; 6] = ["BIZ UDPGothic", "Yu Gothic UI", "Yu Gothic", "Meiryo", "Noto Sans CJK JP", "Noto Sans JP"];
@@ -545,6 +561,7 @@ impl TextLayer {
             hud,
             center,
             key: Default::default(),
+            labels: Vec::new(),
         }
     }
 
@@ -677,6 +694,25 @@ impl TextLayer {
         if f.center.is_some() {
             let top = hf * 0.48 - lines(&self.center) as f32 * (hf * 0.028).clamp(16.0, 34.0) * 0.7;
             areas.push(TextArea { buffer: &self.center, left: wf * 0.1, top, scale: 1.0, bounds: full, default_color: Color::rgba(220, 248, 255, 235), custom_glyphs: &[] });
+        }
+        // HUD ラベル (等幅)。文字か大きさが変わったものだけ組み直す
+        while self.labels.len() < f.labels.len() {
+            self.labels.push((String::new(), 0.0, Buffer::new(&mut self.font_system, Metrics::new(12.0, 15.0)), 0.0));
+        }
+        for (l, slot) in f.labels.iter().zip(self.labels.iter_mut()) {
+            if slot.0 != l.text || (slot.1 - l.size).abs() > 0.01 {
+                slot.2.set_metrics_and_size(Metrics::new(l.size, l.size * 1.25), None, None);
+                slot.2.set_text(&l.text, &Attrs::new().family(Family::Monospace), Shaping::Advanced, None);
+                slot.2.shape_until_scroll(&mut self.font_system, false);
+                slot.3 = slot.2.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
+                slot.0 = l.text.clone();
+                slot.1 = l.size;
+            }
+        }
+        for (l, slot) in f.labels.iter().zip(self.labels.iter()) {
+            let left = if l.right { l.x - slot.3 } else { l.x };
+            let [r, g, b, a] = l.color;
+            areas.push(TextArea { buffer: &slot.2, left, top: l.y, scale: 1.0, bounds: full, default_color: Color::rgba(r, g, b, a), custom_glyphs: &[] });
         }
         self.viewport.update(queue, Resolution { width: w, height: h });
         if let Err(e) = self.renderer.prepare(device, queue, &mut self.font_system, &mut self.atlas, &self.viewport, areas, &mut self.swash) {
