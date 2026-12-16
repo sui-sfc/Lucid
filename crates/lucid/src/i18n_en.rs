@@ -371,6 +371,10 @@ pub static EN: &[(&str, &str)] = &[
     ("粒子リング", "Particle ring"),
     ("日食コロナ", "Eclipse corona"),
     ("幾何学", "Geometric"),
+    ("墨流し", "Ink marbling"),
+    ("波紋", "Ripples"),
+    ("光跡", "Light trails"),
+    ("年輪", "Tree rings"),
 ];
 
 /// ソースに `tr("…")` の形で書かれていない (列挙型や解析の段階名から来る) キー
@@ -420,4 +424,8 @@ pub static EXTRA_KEYS: &[&str] = &[
     "粒子リング",
     "日食コロナ",
     "幾何学",
+    "墨流し",
+    "波紋",
+    "光跡",
+    "年輪",
 ];

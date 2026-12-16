@@ -39,6 +39,10 @@ struct SceneU {
     fg: vec4<f32>,
     // 主旋律の高さ 32 点 ([8] が現在)
     melody: array<vec4<f32>, 8>,
+    // 音量の履歴 32 点 ([0] が現在、0.125 秒ごとに過去へ)
+    hist: array<vec4<f32>, 8>,
+    // 直近の強拍: 経過秒, 強さ, 位置の種 x, y
+    drops: array<vec4<f32>, 6>,
 };
 @group(1) @binding(0) var<uniform> s: SceneU;
 
@@ -94,7 +98,8 @@ const TAU: f32 = 6.2831853;
 
 fn ring_twin(p: vec2<f32>, r: f32, ang: f32, t: f32, main: vec3<f32>, accent: vec3<f32>) -> vec3<f32> {
     let low = g.energy.y;
-    let rot = t * 0.35 + g.beat.z * 0.4;
+    // 小節内の位相 (毎小節 0 に戻る) を足すと小節頭で巻き戻って飛ぶので、累積した加速ぶんを使う
+    let rot = t * 0.35 + s.atmo.w;
     let a_in = fract((ang + rot) / TAU);
     let a_out = fract((ang - rot * 1.7) / TAU);
     let bass = sample_spec(abs(a_in * 2.0 - 1.0) * 0.35);
@@ -181,6 +186,45 @@ fn ring_geo(p: vec2<f32>, r: f32, ang: f32, t: f32, main: vec3<f32>, accent: vec
     return col;
 }
 
+fn hist_at(x: f32) -> f32 {
+    let u = clamp(x, 0.0, 1.0) * 31.0;
+    let i = i32(floor(u));
+    let j = min(i + 1, 31);
+    return mix(s.hist[i / 4][i % 4], s.hist[j / 4][j % 4], fract(u));
+}
+
+// 年輪: 中心が「いま」、外へ行くほど 4 秒前までの音量。大きな音ほど輪が太く明るく、刻みが揺れる
+fn ring_tree(p: vec2<f32>, r: f32, ang: f32, t: f32, main: vec3<f32>, accent: vec3<f32>) -> vec3<f32> {
+    let r0 = 0.14;
+    let r1 = 0.62;
+    if (r < r0 - 0.03 || r > r1 + 0.06) {
+        return vec3<f32>(0.0);
+    }
+    let x = (r - r0) / (r1 - r0);
+    // 年輪のゆらぎ: 角度方向の低周波ノイズ (外ほど大きい)
+    let wob = 0.012 * x * (sin(ang * 3.0 + t * 0.15) + 0.6 * sin(ang * 7.0 - t * 0.11 + 1.3));
+    let xx = (r + wob - r0) / (r1 - r0);
+    // 曲の中の相対的な大きさで太さを決める (平均より大きい所が目立つ)
+    var avg = 0.0;
+    for (var i = 0; i < 32; i = i + 1) {
+        avg = avg + s.hist[i / 4][i % 4];
+    }
+    avg = avg / 32.0;
+    let e = clamp(0.35 + (hist_at(xx) - avg) * 3.0, 0.0, 1.0);
+    // 32 本の輪 (0.125 秒ごと)。音量が大きいほど太い
+    let lines = xx * 31.0;
+    let d = abs(fract(lines) - 0.5) / 31.0 * (r1 - r0);
+    let w = 0.0012 + 0.0045 * e;
+    var col = mix(accent, main, clamp(xx, 0.0, 1.0)) * neon(d, w) * (0.1 + 1.1 * e * e) * (1.0 - 0.55 * clamp(xx, 0.0, 1.0));
+    // いまの輪 (最内周) は拍で光る
+    col = col + mix(vec3<f32>(1.0), accent, 0.35) * neon(r - r0 + 0.01 * g.beat.y, 0.003) * (0.6 + 1.5 * g.beat.y);
+    // 外周の樹皮: スペクトルで細かく刻む
+    let a01 = ang / TAU + 0.5;
+    let bark = sample_spec(abs(fract(a01 * 2.0) * 2.0 - 1.0));
+    col = col + main * neon(r - r1 - 0.025 * bark, 0.002) * (0.4 + bark);
+    return col * smoothstep(-0.03, 0.02, r - r0 + 0.03);
+}
+
 fn ring_style(id: f32, p: vec2<f32>, r: f32, ang: f32, t: f32, main: vec3<f32>, accent: vec3<f32>) -> vec4<f32> {
     if (id < 0.5) {
         return vec4<f32>(0.0);
@@ -192,8 +236,10 @@ fn ring_style(id: f32, p: vec2<f32>, r: f32, ang: f32, t: f32, main: vec3<f32>, 
         return vec4<f32>(ring_dots(p, r, ang, t, main, accent), 0.0);
     } else if (id < 4.5) {
         return ring_corona(p, r, ang, t, main, accent);
+    } else if (id < 5.5) {
+        return vec4<f32>(ring_geo(p, r, ang, t, main, accent), 0.0);
     }
-    return vec4<f32>(ring_geo(p, r, ang, t, main, accent), 0.0);
+    return vec4<f32>(ring_tree(p, r, ang, t, main, accent), 0.0);
 }
 
 // 出力: rgb は加算、a は背後を暗くする量 (日食の円盤)。ブレンドは src + dst × (1 - a)

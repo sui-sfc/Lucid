@@ -228,7 +228,7 @@ pub struct SceneUniform {
     pub grade: [f32; 4],
     /// 抽象を残す量, 情景の強さ (合成時の係数), カメラの時間, フィルムグレイン
     pub misc: [f32; 4],
-    /// 光芒の強さ, 霧の高さ, 未使用, 未使用
+    /// 光芒の強さ, 霧の高さ, 背景のサイバー都市を見せる量, リングの小節頭の加速 (累積の角度)
     pub atmo: [f32; 4],
     /// 霧の色 (rgb), 霧の量
     pub fog_col: [f32; 4],
@@ -238,6 +238,10 @@ pub struct SceneUniform {
     pub fg: [f32; 4],
     /// 主旋律の高さ (0..1) を 0.25 秒ごとに 32 点。[0] が 2 秒前、[8] が現在、[31] が約 6 秒先
     pub melody: [[f32; 4]; 8],
+    /// 音量の履歴 32 点 (0.125 秒ごと。[0] が現在、[31] が約 4 秒前)
+    pub hist: [[f32; 4]; 8],
+    /// 直近の強拍 6 つ: 経過秒 (無ければ 99), 強さ, 位置の種 x, y (0..1)
+    pub drops: [[f32; 4]; 6],
 }
 
 /// 設定の「自動 / 固定 / オフ」。
@@ -444,6 +448,10 @@ pub struct VisualState {
     pub scene_settings: SceneSettings,
     /// 情景の出現度 (設定の切り替えをなめらかにする)
     scene_presence: f32,
+    /// 抽象背景のサイバー都市を見せる量 (雨の都市の情景か、情景がオフのときだけ 1)
+    city_vis: f32,
+    /// 二重反転リングの小節頭の加速ぶん (連続して増えるだけなので途中で飛ばない)
+    ring_surge: f32,
     /// 情景のカメラの時間 (溜めで速くなる)
     scene_cam_time: f32,
     /// いま主に見えているシーン (Home の表示用)
@@ -484,6 +492,8 @@ impl VisualState {
             scene: SceneUniform::zeroed(),
             scene_settings: SceneSettings::default(),
             scene_presence: 0.0,
+            city_vis: 1.0,
+            ring_surge: 0.0,
             scene_cam_time: 0.0,
             current_scene: None,
             pre_break: 0.0,
@@ -533,6 +543,7 @@ impl VisualState {
         let fg_id = self.foreground.map_or(-1.0, |f| f as u8 as f32);
         let seed = score.and_then(|sc| sc.direction.scenes.first()).map_or(0.37, |e| (e.seed >> 8) as f32 / (1u32 << 24) as f32);
         self.scene.fg = [fg_id, self.wire_mode, seed, self.hue];
+        self.scene.atmo[3] = self.ring_surge;
         // 主旋律の高さを前後 8 秒ぶん (Visual Score の先読み)
         if let Some(sc) = score {
             let env = &sc.music.envelope;
@@ -547,6 +558,47 @@ impl VisualState {
             for i in 0..32 {
                 self.scene.melody[i / 4][i % 4] = 0.5 + 0.15 * ((t as f32 * 0.5 + i as f32 * 0.4).sin());
             }
+        }
+        self.update_history(score, t);
+    }
+
+    /// 年輪・波紋・墨流しに渡す、音量の履歴と直近の強拍 (Visual Score から引くのでシークしても崩れない)。
+    fn update_history(&mut self, score: Option<&VisualScore>, t: f64) {
+        let Some(sc) = score else {
+            // 曲が無いときはゆっくりした鼓動
+            for i in 0..32 {
+                let tt = t as f32 - i as f32 * 0.125;
+                self.scene.hist[i / 4][i % 4] = 0.25 + 0.15 * (tt * 1.3).sin().max(0.0);
+            }
+            let period = 1.6;
+            let n = (t / period).floor();
+            for (k, d) in self.scene.drops.iter_mut().enumerate() {
+                let idx = n - k as f64;
+                let age = (t - idx * period) as f32;
+                *d = if idx < 0.0 { [99.0, 0.0, 0.0, 0.0] } else { [age, 0.6, unit_hash(idx as u64, 1), unit_hash(idx as u64, 2)] };
+            }
+            return;
+        };
+        let env = &sc.music.envelope;
+        for i in 0..32 {
+            let tt = t - i as f64 * 0.125;
+            self.scene.hist[i / 4][i % 4] = if tt < 0.0 || env.energy.is_empty() { 0.0 } else { env.sample(&env.energy, tt) };
+        }
+        // 強拍 = 小節頭、または強い拍
+        let beats = &sc.music.beats;
+        let end = beats.partition_point(|b| b.t <= t);
+        let mut k = 0;
+        for (i, b) in beats[..end].iter().enumerate().rev() {
+            if k >= self.scene.drops.len() || t - b.t > 12.0 {
+                break;
+            }
+            if b.downbeat || b.strength > 0.75 {
+                self.scene.drops[k] = [(t - b.t) as f32, b.strength.clamp(0.2, 1.0), unit_hash(i as u64, 1), unit_hash(i as u64, 2)];
+                k += 1;
+            }
+        }
+        for d in &mut self.scene.drops[k..] {
+            *d = [99.0, 0.0, 0.0, 0.0];
         }
     }
 
@@ -586,10 +638,20 @@ impl VisualState {
         if playing {
             self.scene_cam_time += dt * (1.0 + 2.5 * build) * (0.3 + 1.2 * self.scene_settings.camera_movement);
         }
+        // 背景のサイバー都市は「都市」の情景か、情景を使わないときだけ出す
+        let city_target = match mix {
+            _ if !set.enabled => 1.0,
+            None => 1.0,
+            Some(m) => {
+                let c = |id: SceneId| if id == SceneId::RainyCity { 1.0 } else { 0.0 };
+                c(m.a) + (c(m.b) - c(m.a)) * m.k
+            }
+        };
+        self.city_vis += (city_target - self.city_vis) * (1.0 - (-dt / 0.8).exp());
         let Some(m) = mix else {
             self.current_scene = None;
             self.scene.misc = [1.0, 0.0, self.scene_cam_time, 0.0];
-            self.scene.atmo = [0.0, -1.0, 0.0, 0.0];
+            self.scene.atmo = [0.0, -1.0, self.city_vis, 0.0];
             self.scene.fog_col = [0.0; 4];
             self.scene.grade = [0.0, set.saturation, 1.0, 0.0];
             return;
@@ -621,11 +683,13 @@ impl VisualState {
             light_b: lb.light,
             grade,
             misc: [keep, strength, self.scene_cam_time, set.film_grain * pres],
-            atmo: [lk(la.rays, lb.rays) * strength, lk(la.fog_height, lb.fog_height), 0.0, 0.0],
+            atmo: [lk(la.rays, lb.rays) * strength, lk(la.fog_height, lb.fog_height), self.city_vis, 0.0],
             fog_col: [lk(la.fog[0], lb.fog[0]), lk(la.fog[1], lb.fog[1]), lk(la.fog[2], lb.fog[2]), lk(la.fog_amount, lb.fog_amount) * strength],
             ring: self.scene.ring,
             fg: self.scene.fg,
             melody: self.scene.melody,
+            hist: self.scene.hist,
+            drops: self.scene.drops,
         };
     }
 
@@ -858,6 +922,9 @@ impl VisualState {
             self.visual_time += dt * speed;
         }
 
+        if playing {
+            self.ring_surge = (self.ring_surge + dt * 1.6 * self.down_pulse) % 6283.1855;
+        }
         let mood = score.direction.mood;
         let g = &mut self.globals;
         g.res_time[2] = self.visual_time;
@@ -1100,4 +1167,13 @@ fn lerp3(a: [[f32; 3]; 3], b: [[f32; 3]; 3], k: f32) -> [[f32; 3]; 3] {
         }
     }
     o
+}
+
+/// 整数から 0..1 の決まった乱数を作る (位置の種)。
+fn unit_hash(i: u64, salt: u64) -> f32 {
+    let mut x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 29;
+    (x >> 40) as f32 / (1u64 << 24) as f32
 }

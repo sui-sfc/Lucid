@@ -1,5 +1,5 @@
 // 前景 (ワイヤーの代わりに選べる表現)。加算で最前面に重ねる。
-// 1 = 光の帯 (主旋律), 3 = 前ボケ, 4 = 万華鏡。0 (ワイヤー) と 2 (星座) はワイヤーの線画で描く。
+// 1 = 光の帯 (主旋律), 3 = 前ボケ, 4 = 万華鏡, 5 = 墨流し, 6 = 波紋, 7 = 光跡。0 (ワイヤー) と 2 (星座) はワイヤーの線画で描く。
 
 struct Globals {
     res_time: vec4<f32>,
@@ -37,6 +37,10 @@ struct SceneU {
     fg: vec4<f32>,
     // 主旋律の高さ 32 点 ([8] が現在)
     melody: array<vec4<f32>, 8>,
+    // 音量の履歴 32 点 ([0] が現在、0.125 秒ごとに過去へ)
+    hist: array<vec4<f32>, 8>,
+    // 直近の強拍: 経過秒, 強さ, 位置の種 x, y
+    drops: array<vec4<f32>, 6>,
 };
 @group(1) @binding(0) var<uniform> s: SceneU;
 
@@ -193,6 +197,142 @@ fn kaleido(p: vec2<f32>, t: f32, main: vec3<f32>, accent: vec3<f32>) -> vec3<f32
     return col * (0.7 + 0.6 * g.energy.x) * smoothstep(0.95, 0.75, r);
 }
 
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash2(i);
+    let b = hash2(i + vec2<f32>(1.0, 0.0));
+    let c = hash2(i + vec2<f32>(0.0, 1.0));
+    let d = hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fbm(p: vec2<f32>) -> f32 {
+    var v = 0.0;
+    var a = 0.5;
+    var q = p;
+    for (var i = 0; i < 4; i = i + 1) {
+        v = v + a * vnoise(q);
+        q = q * 2.03 + vec2<f32>(1.7, 9.2);
+        a = a * 0.5;
+    }
+    return v;
+}
+
+fn drop_center(d: vec4<f32>, aspect: f32) -> vec2<f32> {
+    return vec2<f32>((d.z * 2.0 - 1.0) * aspect * 0.75, (d.w * 2.0 - 1.0) * 0.6);
+}
+
+// 墨流し: 水面に浮いた墨の縞模様。強拍ごとに墨が落ち、縞を押し広げる (マーブリングの写像をそのまま逆にたどる)
+fn ink(p: vec2<f32>, aspect: f32, t: f32, main: vec3<f32>, accent: vec3<f32>, seed: f32) -> vec3<f32> {
+    var q = p;
+    var col = vec3<f32>(0.0);
+    // 新しい墨から順に: 中に入っていればその墨の輪、外なら押し広げられる前の位置へ戻す
+    for (var k = 0; k < 6; k = k + 1) {
+        let d = s.drops[k];
+        if (d.x > 40.0) {
+            break;
+        }
+        let c = drop_center(d, aspect);
+        let rad = (0.06 + 0.1 * d.y) * sqrt(min(d.x, 8.0) * 1.4 + 0.05);
+        let v = q - c;
+        let l2 = dot(v, v);
+        if (l2 < rad * rad) {
+            let l = sqrt(l2);
+            let tint = mix(accent, main, f32(k) / 5.0);
+            // 墨の縁と、内側の淡い同心の縞
+            let rim = neon(l - rad, 0.003);
+            let inner = neon(fract(l / rad * 3.0 - 0.15 * min(d.x, 4.0)) - 0.5, 0.05) * 0.12;
+            return tint * (rim * 0.9 + inner) * (1.0 - 0.1 * f32(k));
+        }
+        q = c + v * sqrt(1.0 - rad * rad / l2);
+    }
+    // 流れ: ゆっくり渦を巻く流れ場で縞をなびかせる
+    let flow = vec2<f32>(fbm(q * 1.1 + vec2<f32>(t * 0.03, seed * 7.0)), fbm(q * 1.1 + vec2<f32>(4.1, -t * 0.025))) - 0.5;
+    let w = q + flow * (0.35 + 0.4 * g.energy.x);
+    let stripes = w.y * 7.0 + 0.6 * sin(w.x * 1.7 + seed * 6.0);
+    let line = neon(fract(stripes) - 0.5, 0.035);
+    let band = floor(stripes);
+    let tint = mix(main, accent, 0.5 + 0.5 * sin(band * 1.7 + seed * 9.0));
+    col = tint * line * (0.16 + 0.22 * g.energy.x + 0.15 * g.beat.y);
+    return col;
+}
+
+// 波紋: 強拍ごとに水面へ輪が広がる。重なった所は干渉して明暗ができる
+fn ripples(p: vec2<f32>, aspect: f32, t: f32, main: vec3<f32>, accent: vec3<f32>) -> vec3<f32> {
+    var h = 0.0;
+    for (var k = 0; k < 6; k = k + 1) {
+        let d = s.drops[k];
+        if (d.x > 40.0) {
+            break;
+        }
+        let c = drop_center(d, aspect);
+        // 水面を少し斜めから見たように縦をつぶす
+        let v = (p - c) * vec2<f32>(1.0, 1.7);
+        let l = length(v);
+        let front = d.x * (0.32 + 0.12 * d.y);
+        let x = l - front;
+        let env = exp(-x * x * 140.0) * exp(-d.x * 0.45) * (0.6 + d.y) * 1.2;
+        // 外側ほど波長が長い (分散)
+        h = h + sin(x * (70.0 - 25.0 * clamp(d.x / 4.0, 0.0, 1.0))) * env;
+    }
+    let crest = smoothstep(0.1, 0.8, h);
+    let trough = smoothstep(0.1, 0.8, -h);
+    return main * crest * 0.6 + accent * trough * 0.25;
+}
+
+fn trail_pos(i: f32, tau: f32, ratio: f32, aspect: f32) -> vec2<f32> {
+    let ph = i * 1.13;
+    let ax = (0.3 + 0.09 * i) * aspect * 0.55;
+    let ay = 0.2 + 0.055 * i;
+    return vec2<f32>(ax * sin(tau * 0.5 + ph), 0.14 + ay * sin(tau * 0.5 * ratio + ph * 1.7));
+}
+
+fn seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+// 光跡: 光の点が軌道を回り、長時間露光のように尾を引く。軌道の形 (周波数比) はコードで変わる
+fn trails(p: vec2<f32>, aspect: f32, t: f32, main: vec3<f32>, accent: vec3<f32>) -> vec3<f32> {
+    var col = vec3<f32>(0.0);
+    let chord = fract(g.mood.w / TAU + 1.0);
+    let ratio = 1.0 + floor(chord * 4.0) * 0.25 + 0.5;
+    let speed = 0.9 + 1.2 * g.energy.x;
+    for (var i = 0; i < 7; i = i + 1) {
+        let fi = f32(i);
+        let now = t * speed * (1.0 + fi * 0.07);
+        var prev = trail_pos(fi, now, ratio, aspect);
+        // 粗い当たり判定で遠いものは飛ばす
+        if (length(p - prev) > 1.6) {
+            continue;
+        }
+        var best = 1e3;
+        var best_age = 1.0;
+        for (var j = 1; j < 24; j = j + 1) {
+            let age = f32(j) / 23.0;
+            let cur = trail_pos(fi, now - age * 3.4, ratio, aspect);
+            let d = seg_dist(p, prev, cur);
+            if (d < best) {
+                best = d;
+                best_age = age;
+            }
+            prev = cur;
+        }
+        let fade = pow(1.0 - best_age, 1.6);
+        let w = 0.0025 + 0.004 * (1.0 - best_age);
+        let c = mix(main, accent, fi / 6.0);
+        col = col + c * neon(best, w) * fade * 1.2;
+        let head = trail_pos(fi, now, ratio, aspect);
+        let dh = length(p - head);
+        col = col + mix(vec3<f32>(1.0), c, 0.4) * (0.012 / (dh + 0.012)) * smoothstep(0.25, 0.0, dh) * (0.5 + 1.2 * g.beat.y);
+    }
+    return col;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let id = s.fg.x;
@@ -212,8 +352,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         col = ribbons(p, aspect, t, main, accent);
     } else if (id > 2.5 && id < 3.5) {
         col = bokeh(p, t, main, accent, s.fg.z);
-    } else if (id > 3.5) {
+    } else if (id < 4.5) {
         col = kaleido(p - vec2<f32>(0.0, 0.14), t, main, accent);
+    } else if (id < 5.5) {
+        col = ink(p, aspect, t, main, accent, s.fg.z);
+    } else if (id < 6.5) {
+        col = ripples(p, aspect, t, main, accent);
+    } else {
+        col = trails(p, aspect, t, main, accent);
     }
     // 歌詞の帯は少し控えめに
     let lyric_band = smoothstep(0.60, 0.72, in.uv.y) * (1.0 - smoothstep(0.88, 0.97, in.uv.y));

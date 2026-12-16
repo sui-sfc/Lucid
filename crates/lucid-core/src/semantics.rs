@@ -104,10 +104,13 @@ pub enum RingStyle {
     Corona,
     /// 入れ子の多角形がコードで回る
     Geometric,
+    /// 年輪: 直前 4 秒の音量を同心円に刻む (外ほど古い)
+    TreeRings,
 }
 
 impl RingStyle {
-    pub const ALL: [RingStyle; 6] = [RingStyle::Spectrum, RingStyle::Twin, RingStyle::Wave, RingStyle::Dots, RingStyle::Corona, RingStyle::Geometric];
+    pub const ALL: [RingStyle; 7] =
+        [RingStyle::Spectrum, RingStyle::Twin, RingStyle::Wave, RingStyle::Dots, RingStyle::Corona, RingStyle::Geometric, RingStyle::TreeRings];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -117,6 +120,7 @@ impl RingStyle {
             RingStyle::Dots => "dots",
             RingStyle::Corona => "corona",
             RingStyle::Geometric => "geometric",
+            RingStyle::TreeRings => "tree_rings",
         }
     }
 
@@ -128,6 +132,7 @@ impl RingStyle {
             RingStyle::Dots => "粒子リング",
             RingStyle::Corona => "日食コロナ",
             RingStyle::Geometric => "幾何学",
+            RingStyle::TreeRings => "年輪",
         }
     }
 
@@ -155,11 +160,25 @@ pub enum ForegroundStyle {
     Bokeh,
     /// コードと拍で組み変わる光の万華鏡
     Kaleidoscope,
+    /// 墨流し: 音で流れる模様に、強拍ごとに墨が落ちて押し広げる
+    Ink,
+    /// 波紋: 強拍ごとに水面へ輪が広がり、重なって干渉する
+    Ripple,
+    /// 光跡: コードで形が変わる軌道を、長時間露光のように光が描く
+    Trails,
 }
 
 impl ForegroundStyle {
-    pub const ALL: [ForegroundStyle; 5] =
-        [ForegroundStyle::Wire, ForegroundStyle::Ribbon, ForegroundStyle::Constellation, ForegroundStyle::Bokeh, ForegroundStyle::Kaleidoscope];
+    pub const ALL: [ForegroundStyle; 8] = [
+        ForegroundStyle::Wire,
+        ForegroundStyle::Ribbon,
+        ForegroundStyle::Constellation,
+        ForegroundStyle::Bokeh,
+        ForegroundStyle::Kaleidoscope,
+        ForegroundStyle::Ink,
+        ForegroundStyle::Ripple,
+        ForegroundStyle::Trails,
+    ];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -168,6 +187,9 @@ impl ForegroundStyle {
             ForegroundStyle::Constellation => "constellation",
             ForegroundStyle::Bokeh => "bokeh",
             ForegroundStyle::Kaleidoscope => "kaleidoscope",
+            ForegroundStyle::Ink => "ink",
+            ForegroundStyle::Ripple => "ripple",
+            ForegroundStyle::Trails => "trails",
         }
     }
 
@@ -178,6 +200,9 @@ impl ForegroundStyle {
             ForegroundStyle::Constellation => "星座",
             ForegroundStyle::Bokeh => "前ボケ",
             ForegroundStyle::Kaleidoscope => "万華鏡",
+            ForegroundStyle::Ink => "墨流し",
+            ForegroundStyle::Ripple => "波紋",
+            ForegroundStyle::Trails => "光跡",
         }
     }
 
@@ -203,6 +228,7 @@ pub fn ring_for_song(music: &MusicFeatures, home_scene: SceneId, seed: u32) -> (
         0.2 + 0.3 * (1.0 - s.noisiness) + 0.1 * (1.0 - tempo),            // Dots
         0.15 + 0.35 * s.dynamic_range,                                    // Corona
         0.2 + 0.35 * s.harmonic_complexity + 0.15 * s.noisiness,          // Geometric
+        0.15 + 0.25 * (1.0 - tempo) + 0.3 * s.dynamic_range,              // TreeRings
     ];
     // 情景との相性
     match home_scene {
@@ -210,12 +236,15 @@ pub fn ring_for_song(music: &MusicFeatures, home_scene: SceneId, seed: u32) -> (
         SceneId::DeepOcean => v[2] += 0.2,
         SceneId::Sunset | SceneId::Mountain => v[4] += 0.2,
         SceneId::RainyCity | SceneId::AbstractVoid => v[5] += 0.15,
-        SceneId::Forest => v[3] += 0.1,
+        SceneId::Forest => {
+            v[3] += 0.1;
+            v[6] += 0.2;
+        }
     }
     for (x, y) in v.iter_mut().zip(j) {
         *x += y * 1.5;
     }
-    let best = |v: &[f32; 6]| (0..6).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap_or(0);
+    let best = |v: &[f32; 7]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap_or(0);
     let home = best(&v);
     // 山場は「開く」型 (コロナ・二重反転・幾何学) からホームと違うもの
     let mut w = v;
@@ -231,13 +260,19 @@ pub fn ring_for_song(music: &MusicFeatures, home_scene: SceneId, seed: u32) -> (
 pub fn foreground_for_song(lyrics: Option<&LyricsAnalysis>, music: &MusicFeatures, seed: u32) -> ForegroundStyle {
     let lyric_lines = lyrics.map(|l| l.lines.len()).unwrap_or(0);
     let pick = seed.rotate_left(13) % 4;
+    let s = &music.summary;
     if lyric_lines > 0 {
         if pick == 0 { ForegroundStyle::Constellation } else { ForegroundStyle::Wire }
-    } else if music.summary.vocal_presence > 0.45 {
-        ForegroundStyle::Ribbon
+    } else if s.vocal_presence > 0.45 {
+        // 歌はあるが歌詞が無い: 旋律を追う表現
+        if pick.is_multiple_of(2) { ForegroundStyle::Ribbon } else { ForegroundStyle::Trails }
+    } else if s.percussiveness > 0.55 {
+        // 打楽器が主役: 拍が形になる表現
+        if pick.is_multiple_of(2) { ForegroundStyle::Ripple } else { ForegroundStyle::Kaleidoscope }
     } else {
         match pick {
-            0 | 1 => ForegroundStyle::Ribbon,
+            0 => ForegroundStyle::Ink,
+            1 => ForegroundStyle::Trails,
             2 => ForegroundStyle::Kaleidoscope,
             _ => ForegroundStyle::Bokeh,
         }

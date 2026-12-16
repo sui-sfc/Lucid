@@ -231,7 +231,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         // 2. パララックス 2 層メガシティ・スカイライン
-        if (dy > 0.0 && dy < 0.72) {
+        // 都市は「雨の都市」の情景か、情景を使わないときだけ (それ以外の情景では消す)
+        let city_k = su.atmo.z;
+        if (dy > 0.0 && dy < 0.72 && city_k > 0.002) {
             // 遠景: 霧に霞む巨大メガストラクチャー + 点滅ビーコン
             let far_n = 26.0;
             let far_u = fract(in.uv.x + t * 0.004);
@@ -239,12 +241,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let far_fx = fract(far_u * far_n);
             let far_h = 0.10 + 0.34 * pow(hash2(vec2<f32>(far_id, 9.7)), 1.6);
             let in_far = step(0.18, far_fx) * step(far_fx, 0.82) * step(dy, far_h);
-            col = mix(col, bg * 0.55 + main * 0.05, in_far * 0.52);
+            col = mix(col, bg * 0.55 + main * 0.05, in_far * 0.52 * city_k);
             // 遠景ビルの屋上ビーコン (点滅するサイバー航空灯)
             let beacon_pos = vec2<f32>((far_fx - 0.5) * 0.8, (dy - far_h - 0.012) * 12.0);
             let beacon_blink = 0.35 + 0.65 * pow(0.5 + 0.5 * sin(t * 3.5 + far_id * 2.1), 4.0);
             let beacon = exp(-dot(beacon_pos, beacon_pos) * 55.0) * beacon_blink * step(0.55, hash2(vec2<f32>(far_id, 4.2)));
-            col = col + accent * beacon * 1.1;
+            col = col + accent * beacon * 1.1 * city_k;
 
             // 前景: 64 バンド FFT 連動のネオン EQ タワー群 (ビルごとの高さばらつきで都会的なシルエットに)
             let cols_n = 52.0;
@@ -256,13 +258,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let base_h = 0.03 + 0.13 * bldg_rnd * bldg_rnd;
             let bldg_h = base_h + sp * (0.14 + 0.18 * bldg_rnd) * (0.55 + 0.65 * energy + 0.25 * kick);
             let in_bldg = step(0.12, frac_x) * step(frac_x, 0.88) * step(dy, bldg_h);
-            col = mix(col, bg * 0.30, in_bldg * 0.84);
+            col = mix(col, bg * 0.30, in_bldg * 0.84 * city_k);
             let cap = smoothstep(0.012, 0.0, abs(dy - bldg_h)) * step(0.10, frac_x) * step(frac_x, 0.90);
-            col = col + mix(main, accent, sym_u) * cap * (0.95 + 1.45 * sp);
+            col = col + mix(main, accent, sym_u) * cap * (0.95 + 1.45 * sp) * city_k;
             let win_x = step(0.28, fract(frac_x * 4.0)) * step(fract(frac_x * 4.0), 0.72);
             let win_y = step(0.35, fract(dy * 46.0)) * step(fract(dy * 46.0), 0.72);
             let win_on = step(0.46 - 0.3 * energy, hash2(vec2<f32>(cell_x * 3.0 + floor(frac_x * 4.0), floor(dy * 46.0))));
-            col = col + mix(main, accent, win_on) * in_bldg * win_x * win_y * win_on * (0.30 + 0.58 * high);
+            col = col + mix(main, accent, win_on) * in_bldg * win_x * win_y * win_on * (0.30 + 0.58 * high) * city_k;
         }
 
         // 3. 3D パースペクティブ無限サイバーグリッド (奥行き補正で手前までカミソリのように鮮明)
