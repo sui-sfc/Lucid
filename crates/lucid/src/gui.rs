@@ -1076,6 +1076,7 @@ impl Gui {
             }
         });
         toggle_row(ui, pal, tr("歌詞を表示"), input.show_lyrics, UiAction::ToggleLyrics, out);
+        toggle_row(ui, pal, tr("次の歌詞を小さく表示"), input.visual_cfg.show_next_lyric, UiAction::ToggleNextLyric, out);
         toggle_row(ui, pal, tr("曲の展開に合わせた歌詞演出 (カットイン)"), input.lyric_kinetic, UiAction::ToggleLyricKinetic, out);
         toggle_row(ui, pal, tr("ステージで解析情報 (HUD) を表示"), input.show_hud, UiAction::ToggleHud, out);
         setting_row(ui, pal, tr("歌詞の位置"), |ui| {
@@ -1484,6 +1485,9 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                         ui.menu_button(tr("歌詞"), |ui| {
                             if ui.checkbox(&mut input.show_lyrics.clone(), tr("表示する")).clicked() {
                                 out.push(UiAction::ToggleLyrics);
+                            }
+                            if ui.checkbox(&mut input.visual_cfg.show_next_lyric.clone(), tr("次の歌詞")).clicked() {
+                                out.push(UiAction::ToggleNextLyric);
                             }
                             if ui.checkbox(&mut input.lyric_kinetic.clone(), tr("展開に合わせた演出")).clicked() {
                                 out.push(UiAction::ToggleLyricKinetic);

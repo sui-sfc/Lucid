@@ -959,6 +959,10 @@ impl App {
                 self.apply_scene_settings();
                 self.ui.notify(if self.cfg.visual.scene_layer { tr("情景: オン") } else { tr("情景: オフ") });
             }
+            UiAction::ToggleNextLyric => {
+                self.cfg.visual.show_next_lyric = !self.cfg.visual.show_next_lyric;
+                self.ui.notify(if self.cfg.visual.show_next_lyric { tr("次の歌詞: 表示") } else { tr("次の歌詞: 非表示") });
+            }
             UiAction::ToggleScanHud => {
                 self.cfg.visual.scan_hud = !self.cfg.visual.scan_hud;
                 self.ui.notify(if self.cfg.visual.scan_hud { tr("スキャン都市の計器表示: オン") } else { tr("スキャン都市の計器表示: オフ") });
@@ -1386,7 +1390,7 @@ impl App {
                     }
                     if self.show_lyrics {
                         text.lyric = lyric;
-                        text.next_line = next;
+                        text.next_line = if self.cfg.visual.show_next_lyric { next } else { None };
                     }
                     let idle = self.last_input.elapsed() > Duration::from_secs(5);
                     // Immersive と Desktop は UI を最小にするので解析情報も出さない
