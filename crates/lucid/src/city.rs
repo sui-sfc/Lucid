@@ -90,6 +90,8 @@ pub struct CityUniform {
     pub route: [f32; 4],
     /// 画面からワールドへの逆行列 (夜明けの空を描くため)
     pub inv_view_proj: [[f32; 4]; 4],
+    /// 区画を敷く中心 (x, z)。望遠・ドリーズームで遠くを見るときは見ている方へずらす (奥のビルが途切れないように)
+    pub focus: [f32; 4],
 }
 
 /// 走査の前線の形 (セクションごとに変える)。
@@ -1357,7 +1359,13 @@ impl CityPlan {
                     next = end;
                 }
                 let h = hash01(seed ^ (si as u32).wrapping_mul(977), k);
-                let kind = pick_shot(sc.kind, h, prev);
+                #[allow(unused_mut)]
+                let mut kind = pick_shot(sc.kind, h, prev);
+                // プレビュー用: 撮り方を固定して確かめる
+                #[cfg(test)]
+                if si > 0 && std::env::var("LUCID_SCAN_SHOT").is_ok_and(|v| v == "dolly") {
+                    kind = ShotKind::DollyZoom;
+                }
                 shots.push(Shot { start: t, end: next, kind, seed: hash_u32(seed ^ (si as u32) << 8 ^ k), scan: si, pivot: t, lift: 0.0 });
                 prev = [Some(kind), prev[0]];
                 t = next;
@@ -1901,6 +1909,13 @@ impl CityPlan {
                 None => [1.0, 0.0, 1e9, 0.0],
             },
             inv_view_proj: mat_inv(&vp),
+            focus: {
+                // 見ている点までの距離の 6 割 (最大 1 区画) だけ前へ。カメラのいる所は 5×5 の内側に残る
+                let fwd = norm(sub(look, eye));
+                let fh = norm([fwd[0], 0.0, fwd[2]]);
+                let d = (len(sub(look, eye)) * 0.6).min(2.0 * WORLD) * (1.0 - fwd[1].abs()).clamp(0.0, 1.0);
+                [eye[0] + fh[0] * d, eye[2] + fh[2] * d, 0.0, 0.0]
+            },
         };
         let bi = self.beat_times.partition_point(|&b| b <= t);
         let bpb = self.beats_per_bar.max(1) as usize;

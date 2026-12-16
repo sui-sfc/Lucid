@@ -248,7 +248,7 @@ impl CityPass {
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(u));
         // カメラのいる区画を中心に、近い順に敷く
         let span = 2.0 * crate::city::WORLD;
-        let (cx, cz) = ((u.cam[0] / span).round() as i32, (u.cam[2] / span).round() as i32);
+        let (cx, cz) = ((u.focus[0] / span).round() as i32, (u.focus[2] / span).round() as i32);
         let r = TILES / 2;
         let mut tiles: Vec<(i32, i32)> = (-r..=r).flat_map(|dx| (-r..=r).map(move |dz| (dx, dz))).collect();
         tiles.sort_by_key(|&(dx, dz)| dx * dx + dz * dz);

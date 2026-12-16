@@ -40,6 +40,8 @@ struct CityU {
     // 飛行ルート: 向き x, z, 郊外の始まり, 夜明け
     route: vec4<f32>,
     inv_view_proj: mat4x4<f32>,
+    // 区画を敷く中心 (CPU だけが使う)
+    focus: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> c: CityU;
