@@ -41,6 +41,10 @@ pub struct GuiInput<'a> {
     /// 読み込み中の曲と進捗メッセージ
     pub loading: Option<(&'a Path, &'a str)>,
     pub scanning: bool,
+    /// 裏で一括解析している曲と (終わった数, 全体)
+    pub batch_current: Option<&'a Path>,
+    pub batch_progress: Option<(usize, usize)>,
+    pub background_analysis: bool,
     pub scan_error: Option<&'a str>,
     pub volume: f32,
     pub muted: bool,
@@ -394,6 +398,10 @@ impl Gui {
                     if input.scanning {
                         ui.spinner();
                         ui.label(RichText::new("フォルダを読み込み中").color(pal.dim));
+                    } else if let Some((done, total)) = input.batch_progress {
+                        ui.spinner();
+                        ui.label(RichText::new(format!("裏で解析中 {done}/{total}")).color(pal.dim))
+                            .on_hover_text("未解析の曲を順に解析しています。設定 › ライブラリで止められます");
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let q = if input.queue.is_empty() { "キュー".to_string() } else { format!("キュー ({})", input.queue.len()) };
@@ -503,8 +511,9 @@ impl Gui {
     }
 
     fn effective_state(&self, input: &GuiInput, t: &LibraryTrack) -> AnalysisState {
-        match input.loading {
-            Some((p, _)) if p == t.path => AnalysisState::Analyzing,
+        match (input.loading, input.batch_current) {
+            (Some((p, _)), _) if p == t.path => AnalysisState::Analyzing,
+            (_, Some(p)) if p == t.path => AnalysisState::Analyzing,
             _ => t.analysis,
         }
     }
@@ -727,6 +736,7 @@ impl Gui {
             }
         });
         toggle_row(ui, pal, "サブフォルダも読み込む", input.recursive, UiAction::ToggleRecursive, out);
+        toggle_row(ui, pal, "未解析の曲を裏で解析しておく", input.background_analysis, UiAction::ToggleBackgroundAnalysis, out);
 
         section(ui, pal, "歌詞");
         toggle_row(ui, pal, "LRCLIB で同期歌詞を探す (曲名・アーティスト・長さを送信)", !input.offline, UiAction::ToggleOffline, out);

@@ -92,26 +92,11 @@ fn load(path: &Path, offline: bool, force: bool, send: &impl Fn(LoadEvent)) -> a
     let audio = decode::decode_file(path)?;
 
     let cache = cache_path(path);
-    let cached = (!force)
-        .then(|| cache.as_ref().and_then(|c| std::fs::read(c).ok()))
-        .flatten()
-        .and_then(|b| serde_json::from_slice::<VisualScore>(&b).ok())
-        .filter(|s| s.version == SCORE_VERSION);
+    let cached = (!force).then(|| read_cache(cache.as_deref())).flatten();
 
     let (score, from_cache) = match cached {
         Some(s) => (s, true),
-        None => {
-            let features = analysis::analyze(&audio, |stage| send(LoadEvent::Progress(format!("解析中: {stage}"))));
-            send(LoadEvent::Progress("歌詞を探しています…".into()));
-            let src = lyrics::find_lyrics(path, &audio.meta, audio.duration(), offline);
-            let lyr = src.map(|s| lyrics::analyze(s, audio.duration()));
-            let score = director::direct(&audio.meta, features, lyr);
-            if let Some(c) = &cache {
-                let _ = std::fs::create_dir_all(c.parent().unwrap());
-                let _ = std::fs::write(c, serde_json::to_vec(&score)?);
-            }
-            (score, false)
-        }
+        None => (analyze_and_cache(path, &audio, offline, cache.as_deref(), |m| send(LoadEvent::Progress(m)))?, false),
     };
     Ok(Loaded {
         path: path.to_path_buf(),
@@ -121,6 +106,41 @@ fn load(path: &Path, offline: bool, force: bool, send: &impl Fn(LoadEvent)) -> a
         score,
         from_cache,
     })
+}
+
+fn read_cache(cache: Option<&Path>) -> Option<VisualScore> {
+    let b = std::fs::read(cache?).ok()?;
+    serde_json::from_slice::<VisualScore>(&b).ok().filter(|s| s.version == SCORE_VERSION)
+}
+
+fn analyze_and_cache(path: &Path, audio: &decode::DecodedAudio, offline: bool, cache: Option<&Path>, progress: impl Fn(String)) -> anyhow::Result<VisualScore> {
+    let features = analysis::analyze(audio, |stage| progress(format!("解析中: {stage}")));
+    progress("歌詞を探しています…".into());
+    let src = lyrics::find_lyrics(path, &audio.meta, audio.duration(), offline);
+    let lyr = src.map(|s| lyrics::analyze(s, audio.duration()));
+    let score = director::direct(&audio.meta, features, lyr);
+    if let Some(c) = cache {
+        let _ = std::fs::create_dir_all(c.parent().unwrap());
+        let _ = std::fs::write(c, serde_json::to_vec(&score)?);
+    }
+    Ok(score)
+}
+
+/// 歌詞の演出が付いたか (無ければ「歌詞なし」)。
+pub fn score_has_lyrics(score: &VisualScore) -> bool {
+    score.lyrics.as_ref().is_some_and(|ly| !ly.lines.is_empty() || !ly.origin.is_empty())
+}
+
+/// 再生せずに解析だけしてキャッシュに保存する (ライブラリの裏での一括解析用)。
+/// 戻り値は歌詞の演出が付いたか。キャッシュが既にあれば解析しない。
+pub fn analyze_only(path: &Path, offline: bool) -> anyhow::Result<bool> {
+    let cache = cache_path(path);
+    if let Some(s) = read_cache(cache.as_deref()) {
+        return Ok(score_has_lyrics(&s));
+    }
+    let audio = decode::decode_file(path)?;
+    let score = analyze_and_cache(path, &audio, offline, cache.as_deref(), |_| {})?;
+    Ok(score_has_lyrics(&score))
 }
 
 /// パス・サイズ・更新日時から作ったキー。どれかが変われば再解析になる。

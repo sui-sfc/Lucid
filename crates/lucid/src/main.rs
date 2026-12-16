@@ -8,6 +8,7 @@
 
 mod art;
 mod audio_source;
+mod batch;
 mod config;
 mod gui;
 mod library;
@@ -49,6 +50,7 @@ enum AppEvent {
     Load(LoadEvent),
     Library(ScanResult),
     LlmTestDone(Result<String, String>),
+    Batch(batch::BatchEvent),
 }
 
 struct Song {
@@ -63,6 +65,8 @@ struct Song {
 struct App {
     proxy: EventLoopProxy<AppEvent>,
     cfg: Config,
+    batch: batch::BatchAnalyzer,
+    background_analysis: bool,
     offline: bool,
     llm_enabled: bool,
     llm_override: LlmConfig,
@@ -183,6 +187,7 @@ impl App {
         self.cfg.library.filter_lyrics = self.filter_lyrics;
         self.cfg.library.recursive = self.recursive;
         self.cfg.library.layout = if self.grid_layout { "grid".into() } else { "list".into() };
+        self.cfg.library.background_analysis = self.background_analysis;
         config::save_library(&self.cfg.library);
     }
 
@@ -218,6 +223,27 @@ impl App {
         }
         self.folders = db.folders().unwrap_or_default();
         self.recent = db.recent(12).unwrap_or_default();
+        self.refresh_batch();
+    }
+
+    /// 未解析の曲を裏の解析に回す (設定でオフなら止める)。
+    fn refresh_batch(&mut self) {
+        if !self.background_analysis {
+            self.batch.clear();
+            return;
+        }
+        let todo: Vec<PathBuf> = self.tracks.iter().filter(|t| t.analysis == AnalysisState::NotAnalyzed).map(|t| t.path.clone()).collect();
+        self.batch.set_queue(todo);
+    }
+
+    fn on_batch(&mut self, ev: batch::BatchEvent) {
+        self.batch.on_event(&ev);
+        if let batch::BatchEvent::Finished(path, state) = ev {
+            // 再生中の読み込みが先に結果を書いていれば、そちらを残す
+            if self.tracks.iter().any(|t| t.path == path && t.analysis == AnalysisState::NotAnalyzed) {
+                self.set_analysis(&path, state);
+            }
+        }
     }
 
     fn scan_all(&mut self) {
@@ -256,6 +282,7 @@ impl App {
             // DB が無いときはメモリ上で差し替える
             self.tracks.retain(|t| !t.path.starts_with(&res.folder));
             self.tracks.extend(res.tracks);
+            self.refresh_batch();
         }
         if self.scans_in_flight == 0 {
             self.ui.notify(format!("ライブラリを更新しました ({} 曲)", self.tracks.len().max(n)));
@@ -344,6 +371,7 @@ impl App {
         self.status = Some("解析の準備中…".into());
         self.llm_status = None;
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.batch.set_paused(true);
         let proxy = self.proxy.clone();
         let llm = self.llm_enabled.then(|| self.llm_override.clone());
         let opts = LoadOptions { offline: self.offline, force, llm, generation: self.generation.clone() };
@@ -354,6 +382,7 @@ impl App {
 
     fn on_loaded(&mut self, l: Loaded) {
         self.loading = false;
+        self.batch.set_paused(false);
         self.pending_path = None;
         let source: Box<dyn AudioSource> = Box::new(LocalAudioSource::new(l.samples.clone(), l.channels, l.sample_rate));
         // 記憶しているマスター音量を新しいトラックへ確実に引き継ぐ
@@ -362,7 +391,7 @@ impl App {
         source.set_playing(true);
         self.visual.reset_for(&l.score);
         self.status = None;
-        let has_lyrics = l.score.lyrics.as_ref().is_some_and(|ly| !ly.lines.is_empty() || !ly.origin.is_empty());
+        let has_lyrics = loader::score_has_lyrics(&l.score);
         self.set_analysis(&l.path, if has_lyrics { AnalysisState::Completed } else { AnalysisState::LyricsMissing });
         if let Some(db) = &self.db {
             let _ = db.record_play(&l.path);
@@ -538,6 +567,11 @@ impl App {
                 self.grid_layout = on;
                 self.save_library_prefs();
             }
+            UiAction::ToggleBackgroundAnalysis => {
+                self.background_analysis = !self.background_analysis;
+                self.save_library_prefs();
+                self.refresh_batch();
+            }
             UiAction::ToggleRecursive => {
                 self.recursive = !self.recursive;
                 if let Some(db) = &self.db {
@@ -651,6 +685,7 @@ impl App {
                 self.offline = !self.offline;
                 self.cfg.analysis.offline = self.offline;
                 config::save_offline(self.offline);
+                self.batch.set_offline(self.offline);
             }
             UiAction::Reanalyze => {
                 if let Some(p) = self.song.as_ref().map(|s| s.path.clone()) {
@@ -957,6 +992,9 @@ impl App {
                     now: now_playing,
                     loading: self.pending_path.as_deref().map(|p| (p, self.status.as_deref().unwrap_or(""))),
                     scanning: self.scans_in_flight > 0,
+                    batch_current: self.batch.current(),
+                    batch_progress: self.batch.progress(),
+                    background_analysis: self.background_analysis,
                     scan_error: self.scan_error.as_deref(),
                     volume: self.volume,
                     muted: self.muted,
@@ -1172,6 +1210,7 @@ impl ApplicationHandler<AppEvent> for App {
 
         // 登録フォルダを起動直後に読み直す (一覧は DB から先に出ている)
         self.scan_all();
+        self.refresh_batch();
         if let Some((p, force)) = self.initial.take() {
             if p.is_dir() {
                 self.add_folder(p);
@@ -1199,6 +1238,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 LoadEvent::Failed(e) => {
                     self.loading = false;
+                    self.batch.set_paused(false);
                     if let Some(p) = self.pending_path.take() {
                         self.set_analysis(&p, AnalysisState::Failed);
                     }
@@ -1207,6 +1247,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             },
             AppEvent::Library(res) => self.on_scanned(res),
+            AppEvent::Batch(ev) => self.on_batch(ev),
             AppEvent::LlmTestDone(res) => {
                 self.llm_test_status = Some(match res {
                     Ok(info) => format!("OK: {info}"),
@@ -1352,8 +1393,14 @@ fn main() -> anyhow::Result<()> {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x5eed_cafe) | 1;
 
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
+    let batch_proxy = event_loop.create_proxy();
+    let batch = batch::BatchAnalyzer::new(offline, move |ev| {
+        let _ = batch_proxy.send_event(AppEvent::Batch(ev));
+    });
     let mut app = App {
         proxy: event_loop.create_proxy(),
+        batch,
+        background_analysis: cfg.library.background_analysis,
         offline,
         llm_enabled,
         llm_override,

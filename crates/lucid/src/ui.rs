@@ -55,6 +55,7 @@ pub enum UiAction {
     ToggleFilterLyrics,
     SetGridLayout(bool),
     ToggleRecursive,
+    ToggleBackgroundAnalysis,
     QueueAdd(PathBuf),
     QueuePlayNext(PathBuf),
     QueueRemove(usize),

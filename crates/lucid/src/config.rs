@@ -206,11 +206,14 @@ pub struct LibraryConfig {
     pub recursive: bool,
     /// 一覧の表示形式: "list" | "grid"
     pub layout: String,
+    /// 未解析の曲を裏で順に解析しておく (既定 true)
+    #[serde(default = "default_true")]
+    pub background_analysis: bool,
 }
 
 impl Default for LibraryConfig {
     fn default() -> Self {
-        Self { folder: None, filter_lyrics: false, recursive: true, layout: "list".into() }
+        Self { folder: None, filter_lyrics: false, recursive: true, layout: "list".into(), background_analysis: true }
     }
 }
 
@@ -368,6 +371,10 @@ pub fn save(c: &Config) {
     if let (Some(dir), Ok(json)) = (p.parent(), serde_json::to_string_pretty(c)) {
         let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&p, json));
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[cfg(test)]
