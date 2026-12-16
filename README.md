@@ -13,6 +13,7 @@
 **[⬇ Windows 版をダウンロード (最新リリース)](https://github.com/sui-sfc/Lucid/releases/latest/download/lucid-windows-x64.zip)** ・ [リリース一覧](https://github.com/sui-sfc/Lucid/releases)
 
 - 設計と技術選定の解説: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 要件定義書 (今後の開発方針): [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)
 
 ### サイバーパンク音楽デッキ (NEURAL DECK / CONFIG)
 
@@ -187,6 +188,7 @@ crates/
   lucid/        Windows アプリ (再生・サイバーパンクデッキ UI・HDR 描画・歌詞表示)
 docs/
   ARCHITECTURE.md  設計と技術選定の解説
+  REQUIREMENTS.md  要件定義書 (今後の開発方針と受け入れ基準)
 ```
 
 ## ロードマップ
@@ -201,4 +203,7 @@ docs/
 - [x] ローカル LLM (Ollama / LM Studio / llama.cpp server) による音楽解析＋歌詞連動の絵コンテ＆自由図形 3D ワイヤー生成 (`custom` + 対称/回転体/放射/押し出し/スプライン補間)
 - [x] 先読み演出 (溜め・ドロップ・転調) と先読みセクションタイムライン HUD
 - [x] 2 段 HDR ピラミッドブルーム・色収差・グリッチのポストエフェクト、サイバーパンク空間モード、4 種のカラーテーマ
-- [ ] Spotify 対応 (WASAPI ループバック + Windows メディアセッション)。方針は ARCHITECTURE.md の 9 章
+- [ ] v0.2: 操作画面の刷新 (egui の Home / Library / Settings)・SQLite ライブラリ・再生キュー・API キーの資格情報マネージャー保存
+- [ ] v0.3: Scene Layer (雨の都市・深海・星空) と Wire の合成、感情ベクトルと情景の解析、Visual Score 画面
+- [ ] 将来: Spotify 等の外部プレイヤー連携 (WASAPI ループバック + Windows メディアセッション)。方針は ARCHITECTURE.md の 9 章
+- 詳細は [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) の 14 章
