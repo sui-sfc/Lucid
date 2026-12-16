@@ -1240,7 +1240,7 @@ mod preview_tests {
 
         // (名前, 画面, UI テーマ, グリッド, 映像モード, 映像テーマ, 時刻, Stage の操作 UI)
         #[allow(clippy::type_complexity)]
-        let shots: [(&str, ViewMode, UiTheme, bool, VisualMode, Theme, f64, bool); 8] = [
+        let shots: [(&str, ViewMode, UiTheme, bool, VisualMode, Theme, f64, bool); 11] = [
             ("20_home", ViewMode::Home, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 13.45, false),
             ("21_library_list", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
             ("22_library_grid_cyberpunk", ViewMode::Library, UiTheme::Cyberpunk, true, VisualMode::CyberGrid, Theme::Cyberpunk, 9.8, false),
@@ -1249,9 +1249,13 @@ mod preview_tests {
             ("11_cutin_left", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Cyberpunk, 2.2, false),
             ("12_stage_dock", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberGrid, Theme::Cyberpunk, 8.6, true),
             ("13_center_impact_blade", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberWire, Theme::NeonTokyo, 13.45, false),
+            ("25_library_en", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+            ("26_settings_en", ViewMode::Settings, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+            ("27_score_en", ViewMode::Score, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
         ];
 
         for (name, view, ui_theme, grid, mode, theme, target_t, show_dock) in shots {
+            crate::i18n::set_language(if name.ends_with("_en") { "en" } else { "ja" });
             let mut vs = VisualState::new();
             vs.set_mode(mode);
             vs.set_theme(theme);

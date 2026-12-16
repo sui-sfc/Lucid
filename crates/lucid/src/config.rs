@@ -296,11 +296,13 @@ pub struct GeneralConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_track: Option<PathBuf>,
     pub last_position: f64,
+    /// 表示言語: "auto" (OS に合わせる) | "ja" | "en"
+    pub language: String,
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
-        Self { default_view: "home".into(), window_mode: "remember".into(), window_size: None, resume_last: false, last_track: None, last_position: 0.0 }
+        Self { default_view: "home".into(), window_mode: "remember".into(), window_size: None, resume_last: false, last_track: None, last_position: 0.0, language: "auto".into() }
     }
 }
 

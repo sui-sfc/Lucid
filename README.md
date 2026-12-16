@@ -218,6 +218,6 @@ docs/
 - [x] v0.2: 操作画面の刷新 (egui の Home / Library / Settings・ミニプレイヤー)・SQLite ライブラリ (解析状態 5 種)・再生キュー・Standard / Cyberpunk テーマ・API キーの資格情報マネージャー保存・アルバムアート・裏での一括解析・出力デバイスの選択・リアルタイム Peak / Spectral Flux / Stereo Width
 - [x] Visual Score 画面 (閲覧・プレビュー)、サビ / C メロの推定と確からしさ、Stage の表示モード 4 種、描画と性能の設定、解析のキャンセル、GPU デバイスロストからの復帰
 - [ ] v0.3: Scene Layer (雨の都市・深海・星空) と Wire の合成、感情ベクトルと情景の解析
-- [ ] 表示言語の切り替え (日本語 / English)
+- [x] 表示言語の切り替え (自動 / 日本語 / English)
 - 外部プレイヤー連携は当面行いません
 - 詳細は [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) の 14 章

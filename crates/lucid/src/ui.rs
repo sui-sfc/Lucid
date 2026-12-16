@@ -76,6 +76,8 @@ pub enum UiAction {
     SetMotion(MotionLevel),
     SetUiTheme(UiTheme),
     SetDefaultView(ViewMode),
+    /// 表示言語 ("auto" | "ja" | "en")
+    SetLanguage(String),
     ToggleLyricKinetic,
     ToggleLyrics,
     ToggleHud,

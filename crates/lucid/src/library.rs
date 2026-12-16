@@ -4,6 +4,7 @@
 //! 同名の `.lrc` / `.txt` 歌詞ファイルの有無を調べる。結果は `library_db` で SQLite に保存する。
 //! 歌詞の有無による絞り込みは表示側のフィルタで行う (要件定義書 8.5)。
 
+use crate::i18n::tr;
 use lucid_core::decode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -77,11 +78,11 @@ impl AnalysisState {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::NotAnalyzed => "未解析",
-            Self::Analyzing => "解析中",
-            Self::Completed => "解析済み",
-            Self::LyricsMissing => "歌詞なし",
-            Self::Failed => "解析失敗",
+            Self::NotAnalyzed => tr("未解析"),
+            Self::Analyzing => tr("解析中"),
+            Self::Completed => tr("解析済み"),
+            Self::LyricsMissing => tr("歌詞なし"),
+            Self::Failed => tr("解析失敗"),
         }
     }
 }
@@ -157,7 +158,7 @@ pub fn spawn_scan(
 pub fn scan_folder_sync(root: &Path, recursive: bool, lyrics_only: bool, gen_counter: &AtomicU64, my_gen: u64) -> ScanResult {
     let mut res = ScanResult { folder: root.to_path_buf(), tracks: Vec::new(), error: None };
     if !root.is_dir() {
-        res.error = Some(format!("フォルダが見つかりません: {}", root.display()));
+        res.error = Some(trf!("フォルダが見つかりません: {}", root.display()));
         return res;
     }
 
