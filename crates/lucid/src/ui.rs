@@ -146,6 +146,7 @@ pub enum UiAction {
     ToggleScanHud,
     ToggleScanLyrics,
     ToggleScanRoute,
+    ToggleNextLyric,
     /// 既定の情景 ("auto" または Scene ID)
     SetDefaultScene(String),
     /// 情景・画質の数値設定

@@ -1011,14 +1011,12 @@ impl Gui {
                 }
             }
         });
-        toggle_row(ui, pal, tr("前景 (歌詞に合わせて動く最前面の表現。W キーでも切り替え)"), input.wire_on, UiAction::ToggleWire, out);
-        setting_row(ui, pal, tr("前景の種類"), |ui| {
-            ui.add_enabled_ui(input.wire_on, |ui| foreground_choices(ui, input.foreground, out));
-        });
+        let fg_on = foreground_on(input);
+        setting_row(ui, pal, tr("前景 (歌詞に合わせて動く最前面の表現。W キーでも切り替え)"), |ui| foreground_choices(ui, input.foreground, fg_on, out));
         setting_row(ui, pal, tr("中央のリング"), |ui| ring_choices(ui, input.ring, out));
         setting_row(ui, pal, tr("前景の強さ"), |ui| {
             let mut v = input.wire_intensity;
-            let r = ui.add_enabled(input.wire_on, egui::Slider::new(&mut v, 0.0..=1.5).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)));
+            let r = ui.add_enabled(fg_on, egui::Slider::new(&mut v, 0.0..=1.5).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)));
             if r.changed() {
                 out.push(UiAction::SetWireIntensity(v));
             }
@@ -1080,6 +1078,7 @@ impl Gui {
             }
         });
         toggle_row(ui, pal, tr("歌詞を表示"), input.show_lyrics, UiAction::ToggleLyrics, out);
+        toggle_row(ui, pal, tr("次の歌詞を小さく表示"), input.visual_cfg.show_next_lyric, UiAction::ToggleNextLyric, out);
         toggle_row(ui, pal, tr("曲の展開に合わせた歌詞演出 (カットイン)"), input.lyric_kinetic, UiAction::ToggleLyricKinetic, out);
         toggle_row(ui, pal, tr("ステージで解析情報 (HUD) を表示"), input.show_hud, UiAction::ToggleHud, out);
         setting_row(ui, pal, tr("歌詞の位置"), |ui| {
@@ -1474,17 +1473,13 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                             }
                         });
                         ui.menu_button(tr("前景"), |ui| {
-                            if ui.checkbox(&mut input.wire_on.clone(), tr("表示する (W)")).clicked() {
-                                out.push(UiAction::ToggleWire);
-                            }
+                            let fg_on = foreground_on(input);
+                            ui.vertical(|ui| foreground_choices(ui, input.foreground, fg_on, out));
+                            ui.separator();
                             let mut v = input.wire_intensity;
-                            if ui.add_enabled(input.wire_on, egui::Slider::new(&mut v, 0.0..=1.5).text(tr("強さ")).custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
+                            if ui.add_enabled(fg_on, egui::Slider::new(&mut v, 0.0..=1.5).text(tr("強さ")).custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
                                 out.push(UiAction::SetWireIntensity(v));
                             }
-                            ui.separator();
-                            ui.add_enabled_ui(input.wire_on, |ui| {
-                                ui.vertical(|ui| foreground_choices(ui, input.foreground, out));
-                            });
                         });
                         ui.menu_button(tr("リング"), |ui| {
                             ui.vertical(|ui| ring_choices(ui, input.ring, out));
@@ -1492,6 +1487,9 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                         ui.menu_button(tr("歌詞"), |ui| {
                             if ui.checkbox(&mut input.show_lyrics.clone(), tr("表示する")).clicked() {
                                 out.push(UiAction::ToggleLyrics);
+                            }
+                            if ui.checkbox(&mut input.visual_cfg.show_next_lyric.clone(), tr("次の歌詞")).clicked() {
+                                out.push(UiAction::ToggleNextLyric);
                             }
                             if ui.checkbox(&mut input.lyric_kinetic.clone(), tr("展開に合わせた演出")).clicked() {
                                 out.push(UiAction::ToggleLyricKinetic);
@@ -2026,16 +2024,24 @@ fn apply_style(ctx: &egui::Context, theme: UiTheme) {
     });
 }
 
-/// 前景の型の選択肢 (自動 = 曲ごとに Visual Score が選ぶ)。
-fn foreground_choices(ui: &mut egui::Ui, current: &str, out: &mut Vec<UiAction>) {
+/// 前景を描くか (W キーのオフと「なし」のどちらでも消える)。
+fn foreground_on(input: &GuiInput) -> bool {
+    input.wire_on && input.foreground != "off"
+}
+
+/// 前景の型の選択肢 (自動 = 曲ごとに Visual Score が選ぶ、最後の「なし」で消す)。
+fn foreground_choices(ui: &mut egui::Ui, current: &str, on: bool, out: &mut Vec<UiAction>) {
     use lucid_core::semantics::ForegroundStyle;
-    if ui.selectable_label(current == "auto", tr("自動")).on_hover_text(tr("曲の雰囲気に合わせて選ぶ")).clicked() {
+    if ui.selectable_label(on && current == "auto", tr("自動")).on_hover_text(tr("曲の雰囲気に合わせて選ぶ")).clicked() {
         out.push(UiAction::SetForeground("auto".into()));
     }
     for f in ForegroundStyle::ALL {
-        if ui.selectable_label(current == f.key(), tr(f.label_ja())).clicked() {
+        if ui.selectable_label(on && current == f.key(), tr(f.label_ja())).clicked() {
             out.push(UiAction::SetForeground(f.key().into()));
         }
+    }
+    if ui.selectable_label(!on, tr("なし")).clicked() {
+        out.push(UiAction::SetForeground("off".into()));
     }
 }
 

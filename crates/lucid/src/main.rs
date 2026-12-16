@@ -933,13 +933,20 @@ impl App {
             }
             UiAction::ToggleWire => {
                 self.cfg.visual.wire_layer = !self.cfg.visual.wire_layer;
+                // 「なし」を選んでいた状態から W で戻したらワイヤーにする
+                if self.cfg.visual.wire_layer && self.cfg.visual.foreground == "off" {
+                    self.cfg.visual.foreground = "wire".into();
+                }
                 self.visual.wire_user = self.cfg.visual.wire_scale();
                 self.visual.scene_settings = self.cfg.visual.scene_settings();
                 self.ui.notify(if self.cfg.visual.wire_layer { tr("前景: オン") } else { tr("前景: オフ") });
                 self.save_visual_prefs();
             }
             UiAction::SetForeground(k) => {
+                // 「なし」以外を選んだら前景を表示に戻す (W キーで消していた場合も)
+                self.cfg.visual.wire_layer = k != "off";
                 self.cfg.visual.foreground = k;
+                self.visual.wire_user = self.cfg.visual.wire_scale();
                 self.apply_scene_settings();
             }
             UiAction::SetRing(k) => {
@@ -961,6 +968,10 @@ impl App {
                 self.cfg.visual.scan_route = !self.cfg.visual.scan_route;
                 self.ui.notify(if self.cfg.visual.scan_route { tr("スキャン都市の飛行ルート: オン") } else { tr("スキャン都市の飛行ルート: オフ") });
                 self.save_visual_prefs();
+            }
+            UiAction::ToggleNextLyric => {
+                self.cfg.visual.show_next_lyric = !self.cfg.visual.show_next_lyric;
+                self.ui.notify(if self.cfg.visual.show_next_lyric { tr("次の歌詞: 表示") } else { tr("次の歌詞: 非表示") });
             }
             UiAction::ToggleScanHud => {
                 self.cfg.visual.scan_hud = !self.cfg.visual.scan_hud;
@@ -1391,7 +1402,7 @@ impl App {
                     }
                     if self.show_lyrics {
                         text.lyric = lyric;
-                        text.next_line = next;
+                        text.next_line = if self.cfg.visual.show_next_lyric { next } else { None };
                     }
                     let idle = self.last_input.elapsed() > Duration::from_secs(5);
                     // Immersive と Desktop は UI を最小にするので解析情報も出さない

@@ -80,6 +80,8 @@ pub struct VisualConfig {
     pub show_hud: bool,
     /// 歌詞を表示する
     pub show_lyrics: bool,
+    /// 現在の歌詞の下に次の行を小さく表示する (既定 true)
+    pub show_next_lyric: bool,
     /// 操作画面の UI テーマ: "standard" | "cyberpunk"
     pub ui_theme: String,
     /// 情景レイヤー (Scene Layer) を描く
@@ -173,6 +175,7 @@ impl Default for VisualConfig {
             scan_lyrics: true,
             scan_route: true,
             show_lyrics: true,
+            show_next_lyric: true,
             ui_theme: "standard".into(),
             scene_layer: true,
             scene: "auto".into(),
@@ -669,6 +672,7 @@ mod tests {
         assert_eq!(cfg.visual.mode, "aurora");
         assert!(cfg.visual.show_hud);
         assert!(cfg.visual.show_lyrics);
+        assert!(cfg.visual.show_next_lyric);
         assert!(!cfg.library.filter_lyrics);
         assert!((cfg.audio.volume - 0.85).abs() < 1e-6);
     }

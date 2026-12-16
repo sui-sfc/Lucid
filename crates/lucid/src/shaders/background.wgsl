@@ -135,7 +135,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let brk = g.mood.z;
     let arousal = g.mood.y;
     let beat_pulse = g.beat.y;
-    let bar_phase = g.beat.z;
     let down_pulse = g.beat.w;
 
     let noisiness = g.cyber.x;
@@ -320,9 +319,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let sp_ring = sample_spec(mirrored);
 
         let arc_r1 = 0.44 + 0.025 * beat_pulse - 0.06 * build;
-        let arc_mask1 = step(0.24, fract((hang + t * 0.45 + bar_phase * 1.57) / 1.5707963));
+        // 小節内の位相は毎小節 0 に戻って弧が飛ぶので、累積した加速角 (atmo.w) を使う
+        let arc_mask1 = step(0.24, fract((hang + t * 0.45 + su.atmo.w) / 1.5707963));
         let arc1 = smoothstep(0.0045, 0.001, abs(hr - arc_r1)) * arc_mask1;
-        col = col + main * arc1 * (0.38 + 0.55 * vocal + 0.45 * beat_pulse + 0.35 * novelty);
+        // 中央のリングを「なし」にしたら、この弧も一緒に消す
+        col = col + main * arc1 * (0.38 + 0.55 * vocal + 0.45 * beat_pulse + 0.35 * novelty) * su.ring.w;
 
         let ring_r = 0.52 + 0.03 * low - 0.08 * build;
         let bar_h = 0.016 + sp_ring * mix(0.11, 0.25, grid_mode) * (0.52 + energy);
