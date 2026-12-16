@@ -1182,6 +1182,7 @@ mod preview_tests {
                     lyric_kinetic: true,
                     show_lyrics: true,
                     show_hud: true,
+                    stage: &Default::default(),
                     llm_enabled: true,
                     llm_endpoint: "http://localhost:11434",
                     llm_model: "qwen3:8b",

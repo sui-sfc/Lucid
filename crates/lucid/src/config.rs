@@ -270,6 +270,34 @@ pub fn save_performance(p: &PerformanceConfig) {
     update(|c| c.performance = p);
 }
 
+/// Visual Stage の表示 (要件定義書 8.6)。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StageConfig {
+    /// 表示モード: "standard" | "immersive" | "fullscreen" | "desktop"
+    pub display: String,
+    /// 歌詞の位置: "bottom" | "center"
+    pub lyrics_position: String,
+    /// Desktop モードの小窓の大きさ (論理ピクセル)
+    pub desktop_size: [f64; 2],
+    /// Desktop モードの小窓の位置 (物理ピクセル)。None は右下
+    pub desktop_pos: Option<[i32; 2]>,
+}
+
+impl Default for StageConfig {
+    fn default() -> Self {
+        Self { display: "standard".into(), lyrics_position: "bottom".into(), desktop_size: [480.0, 270.0], desktop_pos: None }
+    }
+}
+
+pub const STAGE_DISPLAYS: [(&str, &str); 4] =
+    [("standard", "Standard"), ("immersive", "Immersive"), ("fullscreen", "Fullscreen"), ("desktop", "Desktop")];
+
+pub fn save_stage(s: &StageConfig) {
+    let s = s.clone();
+    update(|c| c.stage = s);
+}
+
 /// 解析・ネットワーク歌詞取得の保存設定。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -302,6 +330,9 @@ pub struct Config {
     /// 描画と性能
     #[serde(default)]
     pub performance: PerformanceConfig,
+    /// Visual Stage の表示
+    #[serde(default)]
+    pub stage: StageConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -7,7 +7,7 @@ use crate::art::ArtCache;
 #[path = "gui_score.rs"]
 mod score_view;
 pub use score_view::ScoreView;
-use crate::config::{AI_PROVIDERS, GeneralConfig, MotionLevel, PerformanceConfig, RepeatMode, UiTheme};
+use crate::config::{AI_PROVIDERS, GeneralConfig, MotionLevel, PerformanceConfig, RepeatMode, STAGE_DISPLAYS, StageConfig, UiTheme};
 use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
 use crate::library_db::Folder;
 use crate::render::GuiFrame;
@@ -79,6 +79,8 @@ pub struct GuiInput<'a> {
     pub lyric_kinetic: bool,
     pub show_lyrics: bool,
     pub show_hud: bool,
+    /// Stage の表示モードと歌詞の位置
+    pub stage: &'a StageConfig,
     pub llm_enabled: bool,
     pub llm_endpoint: &'a str,
     pub llm_model: &'a str,
@@ -334,9 +336,22 @@ impl Gui {
         let pal = Pal::of(input.ui_theme);
         if input.view == ViewMode::Stage {
             // Stage でも同じナビゲーションとミニプレイヤーを重ねる。操作がなければフェードアウトする
+            let desktop = input.stage.display == "desktop";
             if self.stage_chrome(ui, input) {
-                nav_panel(ui, input, &pal, out);
-                mini_player(ui, input, &pal, &mut self.art, out);
+                if desktop {
+                    desktop_bar(ui, input, &pal, self.stage_chrome, out);
+                } else {
+                    nav_panel(ui, input, &pal, out);
+                    mini_player(ui, input, &pal, &mut self.art, out);
+                    stage_quick_panel(ui, input, &pal, self.stage_chrome, out);
+                }
+            }
+            // Desktop モードは枠のない小窓なので、映像をドラッグしてウィンドウを動かす
+            if desktop {
+                let (pressed, over_ui) = ui.ctx().input(|i| (i.pointer.primary_pressed(), i.pointer.latest_pos()));
+                if pressed && over_ui.is_some_and(|p| ui.ctx().layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background)) {
+                    out.push(UiAction::DragWindow);
+                }
             }
             if let Some(msg) = input.toast {
                 toast(ui, &pal, msg);
@@ -368,9 +383,14 @@ impl Gui {
             self.last_move = now;
         }
         let screen = ui.max_rect();
-        let near_edge = pos.is_some_and(|p| p.x < 90.0 || p.y > screen.max.y - 100.0);
+        let near_edge = pos.is_some_and(|p| {
+            p.x < 90.0 || p.y > screen.max.y - 100.0 || (p.x > screen.max.x - 420.0 && p.y < 80.0)
+        });
         let playing = input.now.as_ref().is_some_and(|n| n.playing);
-        let want = self.stage_chrome_override.unwrap_or(near_edge || now - self.last_move < 3.0 || !playing);
+        // Immersive は UI を最小にするため、画面の端にカーソルを寄せたときだけ出す
+        let moved = input.stage.display != "immersive" && now - self.last_move < 3.0;
+        let menu_open = egui::Popup::is_any_open(ui.ctx());
+        let want = self.stage_chrome_override.unwrap_or(near_edge || moved || menu_open || !playing);
         self.stage_chrome = match self.stage_chrome_override {
             Some(_) => f32::from(want),
             None => ui.ctx().animate_bool_with_time(egui::Id::unique("stage-chrome"), want, if want { 0.15 } else { 0.6 }),
@@ -841,6 +861,20 @@ impl Gui {
         toggle_row(ui, pal, "歌詞を表示", input.show_lyrics, UiAction::ToggleLyrics, out);
         toggle_row(ui, pal, "曲の展開に合わせた歌詞演出 (カットイン)", input.lyric_kinetic, UiAction::ToggleLyricKinetic, out);
         toggle_row(ui, pal, "ステージで解析情報 (HUD) を表示", input.show_hud, UiAction::ToggleHud, out);
+        setting_row(ui, pal, "歌詞の位置", |ui| {
+            for (k, l) in [("bottom", "下部"), ("center", "中央")] {
+                if ui.selectable_label(input.stage.lyrics_position == k, l).clicked() {
+                    out.push(UiAction::SetLyricsPosition(k.into()));
+                }
+            }
+        });
+        setting_row(ui, pal, "ステージの表示", |ui| {
+            for (k, l) in STAGE_DISPLAYS {
+                if ui.selectable_label(input.stage.display == k, l).on_hover_text(stage_display_help(k)).clicked() {
+                    out.push(UiAction::SetStageDisplay(k.into()));
+                }
+            }
+        });
 
         section(ui, pal, "描画と性能");
         setting_row(ui, pal, "FPS の上限", |ui| {
@@ -1148,6 +1182,119 @@ fn nav_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, out: &mut Vec<UiAct
         });
     let over = resp.response.contains_pointer() || ui.ctx().pointer_hover_pos().is_some_and(|p| resp.response.rect.contains(p));
     ui.ctx().data_mut(|d| d.insert_temp(id, over));
+}
+
+fn stage_display_help(k: &str) -> &'static str {
+    match k {
+        "immersive" => "操作 UI と解析情報を隠し、画面の端にカーソルを寄せたときだけ出す",
+        "fullscreen" => "ステージを開くと全画面にする",
+        "desktop" => "小さな常時最前面のウィンドウにする。映像をドラッグで移動",
+        _ => "マウスを動かすと操作 UI を出す",
+    }
+}
+
+/// Stage 右上: 表示モード・映像・設定への入口 (要件定義書 8.6)。
+fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32, out: &mut Vec<UiAction>) {
+    egui::Area::new(egui::Id::unique("stage-quick"))
+        .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 16.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ui.ctx(), |ui| {
+            ui.multiply_opacity(alpha);
+            egui::Frame::NONE
+                .fill(pal.panel.gamma_multiply(0.92))
+                .stroke(Stroke::new(1.0, pal.line))
+                .corner_radius(CornerRadius::same(pal.radius))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.menu_button(format!("映像: {}", input.mode.label()), |ui| {
+                            for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora] {
+                                if ui.selectable_label(input.mode == m, m.label()).clicked() {
+                                    out.push(UiAction::SetMode(m));
+                                }
+                            }
+                            ui.separator();
+                            for t in [Theme::Original, Theme::Cyberpunk, Theme::NeonTokyo, Theme::Matrix] {
+                                if ui.selectable_label(input.theme == t, t.label()).clicked() {
+                                    out.push(UiAction::SetTheme(t));
+                                }
+                            }
+                            ui.separator();
+                            for f in [FxLevel::Minimal, FxLevel::Normal, FxLevel::Overdrive] {
+                                if ui.selectable_label(input.fx == f, f.label()).clicked() {
+                                    out.push(UiAction::SetFx(f));
+                                }
+                            }
+                        });
+                        ui.menu_button("歌詞", |ui| {
+                            if ui.checkbox(&mut input.show_lyrics.clone(), "表示する").clicked() {
+                                out.push(UiAction::ToggleLyrics);
+                            }
+                            if ui.checkbox(&mut input.lyric_kinetic.clone(), "展開に合わせた演出").clicked() {
+                                out.push(UiAction::ToggleLyricKinetic);
+                            }
+                            ui.separator();
+                            for (k, l) in [("bottom", "下部"), ("center", "中央")] {
+                                if ui.selectable_label(input.stage.lyrics_position == k, l).clicked() {
+                                    out.push(UiAction::SetLyricsPosition(k.into()));
+                                }
+                            }
+                        });
+                        let cur = STAGE_DISPLAYS.iter().find(|(k, _)| *k == input.stage.display).map_or("Standard", |d| d.1);
+                        ui.menu_button(format!("表示: {cur}"), |ui| {
+                            for (k, l) in STAGE_DISPLAYS {
+                                if ui.selectable_label(input.stage.display == k, l).on_hover_text(stage_display_help(k)).clicked() {
+                                    out.push(UiAction::SetStageDisplay(k.into()));
+                                }
+                            }
+                            ui.separator();
+                            if ui.checkbox(&mut input.show_hud.clone(), "解析情報 (HUD)").clicked() {
+                                out.push(UiAction::ToggleHud);
+                            }
+                        });
+                        if icon_button(ui, pal, "⚙", false, "設定").clicked() {
+                            out.push(UiAction::SwitchView(ViewMode::Settings));
+                        }
+                    });
+                });
+        });
+}
+
+/// Desktop モードの小窓に重ねる最小限の操作。
+fn desktop_bar(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32, out: &mut Vec<UiAction>) {
+    egui::Area::new(egui::Id::unique("desktop-bar"))
+        .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ui.ctx(), |ui| {
+            ui.multiply_opacity(alpha);
+            egui::Frame::NONE
+                .fill(pal.panel.gamma_multiply(0.9))
+                .stroke(Stroke::new(1.0, pal.line))
+                .corner_radius(CornerRadius::same(pal.radius))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let playing = input.now.as_ref().is_some_and(|n| n.playing);
+                        if icon_button(ui, pal, "⏮", false, "前の曲").clicked() {
+                            out.push(UiAction::PrevTrack);
+                        }
+                        if icon_button(ui, pal, if playing { "⏸" } else { "▶" }, true, "再生 / 一時停止").clicked() {
+                            out.push(UiAction::TogglePlay);
+                        }
+                        if icon_button(ui, pal, "⏭", false, "次の曲").clicked() {
+                            out.push(UiAction::NextTrack);
+                        }
+                        if icon_button(ui, pal, "⛶", false, "Standard 表示に戻す").clicked() {
+                            out.push(UiAction::SetStageDisplay("standard".into()));
+                        }
+                        if icon_button(ui, pal, "✕", false, "ステージを閉じる").clicked() {
+                            out.push(UiAction::ExitStage);
+                        }
+                    });
+                });
+        });
 }
 
 fn mini_player(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, arts: &mut ArtCache, out: &mut Vec<UiAction>) {

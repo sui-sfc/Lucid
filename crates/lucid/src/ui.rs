@@ -96,6 +96,12 @@ pub enum UiAction {
     SetWindowMode(String),
     ToggleResumeLast,
     ToggleSendMusic,
+    /// Stage の表示モード ("standard" | "immersive" | "fullscreen" | "desktop")
+    SetStageDisplay(String),
+    /// 歌詞の位置 ("bottom" | "center")
+    SetLyricsPosition(String),
+    /// 枠のないウィンドウをドラッグで動かす
+    DragWindow,
     ToggleOffline,
     Reanalyze,
 }

@@ -141,6 +141,15 @@ struct App {
     last_input: Instant,
     last_frame: Instant,
     rng_state: u64,
+    /// Desktop モードに入る前のウィンドウの状態 (戻すときに使う)
+    desktop_restore: Option<WindowRestore>,
+}
+
+/// Desktop モード (小型の常時最前面ウィンドウ) から戻すための、元のウィンドウの状態。
+struct WindowRestore {
+    pos: Option<winit::dpi::PhysicalPosition<i32>>,
+    size: winit::dpi::PhysicalSize<u32>,
+    maximized: bool,
 }
 
 impl App {
@@ -215,7 +224,15 @@ impl App {
             self.output_devices = player::output_devices();
             self.cache_bytes = loader::cache_usage();
         }
+        let leaving_stage = self.ui.view == ViewMode::Stage;
+        if leaving_stage
+            && let Some(w) = &self.window
+            && w.fullscreen().is_some()
+        {
+            w.set_fullscreen(None);
+        }
         self.ui.set_view(v);
+        self.apply_stage_window();
     }
 
     fn exit_stage(&mut self) {
@@ -226,6 +243,58 @@ impl App {
         }
         let back = if self.prev_view == ViewMode::Stage { ViewMode::Home } else { self.prev_view };
         self.ui.set_view(back);
+        self.apply_stage_window();
+    }
+
+    /// Stage の表示モードに合わせてウィンドウを変える (要件定義書 8.6)。
+    /// Fullscreen は全画面に、Desktop は枠のない小さな常時最前面の窓にする。Stage を出たら元に戻す。
+    fn apply_stage_window(&mut self) {
+        use winit::dpi::{LogicalSize, PhysicalPosition};
+        use winit::window::WindowLevel;
+        let Some(w) = self.window.clone() else { return };
+        let in_stage = self.ui.view == ViewMode::Stage;
+        let display = self.cfg.stage.display.as_str();
+        let want_desktop = in_stage && display == "desktop";
+        if want_desktop && self.desktop_restore.is_none() {
+            self.desktop_restore = Some(WindowRestore { pos: w.outer_position().ok(), size: w.inner_size(), maximized: w.is_maximized() });
+            w.set_fullscreen(None);
+            w.set_maximized(false);
+            w.set_decorations(false);
+            w.set_window_level(WindowLevel::AlwaysOnTop);
+            let [dw, dh] = self.cfg.stage.desktop_size;
+            let _ = w.request_inner_size(LogicalSize::new(dw.clamp(240.0, 1600.0), dh.clamp(135.0, 900.0)));
+            let pos = self.cfg.stage.desktop_pos.map(|[x, y]| PhysicalPosition::new(x, y)).or_else(|| {
+                // 既定は今のモニターの右下
+                let m = w.current_monitor()?;
+                let (mp, ms, sf) = (m.position(), m.size(), m.scale_factor());
+                let (pw, ph) = ((dw * sf) as i32, (dh * sf) as i32);
+                let margin = (32.0 * sf) as i32;
+                Some(PhysicalPosition::new(mp.x + ms.width as i32 - pw - margin, mp.y + ms.height as i32 - ph - margin * 2))
+            });
+            if let Some(p) = pos {
+                w.set_outer_position(p);
+            }
+        } else if !want_desktop && let Some(r) = self.desktop_restore.take() {
+            // 小窓の位置と大きさを覚えておく
+            if let Ok(p) = w.outer_position() {
+                self.cfg.stage.desktop_pos = Some([p.x, p.y]);
+            }
+            let s = w.inner_size().to_logical::<f64>(w.scale_factor());
+            self.cfg.stage.desktop_size = [s.width, s.height];
+            config::save_stage(&self.cfg.stage);
+            w.set_window_level(WindowLevel::Normal);
+            w.set_decorations(true);
+            let _ = w.request_inner_size(r.size);
+            if let Some(p) = r.pos {
+                w.set_outer_position(p);
+            }
+            if r.maximized {
+                w.set_maximized(true);
+            }
+        }
+        if in_stage && display == "fullscreen" && w.fullscreen().is_none() {
+            w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
     }
 
     // ───────────── ライブラリ ─────────────
@@ -449,7 +518,15 @@ impl App {
 
     /// 終了時に、ウィンドウの大きさと再生中の曲を覚えておく。
     fn save_session(&mut self) {
-        if let Some(w) = &self.window
+        if self.desktop_restore.is_some() {
+            // Desktop の小窓のまま閉じたときは、小窓の位置を覚えて元の大きさは変えない
+            if let Some(w) = &self.window
+                && let Ok(p) = w.outer_position()
+            {
+                self.cfg.stage.desktop_pos = Some([p.x, p.y]);
+                config::save_stage(&self.cfg.stage);
+            }
+        } else if let Some(w) = &self.window
             && w.fullscreen().is_none()
             && !w.is_maximized()
         {
@@ -899,6 +976,27 @@ impl App {
                 self.cfg.ai.provider = key;
                 config::save_ai(&self.cfg.ai);
             }
+            UiAction::SetStageDisplay(k) => {
+                let was_full = self.cfg.stage.display == "fullscreen";
+                self.cfg.stage.display = k;
+                config::save_stage(&self.cfg.stage);
+                if was_full
+                    && self.ui.view == ViewMode::Stage
+                    && let Some(w) = &self.window
+                {
+                    w.set_fullscreen(None);
+                }
+                self.apply_stage_window();
+            }
+            UiAction::SetLyricsPosition(k) => {
+                self.cfg.stage.lyrics_position = k;
+                config::save_stage(&self.cfg.stage);
+            }
+            UiAction::DragWindow => {
+                if let Some(w) = &self.window {
+                    let _ = w.drag_window();
+                }
+            }
             UiAction::ToggleSendMusic => {
                 self.cfg.ai.send_music = !self.cfg.ai.send_music;
                 config::save_ai(&self.cfg.ai);
@@ -1124,13 +1222,18 @@ impl App {
                 self.visual.update(Some(&s.score), t, dt, size, playing, &spectrum);
 
                 if in_stage {
-                    let (lyric, next) = lyric_at(&s.score, t, self.lyric_kinetic);
+                    let (mut lyric, next) = lyric_at(&s.score, t, self.lyric_kinetic);
+                    if let Some(l) = &mut lyric {
+                        l.center = self.cfg.stage.lyrics_position == "center";
+                    }
                     if self.show_lyrics {
                         text.lyric = lyric;
                         text.next_line = next;
                     }
                     let idle = self.last_input.elapsed() > Duration::from_secs(5);
-                    if self.show_hud && (!idle || !playing) {
+                    // Immersive と Desktop は UI を最小にするので解析情報も出さない
+                    let minimal = matches!(self.cfg.stage.display.as_str(), "immersive" | "desktop");
+                    if self.show_hud && !minimal && (!idle || !playing) {
                         let feats = s.spectrum.features;
                         text.hud = Some(hud(s, t, playing, self.mode, self.theme, self.fx_level, &self.visual.globals, feats, self.llm_status.as_deref()));
                         // 左のナビゲーションが出ている間は HUD をその右へずらす
@@ -1231,6 +1334,7 @@ impl App {
                     lyric_kinetic: self.lyric_kinetic,
                     show_lyrics: self.show_lyrics,
                     show_hud: self.show_hud,
+                    stage: &self.cfg.stage,
                     llm_enabled: self.llm_enabled,
                     llm_endpoint: self.llm_override.endpoint.as_deref().unwrap_or(""),
                     llm_model: self.llm_override.model.as_deref().unwrap_or(""),
@@ -1273,7 +1377,10 @@ impl App {
             aspect: size.0 / size.1.max(1.0),
             spectrum: &spectrum,
             wire_alpha,
-            show_hud_frame: in_stage && self.show_hud && self.ui.stage_chrome_alpha < 0.25,
+            show_hud_frame: in_stage
+                && self.show_hud
+                && !matches!(self.cfg.stage.display.as_str(), "immersive" | "desktop")
+                && self.ui.stage_chrome_alpha < 0.25,
             motion_scale: self.motion.scale(),
             view_offset,
             view_scale,
@@ -1439,6 +1546,8 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
         self.window = Some(window);
+        // 起動時の画面が Stage なら、表示モード (全画面・小窓) も合わせる
+        self.apply_stage_window();
 
         // 登録フォルダを起動直後に読み直す (一覧は DB から先に出ている)
         self.scan_all();
@@ -1705,6 +1814,7 @@ fn main() -> anyhow::Result<()> {
         last_input: Instant::now(),
         last_frame: Instant::now(),
         rng_state: seed,
+        desktop_restore: None,
         cfg,
     };
     event_loop.run_app(&mut app)?;
