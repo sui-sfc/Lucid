@@ -172,15 +172,30 @@ fn ease_out_back(x: f32) -> f32 {
     1.0 + c3 * t * t * t + c1 * t * t
 }
 
+/// 太字で描いたときの幅の見積もり。はみ出しを防ぐため少し大きめに見積もる。
 fn est_text_width(text: &str, font_size: f32) -> f32 {
     text.chars()
-        .map(|c| if c.is_ascii() { font_size * 0.58 } else { font_size * 1.02 })
+        .map(|c| if c == ' ' { font_size * 0.32 } else if c.is_ascii() { font_size * 0.62 } else { font_size * 1.04 })
         .sum()
+}
+
+/// 帯 (枠) の中に収めるための文字の大きさと行数。
+/// まず 1 行に収まるまで小さくし (元の 62% まで)、それでも入らなければ折り返して行数を増やす。
+fn fit_text(text: &str, font_size: f32, shape_w: f32) -> (f32, usize) {
+    // 拍に合わせた拡大 (最大 3%) でもはみ出さないよう、幅に少し余裕を残す
+    let room = shape_w * 0.93;
+    let w = est_text_width(text, font_size);
+    if w <= room {
+        return (font_size, 1);
+    }
+    let size = font_size * (room / w).max(0.62);
+    let lines = (est_text_width(text, size) / room).ceil().max(1.0) as usize;
+    (size, lines)
 }
 
 fn compute_placement(l: &LyricView, wf: f32, hf: f32, beat_pulse: f32, beat_phase: f32, time: f32) -> LyricPlacement {
     let base_size = (hf * 0.052).clamp(22.0, 88.0);
-    let font_size = match l.style {
+    let full_size = match l.style {
         LyricStyle::CenterImpact => base_size * 1.14,
         LyricStyle::CutInLeft | LyricStyle::CutInRight => base_size * 1.02,
         LyricStyle::SideLeft | LyricStyle::SideRight => base_size * 0.90,
@@ -193,6 +208,15 @@ fn compute_placement(l: &LyricView, wf: f32, hf: f32, beat_pulse: f32, beat_phas
     };
     let enter = ease_out_expo(l.age / enter_dur);
     let exit_e = l.exit * l.exit;
+
+    // 帯の最大幅に収まる文字の大きさと行数
+    let max_box = match l.style {
+        LyricStyle::CutInLeft | LyricStyle::CutInRight => wf * 0.70,
+        LyricStyle::SideLeft | LyricStyle::SideRight => wf * 0.62,
+        LyricStyle::Bottom => wf * 0.90,
+        _ => wf * 0.88,
+    };
+    let (font_size, n_lines) = fit_text(&l.text, full_size, (max_box - 36.0).max(120.0));
 
     // テキストボックスの幅と整列
     let (align, box_width, base_left, mut base_top) = match l.style {
@@ -292,8 +316,10 @@ fn compute_placement(l: &LyricView, wf: f32, hf: f32, beat_pulse: f32, beat_phas
         LyricMotion::Gentle => {}
     }
 
+    // 複数行になったら帯を高くし、画面の下からはみ出さないよう持ち上げる
+    let banner_h = font_size * (1.28 * n_lines as f32 + 0.28);
+    base_top = base_top.min(hf * 0.94 - banner_h);
     base_top += dy;
-    let banner_h = font_size * 1.56;
     let banner_y = base_top - font_size * 0.16;
 
     // テキストボックスの実座標 (Buffer 幅は box_width - 36.0 なので左右・中央を正確に内接させる)
@@ -674,4 +700,55 @@ fn attrs(family: &str) -> Attrs<'_> {
 
 fn lines(b: &Buffer) -> usize {
     b.layout_runs().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(text: &str, style: LyricStyle) -> LyricView {
+        LyricView {
+            text: text.into(),
+            sung: None,
+            alpha: 1.0,
+            rise: 0.0,
+            highlights: Vec::new(),
+            style,
+            motion: LyricMotion::Gentle,
+            lane_y: 0.7,
+            emphasis: 0.5,
+            age: 2.0,
+            center: false,
+            life: 0.5,
+            exit: 0.0,
+            seed: 0,
+        }
+    }
+
+    /// 長い歌詞でも、文字は帯の幅に収まり、帯は全行を覆い、画面の下からはみ出さない。
+    #[test]
+    fn long_lyrics_stay_inside_the_banner() {
+        let long = "どこまでも続くこの夜の向こう側で君の名前を何度も呼び続けているよ たとえ世界が終わっても";
+        let latin = "I keep on calling out your name across the endless night until the morning comes again";
+        for (wf, hf) in [(1280.0, 720.0), (1920.0, 1080.0), (3840.0, 2160.0), (720.0, 480.0)] {
+            for text in [long, latin, "短い歌詞"] {
+                for style in [
+                    LyricStyle::CutInLeft,
+                    LyricStyle::CutInRight,
+                    LyricStyle::CenterImpact,
+                    LyricStyle::SideLeft,
+                    LyricStyle::SideRight,
+                    LyricStyle::FloatRise,
+                    LyricStyle::Bottom,
+                ] {
+                    let l = view(text, style);
+                    let p = compute_placement(&l, wf, hf, 1.0, 0.0, 0.0);
+                    let shape_w = (p.box_width - 36.0).max(120.0);
+                    let lines = (est_text_width(text, p.font_size) * p.scale / shape_w).ceil().max(1.0);
+                    assert!(p.banner_h >= p.font_size * (1.28 * lines + 0.2), "{style:?} {wf} {text}: 帯が行数に足りない");
+                    assert!(p.banner_y + p.banner_h <= hf, "{style:?} {wf} {text}: 画面の下からはみ出す");
+                }
+            }
+        }
+    }
 }
