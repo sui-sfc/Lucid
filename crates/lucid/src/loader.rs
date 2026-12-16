@@ -110,7 +110,10 @@ fn load(path: &Path, offline: bool, force: bool, send: &impl Fn(LoadEvent)) -> a
 
 fn read_cache(cache: Option<&Path>) -> Option<VisualScore> {
     let b = std::fs::read(cache?).ok()?;
-    serde_json::from_slice::<VisualScore>(&b).ok().filter(|s| s.version == SCORE_VERSION)
+    let mut score = serde_json::from_slice::<VisualScore>(&b).ok().filter(|s| s.version == SCORE_VERSION)?;
+    // 手で編集されたキャッシュや範囲外の値でも描画が壊れないように丸める
+    lucid_core::semantics::sanitize(&mut score.direction.scenes);
+    Some(score)
 }
 
 fn analyze_and_cache(path: &Path, audio: &decode::DecodedAudio, offline: bool, cache: Option<&Path>, progress: impl Fn(String)) -> anyhow::Result<VisualScore> {

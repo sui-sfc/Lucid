@@ -8,6 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use lucid_core::VisualScore;
 use lucid_core::lyrics::lexicon::Motif;
 use lucid_core::score::{CueKind, OnsetKind, index_at};
+use lucid_core::semantics::{self, SceneEnv, SceneId};
 use lucid_core::spectrum::BANDS;
 
 /// 描画モード (V キーで切替)。
@@ -204,9 +205,139 @@ pub struct Globals {
     pub pulse: [f32; 4],
     /// 表現設定: モードID (0/1/2), グリッチ強度, テーマID, ブルーム強度
     pub fx: [f32; 4],
-    /// 追加解析情報: 構造変化新規性, 1小節の拍数 (3/4), サブベース, 未使用
+    /// 追加解析情報: 構造変化新規性, 1小節の拍数 (3/4), サブベース, 情景レイヤーの出現度
     pub extra: [f32; 4],
     pub spectrum: [[f32; 4]; BANDS / 4],
+}
+
+/// Scene Layer と Atmosphere Layer に渡す値 (scene.wgsl / composite.wgsl / post.wgsl の `SceneU` と同じ並び)。
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+pub struct SceneUniform {
+    /// シーン a, シーン b, 混ぜ具合 (0 = a .. 1 = b), 情景の出現度
+    pub ids: [f32; 4],
+    /// density, fog, light, motion
+    pub env_a: [f32; 4],
+    pub env_b: [f32; 4],
+    /// 種 a (0..1), 種 b (0..1), カメラの動き, カメラの強さ
+    pub seeds: [f32; 4],
+    /// 光源 (x, y, 大きさ, 強さ)
+    pub light_a: [f32; 4],
+    pub light_b: [f32; 4],
+    /// 色温度, 彩度, コントラスト, 暗部の持ち上げ
+    pub grade: [f32; 4],
+    /// 抽象を残す量, 情景の強さ (合成時の係数), カメラの時間, フィルムグレイン
+    pub misc: [f32; 4],
+    /// 光芒の強さ, 霧の高さ, 未使用, 未使用
+    pub atmo: [f32; 4],
+    /// 霧の色 (rgb), 霧の量
+    pub fog_col: [f32; 4],
+}
+
+/// 情景レイヤーの設定 (Settings の映像設定)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneSettings {
+    /// 情景レイヤーを描くか
+    pub enabled: bool,
+    /// None = 曲ごとに自動 (Visual Score)、Some = 常にこのシーン
+    pub fixed: Option<SceneId>,
+    /// 情景の強さ (0..1.5)
+    pub scene_intensity: f32,
+    /// 抽象レイヤー (既存の背景) を残す強さ (0..2、1 = 演出家の指定どおり)
+    pub abstract_intensity: f32,
+    /// フィルムグレイン (0..1)
+    pub film_grain: f32,
+    /// 彩度 (0..2、1 = そのまま)
+    pub saturation: f32,
+    /// カメラの動きの大きさ (0..1)
+    pub camera_movement: f32,
+}
+
+impl Default for SceneSettings {
+    fn default() -> Self {
+        Self { enabled: true, fixed: None, scene_intensity: 1.0, abstract_intensity: 1.0, film_grain: 0.35, saturation: 1.0, camera_movement: 0.6 }
+    }
+}
+
+/// シーンごとの見え方の既定値 (光源・光芒・色調・霧)。
+struct SceneLook {
+    light: [f32; 4],
+    rays: f32,
+    grade: [f32; 4],
+    fog: [f32; 3],
+    fog_amount: f32,
+    fog_height: f32,
+}
+
+fn scene_look(scene: SceneId, seed: f32, env: SceneEnv, aspect: f32) -> SceneLook {
+    let lw = 0.6 + 0.4 * env.light;
+    let fr = |k: f32| (seed * k).fract();
+    match scene {
+        SceneId::RainyCity => SceneLook {
+            light: [0.0, 0.35, 0.0, 0.0],
+            rays: 0.12,
+            grade: [-0.35, 1.05, 1.05, 0.02],
+            fog: [0.09, 0.09, 0.13],
+            fog_amount: 0.3 * env.fog,
+            fog_height: -0.35,
+        },
+        SceneId::DeepOcean => SceneLook {
+            light: [(fr(1.0) - 0.5) * aspect * 0.8, 1.25, 0.0, lw],
+            rays: 0.9,
+            grade: [-0.6, 0.95, 1.0, 0.04],
+            fog: [0.015, 0.09, 0.12],
+            fog_amount: 0.4 * env.fog,
+            fog_height: -0.2,
+        },
+        SceneId::NightSky => SceneLook {
+            light: [(fr(1.0) * 1.6 - 0.8) * aspect * 0.7, 0.42 + 0.25 * fr(7.0), 0.085, lw],
+            rays: 0.35,
+            grade: [-0.4, 0.95, 1.08, 0.01],
+            fog: [0.04, 0.045, 0.08],
+            fog_amount: 0.15 * env.fog,
+            fog_height: -0.6,
+        },
+        SceneId::Forest => SceneLook {
+            light: [(-0.55 + 0.4 * fr(1.0)) * aspect, 1.1, 0.0, lw],
+            rays: 0.95,
+            grade: [0.1, 1.0, 1.0, 0.03],
+            fog: [0.12, 0.2, 0.14],
+            fog_amount: 0.3 * env.fog,
+            fog_height: -0.3,
+        },
+        SceneId::Mountain => SceneLook {
+            light: [(fr(1.0) - 0.5) * 0.8 * aspect, 0.05 + 0.1 * fr(3.0), 0.11, lw],
+            rays: 0.75,
+            grade: [0.25, 1.0, 1.04, 0.02],
+            fog: [0.16, 0.15, 0.2],
+            fog_amount: 0.18 * env.fog,
+            fog_height: -0.4,
+        },
+        SceneId::Sunset => SceneLook {
+            light: [(fr(1.0) - 0.5) * 0.6 * aspect, -0.08, 0.16, lw],
+            rays: 0.9,
+            grade: [0.7, 1.12, 1.05, 0.02],
+            fog: [0.4, 0.22, 0.2],
+            fog_amount: 0.22 * env.fog,
+            fog_height: -0.3,
+        },
+        SceneId::AbstractVoid => SceneLook {
+            light: [0.0, 0.0, 0.0, 0.0],
+            rays: 0.0,
+            grade: [0.0, 1.0, 1.0, 0.0],
+            fog: [0.0; 3],
+            fog_amount: 0.0,
+            fog_height: -1.0,
+        },
+    }
+}
+
+fn seed01(seed: u32) -> f32 {
+    (seed >> 8) as f32 / (1u32 << 24) as f32
+}
+
+fn lerp4(a: [f32; 4], b: [f32; 4], k: f32) -> [f32; 4] {
+    [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, a[3] + (b[3] - a[3]) * k]
 }
 
 #[repr(C)]
@@ -286,6 +417,17 @@ pub struct VisualState {
     wire_target: f32,
     /// 曲全体の代表モチーフ
     song_motif: Option<Motif>,
+    /// Scene Layer / Atmosphere Layer に渡す値
+    pub scene: SceneUniform,
+    pub scene_settings: SceneSettings,
+    /// 情景の出現度 (設定の切り替えをなめらかにする)
+    scene_presence: f32,
+    /// 情景のカメラの時間 (溜めで速くなる)
+    scene_cam_time: f32,
+    /// いま主に見えているシーン (Home の表示用)
+    pub current_scene: Option<SceneId>,
+    /// ブレイク直前の減衰 (0..1)
+    pre_break: f32,
 }
 
 impl VisualState {
@@ -313,7 +455,95 @@ impl VisualState {
             wire_mode: 1.0,
             wire_target: 1.0,
             song_motif: None,
+            scene: SceneUniform::zeroed(),
+            scene_settings: SceneSettings::default(),
+            scene_presence: 0.0,
+            scene_cam_time: 0.0,
+            current_scene: None,
+            pre_break: 0.0,
         }
+    }
+
+    /// Scene Layer を描くか (描かないフレームはパスごと省く)。
+    pub fn scene_active(&self) -> bool {
+        self.scene.misc[1] > 0.002
+    }
+
+    /// 合成時に抽象背景を残す量 (ブレンド定数)。
+    pub fn scene_keep(&self) -> f32 {
+        self.scene.misc[0]
+    }
+
+    /// 情景レイヤーの値を更新する (再生位置 t の Visual Score から)。
+    fn update_scene(&mut self, score: Option<&VisualScore>, t: f64, dt: f32, aspect: f32, build: f32, playing: bool) {
+        let set = self.scene_settings;
+        let mix = score.and_then(|sc| semantics::mix_at(&sc.direction.scenes, t));
+        let mix = match (set.fixed, mix) {
+            (Some(f), Some(m)) => {
+                // 固定シーン: 曲のパラメータ (雨の強さ等) は引き継ぐ
+                let env = if m.k < 0.5 { m.env_a } else { m.env_b };
+                Some(semantics::SceneMix { a: f, b: f, k: 0.0, env_a: env, env_b: env, ..m })
+            }
+            (Some(f), None) => Some(semantics::SceneMix {
+                a: f,
+                b: f,
+                k: 0.0,
+                env_a: SceneEnv::default(),
+                env_b: SceneEnv::default(),
+                seed_a: 0x5EED,
+                seed_b: 0x5EED,
+                abstract_mix: 0.35,
+                camera: semantics::Camera { movement: semantics::CameraMove::Drift, intensity: 0.3 },
+            }),
+            (None, m) => m,
+        };
+        let visible = mix.is_some_and(|m| !(m.a == SceneId::AbstractVoid && m.b == SceneId::AbstractVoid));
+        let target = if set.enabled && visible { 1.0 } else { 0.0 };
+        self.scene_presence += (target - self.scene_presence) * (1.0 - (-dt / 0.8).exp());
+        if self.scene_presence < 0.002 && target == 0.0 {
+            self.scene_presence = 0.0;
+        }
+        if playing {
+            self.scene_cam_time += dt * (1.0 + 2.5 * build) * (0.3 + 1.2 * self.scene_settings.camera_movement);
+        }
+        let Some(m) = mix else {
+            self.current_scene = None;
+            self.scene.misc = [1.0, 0.0, self.scene_cam_time, 0.0];
+            self.scene.atmo = [0.0, -1.0, 0.0, 0.0];
+            self.scene.fog_col = [0.0; 4];
+            self.scene.grade = [0.0, set.saturation, 1.0, 0.0];
+            return;
+        };
+        self.current_scene = Some(if m.k < 0.5 { m.a } else { m.b });
+        let pres = self.scene_presence;
+        let (sa, sb) = (seed01(m.seed_a), seed01(m.seed_b));
+        let la = scene_look(m.a, sa, m.env_a, aspect);
+        let lb = scene_look(m.b, sb, m.env_b, aspect);
+        let k = m.k;
+        let lk = |x: f32, y: f32| x + (y - x) * k;
+        // 曲の感情で彩度を少し動かす (悲しいほど落ち着いた色に)
+        let emo = score.and_then(|sc| sc.scene_at(t)).map(|e| e.emotion).unwrap_or_default();
+        let sat_emo = 1.0 - 0.15 * emo.sadness + 0.1 * emo.joy + 0.05 * emo.love;
+        let neutral = [0.0, 1.0, 1.0, 0.0];
+        let mut grade = lerp4(neutral, lerp4(la.grade, lb.grade, k), pres);
+        grade[1] *= (1.0 + (sat_emo - 1.0) * pres) * set.saturation;
+        let cam_k = set.camera_movement.clamp(0.0, 1.0);
+
+        let abstract_mix = (m.abstract_mix * set.abstract_intensity + 0.25 * build).clamp(0.0, 1.0);
+        let keep = 1.0 + (abstract_mix - 1.0) * pres;
+        let strength = pres * set.scene_intensity.clamp(0.0, 1.5);
+        self.scene = SceneUniform {
+            ids: [m.a.shader_id(), m.b.shader_id(), k, pres],
+            env_a: m.env_a.to_array(),
+            env_b: m.env_b.to_array(),
+            seeds: [sa, sb, if cam_k > 0.01 { m.camera.movement.shader_id() } else { 0.0 }, m.camera.intensity * cam_k * 1.6],
+            light_a: la.light,
+            light_b: lb.light,
+            grade,
+            misc: [keep, strength, self.scene_cam_time, set.film_grain * pres],
+            atmo: [lk(la.rays, lb.rays) * strength, lk(la.fog_height, lb.fog_height), 0.0, 0.0],
+            fog_col: [lk(la.fog[0], lb.fog[0]), lk(la.fog[1], lb.fog[1]), lk(la.fog[2], lb.fog[2]), lk(la.fog_amount, lb.fog_amount) * strength],
+        };
     }
 
     pub fn set_mode(&mut self, mode: VisualMode) {
@@ -334,8 +564,9 @@ impl VisualState {
     }
 
     pub fn reset_for(&mut self, score: &VisualScore) {
-        let (mode, theme, fx_level, wire_target) = (self.mode, self.theme, self.fx_level, self.wire_target);
+        let (mode, theme, fx_level, wire_target, scene_settings) = (self.mode, self.theme, self.fx_level, self.wire_target, self.scene_settings);
         *self = Self::new();
+        self.scene_settings = scene_settings;
         self.mode = mode;
         self.theme = theme;
         self.fx_level = fx_level;
@@ -396,6 +627,8 @@ impl VisualState {
                 let vy = -(0.35 + 0.35 * self.rand());
                 self.push([x, 1.05], [0.0, vy], col, 0.008, 5.0, 4.5, 0.0, 0.0);
             }
+            self.update_scene(None, t, dt, aspect, 0.0, playing);
+            self.globals.extra[3] = self.scene.ids[3];
             self.step_particles(dt, aspect);
             return;
         };
@@ -474,6 +707,15 @@ impl VisualState {
                 _ => {}
             }
         }
+        // ブレイク直前の減衰 (先読み): 静かな区間の 1.5 秒前から粒子を溶かして消していく
+        let pre_break = score
+            .direction
+            .cues
+            .iter()
+            .filter(|c| c.kind == CueKind::Breakdown && c.start > t)
+            .map(|c| (1.0 - ((c.start - t) as f32 / 1.5)).clamp(0.0, 1.0) * c.strength)
+            .fold(0.0f32, f32::max);
+        self.pre_break = pre_break;
         let drop_started = score.direction.cues.iter().any(|c| c.kind == CueKind::Drop && c.start > prev_t && c.start <= t);
         let mod_started = score.direction.cues.iter().any(|c| c.kind == CueKind::Modulation && c.start > prev_t && c.start <= t);
 
@@ -507,7 +749,19 @@ impl VisualState {
         }
         let target = if in_line { 1.0 } else { 0.0 };
         self.lyric_presence += (target - self.lyric_presence) * (1.0 - (-dt / 0.4).exp());
-        self.style = Style::from_motif(line_motif.or(self.song_motif));
+        // 歌詞にモチーフが無いときは、いまのシーンに合う粒子にする
+        let scene_style = match self.current_scene {
+            Some(SceneId::RainyCity) => Some(Style::Rain),
+            Some(SceneId::DeepOcean | SceneId::Sunset | SceneId::Forest) => Some(Style::Drift),
+            Some(SceneId::NightSky) => Some(Style::Sparkle),
+            Some(SceneId::Mountain) => Some(Style::Snow),
+            _ => None,
+        };
+        self.style = match (line_motif, scene_style) {
+            (Some(m), _) => Style::from_motif(Some(m)),
+            (None, Some(st)) if self.scene_presence > 0.5 => st,
+            _ => Style::from_motif(self.song_motif),
+        };
 
         if playing {
             self.fade_in = (self.fade_in + dt / 1.4).min(1.0);
@@ -532,12 +786,16 @@ impl VisualState {
         g.fx = fx_vec;
         g.extra = [novelty, bpb, sub_bass, 0.0];
 
+        self.update_scene(Some(score), t, dt, aspect, build, playing);
+        // 抽象背景に情景の出現度を伝える (具体物と重なる要素を引っ込める)
+        self.globals.extra[3] = self.scene.ids[3];
+
         // ── 粒子の発生 ──
         if jumped {
             self.sims.clear();
         }
         for (s, kind) in new_onsets {
-            let n = (s * (8.0 + 30.0 * energy)) as usize;
+            let n = (s * (8.0 + 30.0 * energy) * (1.0 - self.pre_break)) as usize;
             self.emit(n, s, aspect, colors, false, kind);
         }
         if drop_started {
@@ -674,8 +932,10 @@ impl VisualState {
     fn step_particles(&mut self, dt: f32, aspect: f32) {
         let t = self.visual_time;
         let flow = self.globals.energy[0];
+        // ブレイク直前は寿命を早めて溶かす (Particle Dissolve)
+        let dissolve = 1.0 + 4.0 * self.pre_break;
         for s in &mut self.sims {
-            s.life -= dt;
+            s.life -= dt * dissolve;
             let p = &mut s.p;
             // デジタルデータ雨 (shape 5) は真っ直ぐ落とし、他はゆるい渦で流れを付ける
             if p.params[1] < 4.5 {

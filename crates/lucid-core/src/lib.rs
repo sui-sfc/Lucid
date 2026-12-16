@@ -17,6 +17,7 @@ pub mod decode;
 pub mod director;
 pub mod lyrics;
 pub mod score;
+pub mod semantics;
 pub mod sketch;
 pub mod spectrum;
 

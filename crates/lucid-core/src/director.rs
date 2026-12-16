@@ -63,12 +63,20 @@ pub fn direct(meta: &TrackMeta, music: MusicFeatures, lyrics: Option<LyricsAnaly
     let cues = make_cues(&music);
     let wire = wire_scenes(&music, lyrics.as_ref());
     let lyric_cues = make_lyric_cues(&music, &cues, lyrics.as_ref());
+    // 曲名 + アーティストから情景の種を作る (同じ曲は毎回同じ街並み・星空になる)
+    let seed = hash(&format!(
+        "{}\u{1f}{}\u{1f}{:.1}",
+        meta.title.as_deref().unwrap_or(""),
+        meta.artist.as_deref().unwrap_or(""),
+        music.duration
+    ));
+    let scenes = crate::semantics::scene_events(&music, lyrics.as_ref(), seed);
     VisualScore {
         version: SCORE_VERSION,
         meta: meta.clone(),
         music,
         lyrics,
-        direction: Direction { mood, palettes, cues, chord_hue, wire, lyric_cues },
+        direction: Direction { mood, palettes, cues, chord_hue, wire, lyric_cues, scenes },
     }
 }
 

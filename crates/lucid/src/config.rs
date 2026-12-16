@@ -82,6 +82,45 @@ pub struct VisualConfig {
     pub show_lyrics: bool,
     /// 操作画面の UI テーマ: "standard" | "cyberpunk"
     pub ui_theme: String,
+    /// 情景レイヤー (Scene Layer) を描く
+    pub scene_layer: bool,
+    /// Default Scene: "auto" (曲ごとに自動) または Scene ID ("rainy_city" など) で固定
+    pub scene: String,
+    /// Scene Intensity (0..1.5)
+    pub scene_intensity: f32,
+    /// Abstract Intensity: 抽象レイヤーを残す強さ (0..2、1 = 演出どおり)
+    pub abstract_intensity: f32,
+    /// Scene Resolution Scale: 情景の内部解像度 (0.25..1.0)
+    pub scene_resolution_scale: f32,
+    /// Color Saturation (0..2)
+    pub saturation: f32,
+    /// Camera Movement (0..1)
+    pub camera_movement: f32,
+    /// フィルムグレイン (0..1)
+    pub film_grain: f32,
+}
+
+impl VisualConfig {
+    /// 情景レイヤーの設定 (範囲外の値は丸める)。
+    pub fn scene_settings(&self) -> crate::visual::SceneSettings {
+        let c = |x: f32, lo: f32, hi: f32, d: f32| if x.is_finite() { x.clamp(lo, hi) } else { d };
+        crate::visual::SceneSettings {
+            enabled: self.scene_layer,
+            fixed: match self.scene.trim() {
+                "" | "auto" => None,
+                s => lucid_core::semantics::SceneId::parse(s),
+            },
+            scene_intensity: c(self.scene_intensity, 0.0, 1.5, 1.0),
+            abstract_intensity: c(self.abstract_intensity, 0.0, 2.0, 1.0),
+            film_grain: c(self.film_grain, 0.0, 1.0, 0.35),
+            saturation: c(self.saturation, 0.0, 2.0, 1.0),
+            camera_movement: c(self.camera_movement, 0.0, 1.0, 0.6),
+        }
+    }
+
+    pub fn scene_scale(&self) -> f32 {
+        if self.scene_resolution_scale.is_finite() { self.scene_resolution_scale.clamp(0.25, 1.0) } else { crate::render::DEFAULT_SCENE_SCALE }
+    }
 }
 
 impl Default for VisualConfig {
@@ -95,6 +134,14 @@ impl Default for VisualConfig {
             show_hud: true,
             show_lyrics: true,
             ui_theme: "standard".into(),
+            scene_layer: true,
+            scene: "auto".into(),
+            scene_intensity: 1.0,
+            abstract_intensity: 1.0,
+            scene_resolution_scale: crate::render::DEFAULT_SCENE_SCALE,
+            saturation: 1.0,
+            camera_movement: 0.6,
+            film_grain: 0.35,
         }
     }
 }

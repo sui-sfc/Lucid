@@ -123,6 +123,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let kick = g.pulse.w;
     let novelty = g.extra.x;
     let sub_bass = g.extra.z;
+    let scene_p = g.extra.w; // 情景レイヤーの出現度 (0..1)
 
     let mode = g.fx.x; // 0 = CyberWire, 1 = CyberGrid, 2 = Aurora
     let hue = g.mood.w;
@@ -148,8 +149,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             fbm(q * 1.4 + warp * w1 + vec2<f32>(8.3, 2.8) - t * 0.09, oct));
         let f = fbm(q * 1.1 + warp * w2, oct);
 
-        let ribbon = smoothstep(0.35, 0.95, f) * (0.4 + 1.15 * energy + 0.55 * low);
-        col = bg * (0.6 + 0.6 * energy);
+        let ribbon = smoothstep(0.35, 0.95, f) * (0.4 + 1.15 * energy + 0.55 * low) * (1.0 - 0.55 * scene_p);
+        col = bg * (0.6 + 0.6 * energy) * (1.0 - 0.9 * scene_p);
         col = col + main * ribbon * (0.95 + 0.65 * beat_pulse);
         col = col + accent * pow(clamp(w2.x * f * 1.6, 0.0, 1.0), 3.0) * (0.7 + 1.5 * high + 1.3 * onset);
 
@@ -278,6 +279,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let osc_y = horizon + (osc_s - 0.2) * 0.075 * sin(p.x * 14.0 + t * 7.2) * (0.3 + mid);
         let d_hor = abs(p.y - osc_y);
         col = col + mix(main, vec3<f32>(1.0), 0.45) * (0.0036 / (d_hor + 0.0018)) * (0.72 + 0.9 * energy + 0.8 * kick);
+
+        // 情景レイヤーが出ている間は、空・街・床 (具体物と重なる部分) を引っ込め、
+        // リング・アーク・ワープ線などの抽象的な幾何学だけを情景の上に残す
+        col = col * (1.0 - 0.88 * scene_p);
 
         // 5. 中央サイバー HUD レティクル + 放射スペクトルリング
         let hud_c = vec2<f32>(0.0, 0.14);

@@ -1194,7 +1194,8 @@ impl ApplicationHandler<AppEvent> for App {
             .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 480.0));
         let window = Arc::new(el.create_window(attrs).expect("ウィンドウを作れません"));
         match pollster::block_on(Renderer::new(window.clone(), el.owned_display_handle())) {
-            Ok(r) => {
+            Ok(mut r) => {
+                r.set_scene_scale(self.cfg.visual.scene_scale());
                 self.gui = Some(Gui::new(&window, r.ui_fonts()));
                 self.renderer = Some(r);
             }
@@ -1355,6 +1356,7 @@ fn main() -> anyhow::Result<()> {
     visual.set_mode(mode);
     visual.set_theme(theme);
     visual.set_fx_level(fx_level);
+    visual.scene_settings = cfg.visual.scene_settings();
 
     // ライブラリ DB を開き、v0.1 の単一フォルダ設定があれば移す
     let db = match library_db::default_path().map(|p| LibraryDb::open(&p)) {

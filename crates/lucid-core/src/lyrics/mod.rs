@@ -14,6 +14,7 @@ pub mod lrclib;
 
 use crate::decode::TrackMeta;
 use crate::score::Mood;
+use crate::semantics::SceneId;
 use crate::sketch::WirePrim;
 use lexicon::{Action, Emotion, Hit, Motif, Person, Tag};
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,9 @@ pub struct LyricLine {
     /// LLM が作ったワイヤーの絵コンテ (辞書解析だけのときは空 = 決まった形を使う)
     #[serde(default)]
     pub sketch: Vec<WirePrim>,
+    /// LLM が選んだこの行のシーン (辞書解析だけのときは None)
+    #[serde(default)]
+    pub scene: Option<SceneId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +305,7 @@ pub fn analyze_with(an: &dyn Analyzer, src: LyricsSource, duration: f64) -> Lyri
                 events,
                 imagery: vec![],
                 sketch: vec![],
+                scene: None,
             });
         }
     }

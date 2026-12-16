@@ -36,3 +36,13 @@ fn post_shader_is_valid() {
 fn ui_shader_is_valid() {
     validate("ui.wgsl", include_str!("../src/shaders/ui.wgsl"));
 }
+
+#[test]
+fn scene_shader_is_valid() {
+    validate("scene.wgsl", include_str!("../src/shaders/scene.wgsl"));
+}
+
+#[test]
+fn composite_shader_is_valid() {
+    validate("composite.wgsl", include_str!("../src/shaders/composite.wgsl"));
+}
