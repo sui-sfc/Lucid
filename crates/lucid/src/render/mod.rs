@@ -635,7 +635,9 @@ impl Renderer {
         let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
         let usable: Vec<&wgpu::Adapter> = adapters.iter().filter(|a| a.is_surface_supported(&surface)).collect();
         let mut adapter_names: Vec<String> = usable.iter().map(|a| a.get_info().name).collect();
-        adapter_names.dedup();
+        // 同じ GPU が DX12 と Vulkan で 2 回出るので、名前で重複を除く (順番は保つ)
+        let mut seen = std::collections::HashSet::new();
+        adapter_names.retain(|n| seen.insert(n.clone()));
         let chosen = (!gpu.is_empty()).then(|| usable.iter().find(|a| a.get_info().name == gpu)).flatten().map(|a| (*a).clone());
         let adapter = match chosen {
             Some(a) => a,

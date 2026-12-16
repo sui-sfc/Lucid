@@ -298,8 +298,9 @@ impl Gui {
     }
 
     /// 文字入力欄にフォーカスがあるか (アプリのショートカットを止めるため)。
+    /// 文字入力欄にフォーカスがあるか。ボタンなどがフォーカスを持っているだけならショートカットを効かせる
     pub fn wants_keyboard(&self) -> bool {
-        self.ctx.egui_wants_keyboard_input()
+        self.ctx.text_edit_focused()
     }
 
     pub fn focus_search(&mut self) {

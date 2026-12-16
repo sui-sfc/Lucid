@@ -1743,7 +1743,9 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let typing = self.gui.as_ref().is_some_and(|g| g.wants_keyboard());
-                if !typing && !gui_consumed {
+                // Tab は egui がフォーカス移動に使ってしまうので、文字入力中でなければ先に画面切替に使う
+                let is_tab = matches!(event.logical_key, Key::Named(NamedKey::Tab));
+                if !typing && (!gui_consumed || is_tab) {
                     self.on_key(&event.logical_key);
                 }
             }
