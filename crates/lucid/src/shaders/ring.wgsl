@@ -98,7 +98,8 @@ const TAU: f32 = 6.2831853;
 
 fn ring_twin(p: vec2<f32>, r: f32, ang: f32, t: f32, main: vec3<f32>, accent: vec3<f32>) -> vec3<f32> {
     let low = g.energy.y;
-    let rot = t * 0.35 + g.beat.z * 0.4;
+    // 小節内の位相 (毎小節 0 に戻る) を足すと小節頭で巻き戻って飛ぶので、累積した加速ぶんを使う
+    let rot = t * 0.35 + s.atmo.w;
     let a_in = fract((ang + rot) / TAU);
     let a_out = fract((ang - rot * 1.7) / TAU);
     let bass = sample_spec(abs(a_in * 2.0 - 1.0) * 0.35);

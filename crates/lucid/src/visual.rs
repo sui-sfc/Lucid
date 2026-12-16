@@ -228,7 +228,7 @@ pub struct SceneUniform {
     pub grade: [f32; 4],
     /// 抽象を残す量, 情景の強さ (合成時の係数), カメラの時間, フィルムグレイン
     pub misc: [f32; 4],
-    /// 光芒の強さ, 霧の高さ, 背景のサイバー都市を見せる量, 未使用
+    /// 光芒の強さ, 霧の高さ, 背景のサイバー都市を見せる量, リングの小節頭の加速 (累積の角度)
     pub atmo: [f32; 4],
     /// 霧の色 (rgb), 霧の量
     pub fog_col: [f32; 4],
@@ -450,6 +450,8 @@ pub struct VisualState {
     scene_presence: f32,
     /// 抽象背景のサイバー都市を見せる量 (雨の都市の情景か、情景がオフのときだけ 1)
     city_vis: f32,
+    /// 二重反転リングの小節頭の加速ぶん (連続して増えるだけなので途中で飛ばない)
+    ring_surge: f32,
     /// 情景のカメラの時間 (溜めで速くなる)
     scene_cam_time: f32,
     /// いま主に見えているシーン (Home の表示用)
@@ -491,6 +493,7 @@ impl VisualState {
             scene_settings: SceneSettings::default(),
             scene_presence: 0.0,
             city_vis: 1.0,
+            ring_surge: 0.0,
             scene_cam_time: 0.0,
             current_scene: None,
             pre_break: 0.0,
@@ -540,6 +543,7 @@ impl VisualState {
         let fg_id = self.foreground.map_or(-1.0, |f| f as u8 as f32);
         let seed = score.and_then(|sc| sc.direction.scenes.first()).map_or(0.37, |e| (e.seed >> 8) as f32 / (1u32 << 24) as f32);
         self.scene.fg = [fg_id, self.wire_mode, seed, self.hue];
+        self.scene.atmo[3] = self.ring_surge;
         // 主旋律の高さを前後 8 秒ぶん (Visual Score の先読み)
         if let Some(sc) = score {
             let env = &sc.music.envelope;
@@ -918,6 +922,9 @@ impl VisualState {
             self.visual_time += dt * speed;
         }
 
+        if playing {
+            self.ring_surge = (self.ring_surge + dt * 1.6 * self.down_pulse) % 6283.1855;
+        }
         let mood = score.direction.mood;
         let g = &mut self.globals;
         g.res_time[2] = self.visual_time;
