@@ -25,7 +25,7 @@ struct CityU {
     col_scan: vec4<f32>,
     // 画面の幅, 高さ, 点の大きさ (px), 走査の進み
     res: vec4<f32>,
-    // 走査の形 (0 同心円 / 1 光の壁 / 2 昇る水平面), 描き方 (0 線画 / 1 透視 / 2 点群 / 3 等高線), 壁の向き (rad), 予備
+    // 走査の形 (0 同心円 / 1 光の壁 / 2 昇る水平面), 描き方 (0 線画 / 1 透視 / 2 点群 / 3 等高線), 壁の向き (rad), 山場の派手さ
     style: vec4<f32>,
 };
 
@@ -167,7 +167,7 @@ fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
     }
     let sl = scan_light(d);
     // ほぼ黒。走査の直後だけ面がうっすら光る
-    var col = c.col_line.rgb * (0.006 + 0.03 * sl.y + 0.05 * sl.x + 0.35 * contour(in.world) * sl.z) * fog(in.world);
+    var col = c.col_line.rgb * (0.006 + 0.03 * sl.y + (0.05 + 0.12 * c.style.w) * sl.x + 0.35 * contour(in.world) * sl.z + 0.02 * c.style.w) * fog(in.world);
     col = mix(col, heat(0.08 + 0.12 * in.rnd) * 0.08, c.look.z);
     let a = art_at(in.world);
     col = mix(col, a.rgb * 0.22, a.w * 0.5);
@@ -286,8 +286,10 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         col = col * 0.75;
     }
     col = col + line_col * c.col_line.w * contour(in.world) * 1.6 * sl.z;
+    // 山場: 音量とキックで線全体が明るく脈打つ
+    col = col * (1.0 + 0.9 * c.style.w);
     // 前線: 橙の帯と白熱した芯
-    let front = sl.x * (1.0 + 0.6 * c.look.y);
+    let front = sl.x * (1.0 + 0.6 * c.look.y + 0.8 * c.style.w);
     col = col + c.col_scan.rgb * c.col_scan.w * front * (1.2 + 1.4 * base);
     col = col + vec3<f32>(1.0, 0.92, 0.8) * pow(sl.x, 6.0) * 1.2 * base;
     // 小節頭のピン
@@ -351,12 +353,12 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
             amt = max(amt, 0.8 * (1.0 - xr / noise_w));
         }
         let keep = hash1(v.z * 733.0 + c.reveal.w * 1.37);
-        if (amt < 0.01 || keep > 0.12 + 0.33 * amt) {
+        if (amt < 0.01 || keep > (0.12 + 0.33 * amt) * (1.0 + 0.8 * c.style.w)) {
             return o;
         }
         let hot = mix(c.col_scan.rgb * 1.6, vec3<f32>(1.0, 0.95, 0.85) * 1.8, hash1(v.z * 17.0 + c.reveal.w));
         col = hot * amt * (0.5 + 0.5 * c.look.y);
-        size = size * (0.4 + 0.35 * amt);
+        size = size * (0.4 + 0.35 * amt) * (1.0 + 0.5 * c.style.w);
     }
     let clip = c.view_proj * vec4<f32>(pull(world), 1.0);
     if (clip.w < 0.3) {

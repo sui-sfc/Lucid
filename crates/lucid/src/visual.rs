@@ -636,7 +636,7 @@ impl VisualState {
         let Some(plan) = &self.city_plan else { return };
         let scan = SceneId::ScanCity.shader_id();
         let env = if (self.scene.ids[0] - scan).abs() < 0.5 { self.scene.env_a } else { self.scene.env_b };
-        let mut f = plan.frame(&geo, t, size, self.scene_settings.camera_movement, env[2], self.kick_pulse, self.city_art);
+        let mut f = plan.frame(&geo, t, size, self.scene_settings.camera_movement, env[2], self.kick_pulse, self.globals.energy[0], self.city_art);
         let g = &self.globals;
         // 線は青みの白にテーマの色を少し、走査光は暖色 (橙) にテーマのアクセントを少し
         let mix3 = |a: [f32; 3], b: [f32; 4], k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
