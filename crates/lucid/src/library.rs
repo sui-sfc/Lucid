@@ -93,6 +93,8 @@ pub struct LibraryTrack {
     pub title: String,
     pub artist: String,
     pub album: String,
+    /// アルバム内の収録順 (ディスク番号 × 1000 + トラック番号)。タグに無ければ None
+    pub track_no: Option<u32>,
     pub duration: Option<f64>,
     /// 拡張子 (大文字。例 "FLAC")
     pub format: String,
@@ -250,15 +252,16 @@ pub fn read_single(audio_path: &Path) -> LibraryTrack {
 
 fn read_track(audio_path: &Path, subdir: &str, lyrics_file: Option<(LyricsKind, &Path)>) -> LibraryTrack {
     let lyrics = lyrics_file.map(|(k, _)| k).unwrap_or(LyricsKind::None);
-    let (mut title, mut artist, album, duration, from_filename) = match decode::probe_meta(audio_path) {
+    let (mut title, mut artist, album, track_no, duration, from_filename) = match decode::probe_meta(audio_path) {
         Ok((m, dur)) => {
             let stem = audio_path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
             let inferred = m.title.as_deref() == Some(stem) && m.artist.is_none();
-            (m.title.unwrap_or_default(), m.artist.unwrap_or_default(), m.album.unwrap_or_default(), dur, inferred)
+            let no = m.track.map(|t| m.disc.unwrap_or(1).min(99) * 1000 + t.min(999));
+            (m.title.unwrap_or_default(), m.artist.unwrap_or_default(), m.album.unwrap_or_default(), no, dur, inferred)
         }
         Err(_) => {
             let (a, t) = infer_from_filename(audio_path);
-            (t, a, String::new(), None, true)
+            (t, a, String::new(), None, None, true)
         }
     };
 
@@ -287,6 +290,7 @@ fn read_track(audio_path: &Path, subdir: &str, lyrics_file: Option<(LyricsKind, 
         title,
         artist,
         album,
+        track_no,
         duration,
         format: audio_path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_uppercase(),
         lyrics,

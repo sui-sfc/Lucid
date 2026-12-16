@@ -8,7 +8,7 @@
 //!   "general": { "default_view": "home" },
 //!   "visual": { "mode": "cyberwire", "theme": "original", "fx": "normal", "show_hud": true, "show_lyrics": true, "ui_theme": "standard" },
 //!   "audio": { "volume": 0.85, "repeat": "all", "shuffle": false, "auto_next": true },
-//!   "library": { "filter_lyrics": false, "recursive": true, "layout": "list" },
+//!   "library": { "filter_lyrics": false, "recursive": true, "layout": "list" | "grid" | "albums" },
 //!   "analysis": { "offline": false }
 //! }
 //! ```

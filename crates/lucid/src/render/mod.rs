@@ -1013,7 +1013,7 @@ mod preview_tests {
             sample_rate: sr,
             channels: 1,
             samples,
-            meta: TrackMeta { title: Some("NEON OVERDRIVE".into()), artist: Some("LUCID SYNTH".into()), album: None },
+            meta: TrackMeta { title: Some("NEON OVERDRIVE".into()), artist: Some("LUCID SYNTH".into()), album: None, track: None, disc: None },
         };
         let features = analysis::analyze(&audio, |_| {});
         let lrc_text = "[00:01.00]電脳ノイズが響くネオン街\n[00:07.00]運命の歯車が回り出す世界\n[00:13.00]刃で闇を切り裂け 閃光よ 超えてゆけ！\n[00:19.00]硝子の鏡に映る君と僕\n[00:25.00]";
@@ -1192,7 +1192,7 @@ mod preview_tests {
             sample_rate: sr,
             channels: 1,
             samples,
-            meta: TrackMeta { title: Some("NEON OVERDRIVE".into()), artist: Some("CYBER UNIT 09".into()), album: None },
+            meta: TrackMeta { title: Some("NEON OVERDRIVE".into()), artist: Some("CYBER UNIT 09".into()), album: None, track: None, disc: None },
         };
         let features = analysis::analyze(&audio, |_| {});
         let lrc_text = "[00:01.00]電脳ノイズが響くネオン街\n[00:07.00]運命の歯車が回り出す世界\n[00:13.00]刃で闇を切り裂け 閃光よ 超えてゆけ！\n[00:19.00]硝子の鏡に映る君と僕\n[00:25.00]";
@@ -1207,6 +1207,7 @@ mod preview_tests {
         ];
 
         let track = |p: &str, title: &str, artist: &str, album: &str, dur: f64, lyrics: LyricsKind, st: AnalysisState| LibraryTrack {
+            track_no: None,
             path: PathBuf::from(p),
             title: title.into(),
             artist: artist.into(),
@@ -1226,7 +1227,7 @@ mod preview_tests {
         let tracks = vec![
             track("/Music/neon_overdrive.flac", "NEON OVERDRIVE", "CYBER UNIT 09", "Signal", 228.0, LyricsKind::Lrc, AnalysisState::Completed),
             track("/Music/crimson_blade.mp3", "紅蓮の刃 -Crimson Slash-", "KAIRO feat. MIRA", "Crimson", 254.0, LyricsKind::Lrc, AnalysisState::Completed),
-            track("/Music/clockwork_world.flac", "運命の歯車と終わらない夜", "ASTRAL ECHO", "Clockwork", 241.0, LyricsKind::Lrc, AnalysisState::NotAnalyzed),
+            track("/Music/clockwork_world.flac", "運命の歯車と終わらない夜", "ASTRAL ECHO", "Crimson", 241.0, LyricsKind::Lrc, AnalysisState::NotAnalyzed),
             track("/Music/glass_mirror.wav", "硝子の鏡に映る君と僕", "PHANTOM SYNTH", "Mirror", 267.0, LyricsKind::Txt, AnalysisState::Analyzing),
             track("/Music/rain_city.m4a", "雨の街で君を待っている", "Lumen", "Night Walk", 213.0, LyricsKind::None, AnalysisState::LyricsMissing),
             track("/Music/deep_blue.ogg", "Deep Blue", "Aquarium", "Ocean", 302.0, LyricsKind::Lrc, AnalysisState::Failed),
@@ -1240,7 +1241,7 @@ mod preview_tests {
 
         // (名前, 画面, UI テーマ, グリッド, 映像モード, 映像テーマ, 時刻, Stage の操作 UI)
         #[allow(clippy::type_complexity)]
-        let shots: [(&str, ViewMode, UiTheme, bool, VisualMode, Theme, f64, bool); 11] = [
+        let shots: [(&str, ViewMode, UiTheme, bool, VisualMode, Theme, f64, bool); 13] = [
             ("20_home", ViewMode::Home, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 13.45, false),
             ("21_library_list", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
             ("22_library_grid_cyberpunk", ViewMode::Library, UiTheme::Cyberpunk, true, VisualMode::CyberGrid, Theme::Cyberpunk, 9.8, false),
@@ -1249,6 +1250,8 @@ mod preview_tests {
             ("11_cutin_left", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Cyberpunk, 2.2, false),
             ("12_stage_dock", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberGrid, Theme::Cyberpunk, 8.6, true),
             ("13_center_impact_blade", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberWire, Theme::NeonTokyo, 13.45, false),
+            ("28_albums", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+            ("29_album_open", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
             ("25_library_en", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
             ("26_settings_en", ViewMode::Settings, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
             ("27_score_en", ViewMode::Score, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
@@ -1297,6 +1300,7 @@ mod preview_tests {
             // 操作画面 (egui)。レイアウトが落ち着くまで数フレーム回し、フォントの画像も GPU に送る
             let mut gui_frame = None;
             gui.set_stage_chrome_override(Some(show_dock));
+            gui.set_open_album(name.contains("album_open").then(|| ("Crimson".to_string(), std::path::PathBuf::from("/Music"))));
             {
                 let input = GuiInput {
                     view,
@@ -1368,7 +1372,13 @@ mod preview_tests {
                     offline: false,
                     recursive: true,
                     filter_lyrics: false,
-                    grid_layout: grid,
+                    layout: if name.contains("album") {
+                        crate::ui::LibLayout::Albums
+                    } else if grid {
+                        crate::ui::LibLayout::Grid
+                    } else {
+                        crate::ui::LibLayout::List
+                    },
                     default_view: ViewMode::Home,
                     toast: None,
                 };
@@ -1517,7 +1527,7 @@ mod preview_tests {
             sample_rate: sr,
             channels: 1,
             samples,
-            meta: TrackMeta { title: Some("PHANTOM SKETCH".into()), artist: Some("LLM DIRECTOR".into()), album: None },
+            meta: TrackMeta { title: Some("PHANTOM SKETCH".into()), artist: Some("LLM DIRECTOR".into()), album: None, track: None, disc: None },
         };
         let features = analysis::analyze(&audio, |_| {});
         let lrc_text = concat!(
@@ -1799,7 +1809,7 @@ mod scene_preview_tests {
             let chord: f32 = freqs.iter().map(|&f| (std::f32::consts::TAU * f * t).sin()).sum::<f32>() * 0.15;
             samples.push((chord + kick) * env);
         }
-        let audio = DecodedAudio { sample_rate: sr, channels: 1, samples, meta: TrackMeta { title: Some("RAIN".into()), artist: None, album: None } };
+        let audio = DecodedAudio { sample_rate: sr, channels: 1, samples, meta: TrackMeta { title: Some("RAIN".into()), artist: None, album: None, track: None, disc: None } };
         let features = analysis::analyze(&audio, |_| {});
         let lrc_text = "[00:01.00]雨の街で君を待っている\n[00:07.00]ネオンが滲む夜に\n[00:13.00]傘を閉じて走り出す\n[00:19.00]明日の空へ\n[00:23.00]";
         let lyr = lyrics::analyze(LyricsSource::Synced { lines: lrc::parse(lrc_text).unwrap(), origin: "demo.lrc".into() }, audio.duration());

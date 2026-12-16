@@ -22,6 +22,33 @@ pub enum ViewMode {
     Settings,
 }
 
+/// ライブラリの表示形式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibLayout {
+    List,
+    Grid,
+    /// アルバムごとにまとめ、開くと収録曲を出す
+    Albums,
+}
+
+impl LibLayout {
+    pub fn key(self) -> &'static str {
+        match self {
+            LibLayout::List => "list",
+            LibLayout::Grid => "grid",
+            LibLayout::Albums => "albums",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "grid" => LibLayout::Grid,
+            "albums" => LibLayout::Albums,
+            _ => LibLayout::List,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmField {
     Endpoint,
@@ -65,7 +92,7 @@ pub enum UiAction {
     RemoveTrack(PathBuf),
     RemoveFolder(PathBuf),
     ToggleFilterLyrics,
-    SetGridLayout(bool),
+    SetLibraryLayout(LibLayout),
     ToggleRecursive,
     ToggleImportLyricsOnly,
     /// 手入力した歌詞を保存する (曲, 本文)

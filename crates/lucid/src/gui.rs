@@ -3,7 +3,7 @@
 //! 要件定義書の不変条件 4: 操作画面は「使いやすさ」を優先し、Visual Stage (`ui.rs`) とは明確に分ける。
 //! この画面は状態を持たない描画関数の集まりで、操作はすべて `UiAction` としてアプリに返す。
 
-use crate::ui::SceneParam;
+use crate::ui::{LibLayout, SceneParam};
 use lucid_core::semantics::SceneId;
 use crate::i18n::tr;
 use crate::art::ArtCache;
@@ -100,7 +100,7 @@ pub struct GuiInput<'a> {
     pub offline: bool,
     pub recursive: bool,
     pub filter_lyrics: bool,
-    pub grid_layout: bool,
+    pub layout: LibLayout,
     pub default_view: ViewMode,
     pub toast: Option<&'a str>,
 }
@@ -238,6 +238,8 @@ pub struct Gui {
     score: score_view::ScoreState,
     /// 歌詞の手入力ダイアログ (曲, 曲名, 本文)
     lyrics_editor: Option<(PathBuf, String, String)>,
+    /// アルバム表示で開いているアルバム
+    open_album: Option<(String, PathBuf)>,
     /// 今の画面と、それに切り替えた時刻 (画面遷移のフェード用)
     view_since: (ViewMode, f64),
     fade: bool,
@@ -284,6 +286,7 @@ impl Gui {
             stage_chrome_override: None,
             score: Default::default(),
             lyrics_editor: None,
+            open_album: None,
             view_since: (ViewMode::Home, f64::NEG_INFINITY),
             fade: true,
         }
@@ -429,6 +432,11 @@ impl Gui {
         }
         ui.multiply_opacity(self.stage_chrome);
         true
+    }
+
+    #[cfg(test)]
+    pub fn set_open_album(&mut self, key: Option<(String, PathBuf)>) {
+        self.open_album = key;
     }
 
     #[cfg(test)]
@@ -592,11 +600,16 @@ impl Gui {
                         out.push(UiAction::ToggleFilterLyrics);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.selectable_label(input.grid_layout, tr("グリッド")).clicked() && !input.grid_layout {
-                            out.push(UiAction::SetGridLayout(true));
-                        }
-                        if ui.selectable_label(!input.grid_layout, tr("リスト")).clicked() && input.grid_layout {
-                            out.push(UiAction::SetGridLayout(false));
+                        // 右から並ぶので逆順に置く
+                        for (l, label) in [(LibLayout::Albums, tr("アルバム")), (LibLayout::Grid, tr("グリッド")), (LibLayout::List, tr("リスト"))] {
+                            if ui.selectable_label(input.layout == l, label).clicked() {
+                                if input.layout != l {
+                                    out.push(UiAction::SetLibraryLayout(l));
+                                }
+                                if l == LibLayout::Albums {
+                                    self.open_album = None;
+                                }
+                            }
                         }
                     });
                 });
@@ -609,7 +622,9 @@ impl Gui {
                 } else if rows.is_empty() {
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| ui.label(RichText::new(tr("条件に合う曲がありません")).color(pal.dim)));
-                } else if input.grid_layout {
+                } else if input.layout == LibLayout::Albums {
+                    self.albums_view(ui, input, pal, &rows, out);
+                } else if input.layout == LibLayout::Grid {
                     self.grid_view(ui, input, pal, &rows, out);
                 } else {
                     self.list_view(ui, input, pal, &rows, out);
@@ -734,6 +749,98 @@ impl Gui {
                 }
             }
         });
+    }
+
+    /// アルバムごとのカード。クリックで開くと収録曲の一覧になる。
+    fn albums_view(&mut self, ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, rows: &[usize], out: &mut Vec<UiAction>) {
+        let albums = group_albums(input.tracks, rows, self.sort_desc);
+        if let Some(key) = self.open_album.clone() {
+            match albums.iter().find(|a| a.key == key) {
+                Some(a) => return self.album_detail(ui, input, pal, a, out),
+                // 絞り込みで消えたら一覧に戻る
+                None => self.open_album = None,
+            }
+        }
+        // 再生の前後の曲は、アルバム順・収録順に並べる
+        self.visible = albums.iter().flat_map(|a| a.tracks.iter().map(|&i| input.tracks[i].path.clone())).collect();
+
+        const CARD_W: f32 = 168.0;
+        const CARD_H: f32 = 232.0;
+        const GAP: f32 = 16.0;
+        let w = ui.available_width();
+        let per_row = (((w + GAP) / (CARD_W + GAP)).floor() as usize).max(1);
+        let n_rows = albums.len().div_ceil(per_row);
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, CARD_H + GAP, n_rows, |ui, range| {
+            for r in range {
+                let (line, _) = ui.allocate_exact_size(Vec2::new(w, CARD_H + GAP), Sense::hover());
+                for c in 0..per_row {
+                    let Some(a) = albums.get(r * per_row + c) else { break };
+                    let first = &input.tracks[a.tracks[0]];
+                    let rect = egui::Rect::from_min_size(egui::pos2(line.min.x + c as f32 * (CARD_W + GAP), line.min.y), Vec2::new(CARD_W, CARD_H));
+                    let resp = ui.interact(rect, ui.scope_id().with(("album", r * per_row + c)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let p = ui.painter_at(rect);
+                    if resp.hovered() {
+                        p.rect_filled(rect, CornerRadius::same(pal.radius), pal.panel_hi);
+                    }
+                    let art = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::splat(CARD_W - 16.0));
+                    art_or_placeholder(&p, &mut self.art, art, first, pal);
+                    let playing = input.now.as_ref().is_some_and(|n| a.tracks.iter().any(|&i| input.tracks[i].path == n.path));
+                    clip_text(&p, egui::pos2(art.min.x, art.max.y + 16.0), &a.title, FontId::proportional(14.0), if playing { pal.accent } else { pal.text }, art.width());
+                    clip_text(&p, egui::pos2(art.min.x, art.max.y + 36.0), &a.artist, FontId::proportional(12.5), pal.dim, art.width());
+                    p.text(egui::pos2(art.min.x, art.max.y + 56.0), Align2::LEFT_CENTER, trf!("{} 曲", a.tracks.len()), FontId::proportional(12.0), pal.dim);
+                    if resp.clicked() {
+                        self.open_album = Some(a.key.clone());
+                    }
+                    if resp.double_clicked() {
+                        self.visible = a.tracks.iter().map(|&i| input.tracks[i].path.clone()).collect();
+                        out.push(UiAction::PlayInContext(first.path.clone()));
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(tr("アルバムを再生")).clicked() {
+                            self.visible = a.tracks.iter().map(|&i| input.tracks[i].path.clone()).collect();
+                            out.push(UiAction::PlayInContext(first.path.clone()));
+                            ui.close();
+                        }
+                        if ui.button(tr("キューに追加")).clicked() {
+                            out.extend(a.tracks.iter().map(|&i| UiAction::QueueAdd(input.tracks[i].path.clone())));
+                            ui.close();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn album_detail(&mut self, ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, a: &Album, out: &mut Vec<UiAction>) {
+        self.visible = a.tracks.iter().map(|&i| input.tracks[i].path.clone()).collect();
+        let first = &input.tracks[a.tracks[0]];
+        if ui.button(tr("← アルバム一覧")).clicked() {
+            self.open_album = None;
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let (art, _) = ui.allocate_exact_size(Vec2::splat(140.0), Sense::hover());
+            art_or_placeholder(ui.painter(), &mut self.art, art, first, pal);
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(&a.title).family(bold()).size(26.0).color(pal.text));
+                ui.label(RichText::new(&a.artist).size(15.0).color(pal.dim));
+                let total: f64 = a.tracks.iter().filter_map(|&i| input.tracks[i].duration).sum();
+                ui.label(RichText::new(format!("{}  ·  {}", trf!("{} 曲", a.tracks.len()), mmss(total))).color(pal.dim));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(accent_button(pal, tr("▶ 再生"))).clicked() {
+                        out.push(UiAction::PlayInContext(first.path.clone()));
+                    }
+                    if ui.button(tr("キューに追加")).clicked() {
+                        out.extend(a.tracks.iter().map(|&i| UiAction::QueueAdd(input.tracks[i].path.clone())));
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+        self.list_view(ui, input, pal, &a.tracks, out);
     }
 
     fn track_interactions(&mut self, resp: &egui::Response, t: &LibraryTrack, out: &mut Vec<UiAction>) {
@@ -1676,6 +1783,46 @@ fn state_badge(p: &egui::Painter, left_center: egui::Pos2, s: AnalysisState, pal
 }
 
 /// アルバムアート。まだ読めていないか無い曲は色と頭文字の代用表示。
+/// ライブラリのアルバム。同じフォルダにある同じアルバム名の曲をまとめる (同名の別アルバムを混ぜないため)。
+struct Album {
+    key: (String, PathBuf),
+    title: String,
+    artist: String,
+    /// 収録順 (タグのディスク・トラック番号、無ければファイル名順)
+    tracks: Vec<usize>,
+}
+
+fn group_albums(tracks: &[LibraryTrack], rows: &[usize], desc: bool) -> Vec<Album> {
+    let mut map: std::collections::HashMap<(String, PathBuf), Vec<usize>> = std::collections::HashMap::new();
+    for &i in rows {
+        let t = &tracks[i];
+        let dir = t.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        map.entry((t.album.trim().to_string(), dir)).or_default().push(i);
+    }
+    let mut albums: Vec<Album> = map
+        .into_iter()
+        .map(|(key, mut ids)| {
+            // タグのトラック番号順。番号の無い曲はファイル名順で後ろに並べる
+            ids.sort_by_cached_key(|&i| {
+                (tracks[i].track_no.unwrap_or(u32::MAX), tracks[i].path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default())
+            });
+            let a0 = &tracks[ids[0]].artist;
+            let artist = if ids.iter().all(|&i| &tracks[i].artist == a0) { a0.clone() } else { tr("複数のアーティスト").to_string() };
+            let title = if key.0.is_empty() {
+                key.1.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("アルバム名なし").to_string())
+            } else {
+                key.0.clone()
+            };
+            Album { key, title, artist, tracks: ids }
+        })
+        .collect();
+    albums.sort_by_cached_key(|a| (a.title.to_lowercase(), a.artist.to_lowercase()));
+    if desc {
+        albums.reverse();
+    }
+    albums
+}
+
 fn art_or_placeholder(p: &egui::Painter, arts: &mut ArtCache, rect: egui::Rect, t: &LibraryTrack, pal: &Pal) {
     match arts.get(&t.path) {
         Some(tex) => paint_texture(p, rect, tex, pal),

@@ -128,7 +128,7 @@ struct App {
     tracks: Vec<LibraryTrack>,
     recent: Vec<PathBuf>,
     filter_lyrics: bool,
-    grid_layout: bool,
+    layout: ui::LibLayout,
     recursive: bool,
     scans_in_flight: usize,
     scan_error: Option<String>,
@@ -222,7 +222,7 @@ impl App {
     fn save_library_prefs(&mut self) {
         self.cfg.library.filter_lyrics = self.filter_lyrics;
         self.cfg.library.recursive = self.recursive;
-        self.cfg.library.layout = if self.grid_layout { "grid".into() } else { "list".into() };
+        self.cfg.library.layout = self.layout.key().into();
         self.cfg.library.background_analysis = self.background_analysis;
         config::save_library(&self.cfg.library);
     }
@@ -793,8 +793,8 @@ impl App {
                 self.filter_lyrics = !self.filter_lyrics;
                 self.save_library_prefs();
             }
-            UiAction::SetGridLayout(on) => {
-                self.grid_layout = on;
+            UiAction::SetLibraryLayout(l) => {
+                self.layout = l;
                 self.save_library_prefs();
             }
             UiAction::SetOutputDevice(id) => {
@@ -1447,7 +1447,7 @@ impl App {
                     offline: self.offline,
                     recursive: self.recursive,
                     filter_lyrics: self.filter_lyrics,
-                    grid_layout: self.grid_layout,
+                    layout: self.layout,
                     default_view: self.default_view,
                     toast: self.ui.toast(),
                 };
@@ -1912,7 +1912,7 @@ fn main() -> anyhow::Result<()> {
         tracks,
         recent,
         filter_lyrics: cfg.library.filter_lyrics,
-        grid_layout: cfg.library.layout == "grid",
+        layout: ui::LibLayout::parse(&cfg.library.layout),
         recursive: cfg.library.recursive,
         scans_in_flight: 0,
         scan_error: None,
