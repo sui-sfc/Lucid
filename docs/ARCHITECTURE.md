@@ -41,15 +41,19 @@
 | `  src/director.rs` | 特徴量から配色と演出キュー (BuildUp / Drop / Breakdown / Modulation) を決める |
 | `  src/score.rs` | Visual Score の型 (解析と描画の境界) |
 | `  src/sketch.rs` | ワイヤーの絵コンテ (LLM が選ぶ部品 24 種と動き) の型 |
-| `  src/spectrum.rs` | 再生中のリアルタイムスペクトル |
+| `  src/spectrum.rs` | 再生中のリアルタイムスペクトルと特徴量 (RMS・Peak・Spectral Flux・Stereo Width) |
 | `  src/bin/analyze.rs` | 解析結果を表示する CLI (`lucid-analyze`) |
 | `  examples/mock_llm.rs` | テスト用の偽の LLM サーバー (Ollama の API の形だけ真似る) |
 | `crates/lucid/` | Windows アプリ本体 |
 | `  src/player.rs` | 音声出力 (cpal → WASAPI) と再生位置・音量の管理 |
-| `  src/library.rs` | 指定フォルダの非同期スキャン (既定で `.lrc`/`.txt` 歌詞付き曲のみ抽出、高速タグ読み取り) |
+| `  src/audio_source.rs` | 音声の出どころの抽象 (`AudioSource`)。v0.2 はローカル再生 (`player.rs`) のみ |
+| `  src/library.rs` | フォルダの非同期スキャン (全音声ファイル、高速タグ読み取り・歌詞ファイル検出) と解析状態 5 種 |
+| `  src/library_db.rs` | ライブラリの保存先 (SQLite `%LOCALAPPDATA%\Lucid\library.db`: フォルダ・曲・解析状態・再生履歴) |
+| `  src/secret.rs` | LLM の API キーを Windows の資格情報マネージャーへ保存 (`keyring-core`) |
+| `  src/gui.rs` | 操作画面 (egui): Home / Library / Settings / ミニプレイヤー / 再生キュー、Standard と Cyberpunk の UI テーマ |
 | `  src/loader.rs` | 別スレッドでの読み込み、解析キャッシュ、裏での LLM 解析 |
-| `  src/config.rs` | 設定ファイル (`%APPDATA%\Lucid\config.json` — 表示・音量/再生・ライブラリ・解析の安全部分保存) |
-| `  src/ui.rs` | サイバーパンク・ホログラム音楽デッキ (`DECK` / `STAGE` / `CONFIG`) のレイアウト・操作 |
+| `  src/config.rs` | 設定ファイル (`%APPDATA%\Lucid\config.json` — 表示・音量/再生・ライブラリ・解析。API キーは保存しない) |
+| `  src/ui.rs` | Visual Stage の最小限の重ね UI (自前 GPU 描画。操作画面は `gui.rs`) |
 | `  src/visual.rs` | 再生位置からシェーダーの値と粒子を作る (3 モード・4 テーマ・FX 強度) |
 | `  src/wire.rs` | ワイヤーアニメーション (描き進み・変形・ホログラム残像・Deck 透過窓投影・先読みタイムライン HUD) |
 | `  src/wire_shapes.rs` | ワイヤーの形 25 種と、絵コンテの部品 24 種の生成 |
@@ -152,7 +156,7 @@
 | Ollama (ローカル / リモート) | `http://localhost:11434` 等 | `/api/chat` | `Authorization: Bearer <key>` (任意) |
 | Anthropic API | `https://api.anthropic.com` | `/v1/messages` | `x-api-key: <key>` + `anthropic-version` |
 
-- API キーは `config.json` / GUI `[03 CONFIG]` (`PASTE`・`Ctrl+V`・マスク表示・`TEST API` 対応) / `--llm-api-key` / 環境変数 (`LUCID_LLM_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `DASHSCOPE_API_KEY` 等) から読み込みます
+- API キーは Windows の資格情報マネージャー (Settings › AI から入力。v0.1 の `config.json` 平文保存分は起動時に移行) / `--llm-api-key` / 環境変数 (`LUCID_LLM_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `DASHSCOPE_API_KEY` 等) から読み込みます
 - `/models` 一覧取得が無効 (403/404/405) な外部 API やリバースプロキシでも、`endpoint` と `model` が両方指定されていればそのままチャットエンドポイントへ直接接続します
 
 **出力の頑健な読み取り**: Ollama には `format` スキーマ、OpenAI 互換 API には `response_format: json_schema` を送り、非対応サーバー (400/422/500/501) では `response_format` を外して自動リトライします。さらに Qwen3 / QwQ / DeepSeek-R1 などの思考タグ (`<think>...</think>`) を除去したうえでコードブロックや前置きを飛ばし、`{` 〜 `}` を JSON として検証します。
@@ -246,7 +250,7 @@
 
 **描き進み・形状別モーション・ホログラム演出**: 線は行が歌われるのに合わせて一筆書きのように伸び、ペン先は明るく光ります。形の特性に応じてモーションプロファイルを 2 系統に分けています:
 - **幾何・回転系 (`Kinetic`)**: トーラス (ドーナツ)・トンネル・二重らせん・電脳コア・プリズム等はサビや溜め・ドロップに乗ってキレよく高速回転します
-- **具象モチーフ系 (`Iconic`)**: ハート・街並み・花・刃・時計歯車・月・雨・LLM 絵コンテ等は正面基準の緩やかな立体パンと輪郭を崩さない振動に抑え、何を描いているか一目で分かる可読性を保ちます (`03 CONFIG` から `CALM` / `BALANCED` / `DYNAMIC` で調整可能)
+- **具象モチーフ系 (`Iconic`)**: ハート・街並み・花・刃・時計歯車・月・雨・LLM 絵コンテ等は正面基準の緩やかな立体パンと輪郭を崩さない振動に抑え、何を描いているか一目で分かる可読性を保ちます (Settings の `動きの強さ` で `CALM` / `BALANCED` / `DYNAMIC` を調整可能)
 
 **音との連動**: 拍で膨らむ、溜め (BuildUp) で締まって回転が速まる、ドロップや転調の瞬間だけホログラム残像・グリッチが鋭く走ります。
 
@@ -264,8 +268,8 @@
 3. **ポストプロセス (`post.wgsl`)**:
    - ACES フィルミックトーンマッピング、キック・スネア・ドロップ・転調に連動する放射状色収差、水平グリッチスライス、微細な走査線とフィルムグレイン、周辺減光 (ビネット) を適用します (`G` キーで `NORMAL` / `OVERDRIVE` / `MINIMAL` 切替)
 4. **サイバーパンク GPU UI & 曲解析連動カットイン歌詞 (`shaders/ui.wgsl`, `ui.rs`, `render/text.rs`)**:
-   - 面取り矩形 SDF・ネオン発光ボーダー・シザー切抜きを 1 回のインスタンシング描画で描く専用 UI シェーダーと、スロット単位シェイプキャッシュ付き `glyphon` ラベルを合成します。`DECK` 画面では透過ライブ窓の中央に 3D ワイヤーをオフセット投影し、`CONFIG` 画面から全設定を変更・自動保存できます
-   - `STAGE` 画面では `director.rs` が曲構造・ドロップ・転調・テンション・人称・動きの語から先読み決定した `LyricCue` に従い、左右サイバーカットイン帯 (`CutInLeft` / `CutInRight`)・中央スラムインパクト (`CenterImpact`)・人称別サイドテロップ (`SideLeft` / `SideRight`)・浮上 (`FloatRise`)・下部字幕 (`Bottom`) とキネティックモーション (`Slash` / `Bounce` / `GlitchSnap` / `Bloom` / `DriftDown`) で歌詞を演出します (`03 CONFIG` の `LYRIC: CUT-IN / CLASSIC` で切替可能)
+   - 面取り矩形 SDF・ネオン発光ボーダー・シザー切抜きを 1 回のインスタンシング描画で描く専用 UI シェーダーと、スロット単位シェイプキャッシュ付き `glyphon` ラベルを合成します。v0.2 からは Visual Stage のドックとトップバーだけをこの自前 UI で描き、Home / Library / Settings は egui (`gui.rs`、`egui-wgpu` で同じ描画面の最後に重ねる) に移しました。Home では映像の見える領域に 3D ワイヤーを寄せて投影します
+   - `STAGE` 画面では `director.rs` が曲構造・ドロップ・転調・テンション・人称・動きの語から先読み決定した `LyricCue` に従い、左右サイバーカットイン帯 (`CutInLeft` / `CutInRight`)・中央スラムインパクト (`CenterImpact`)・人称別サイドテロップ (`SideLeft` / `SideRight`)・浮上 (`FloatRise`)・下部字幕 (`Bottom`) とキネティックモーション (`Slash` / `Bounce` / `GlitchSnap` / `Bloom` / `DriftDown`) で歌詞を演出します (Settings の `曲の展開に合わせた歌詞演出 (カットイン)` で切替可能)
 
 ## 8. 解析キャッシュ
 

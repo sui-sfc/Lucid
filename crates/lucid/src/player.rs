@@ -107,6 +107,39 @@ impl Player {
     }
 }
 
+impl crate::audio_source::AudioSource for Player {
+    fn has_audio(&self) -> bool {
+        Player::has_audio(self)
+    }
+    fn duration(&self) -> f64 {
+        Player::duration(self)
+    }
+    fn position(&self) -> f64 {
+        Player::position(self)
+    }
+    fn is_playing(&self) -> bool {
+        Player::is_playing(self)
+    }
+    fn set_playing(&self, on: bool) {
+        Player::set_playing(self, on)
+    }
+    fn seek(&self, sec: f64) {
+        Player::seek(self, sec)
+    }
+    fn volume(&self) -> f32 {
+        Player::volume(self)
+    }
+    fn set_volume(&self, v: f32) {
+        Player::set_volume(self, v)
+    }
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn pcm(&self) -> Option<(&[f32], usize)> {
+        Some((self.shared.samples.as_slice(), self.shared.channels))
+    }
+}
+
 fn open_stream(shared: Arc<Shared>, sample_rate: u32) -> Result<cpal::Stream> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or_else(|| anyhow!("音声出力デバイスが見つかりません"))?;

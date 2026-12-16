@@ -1,10 +1,9 @@
-//! 音楽フォルダのライブラリ・スキャナ。
+//! 音楽ライブラリの楽曲モデルと、フォルダのスキャナ。
 //!
-//! 指定フォルダ内の音声ファイルをバックグラウンドで走査し、
-//! デフォルトでは同名の `.lrc` / `.txt` 歌詞ファイルが存在する曲だけを読み込む。
-//! (設定から「歌詞なしも含めてすべて表示」へいつでも切り替え可能)
+//! フォルダ内の音声ファイルをバックグラウンドで走査し、タグ (曲名・アーティスト・アルバム・長さ) と
+//! 同名の `.lrc` / `.txt` 歌詞ファイルの有無を調べる。結果は `library_db` で SQLite に保存する。
+//! 歌詞の有無による絞り込みは表示側のフィルタで行う (要件定義書 8.5)。
 
-use crate::loader;
 use lucid_core::decode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,16 +23,66 @@ pub enum LyricsKind {
 }
 
 impl LyricsKind {
-    pub fn badge(self) -> &'static str {
+    pub fn has_lyrics(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn key(self) -> &'static str {
         match self {
-            Self::Lrc => "LRC",
-            Self::Txt => "TXT",
-            Self::None => "AUDIO",
+            Self::Lrc => "lrc",
+            Self::Txt => "txt",
+            Self::None => "none",
         }
     }
 
-    pub fn has_lyrics(self) -> bool {
-        !matches!(self, Self::None)
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "lrc" => Self::Lrc,
+            "txt" => Self::Txt,
+            _ => Self::None,
+        }
+    }
+}
+
+/// 楽曲の解析状態 (要件定義書 8.5)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisState {
+    NotAnalyzed,
+    /// 解析中 (保存はせず、実行中だけの状態)
+    Analyzing,
+    Completed,
+    /// 解析は済んだが歌詞が見つからなかった
+    LyricsMissing,
+    Failed,
+}
+
+impl AnalysisState {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::NotAnalyzed | Self::Analyzing => "not_analyzed",
+            Self::Completed => "completed",
+            Self::LyricsMissing => "lyrics_missing",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "completed" => Self::Completed,
+            "lyrics_missing" => Self::LyricsMissing,
+            "failed" => Self::Failed,
+            _ => Self::NotAnalyzed,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NotAnalyzed => "未解析",
+            Self::Analyzing => "解析中",
+            Self::Completed => "解析済み",
+            Self::LyricsMissing => "歌詞なし",
+            Self::Failed => "解析失敗",
+        }
     }
 }
 
@@ -42,41 +91,41 @@ pub struct LibraryTrack {
     pub path: PathBuf,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub duration: Option<f64>,
+    /// 拡張子 (大文字。例 "FLAC")
+    pub format: String,
     pub lyrics: LyricsKind,
     pub lyric_lines: usize,
+    /// ライブラリフォルダからの相対フォルダ ("/" 区切り)
     pub subdir: String,
-    pub cached: bool,
+    pub analysis: AnalysisState,
+    /// ライブラリに登録した時刻 (UNIX 秒)
+    pub added_at: i64,
+    pub last_played: Option<i64>,
+    pub play_count: u32,
+    /// ファイルの更新時刻 (UNIX 秒) とサイズ。変わっていたら再解析の対象にする
+    pub mtime: i64,
+    pub size: i64,
 }
 
 impl LibraryTrack {
-    /// 空白区切りの AND 検索 (曲名・アーティスト・サブフォルダ・ファイル名・歌詞種別)。
+    /// 空白区切りの AND 検索 (曲名・アーティスト・アルバム・サブフォルダ・ファイル名・形式)。
     pub fn matches_query(&self, query: &str) -> bool {
         let q = query.trim();
         if q.is_empty() {
             return true;
         }
         let fname = self.path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-        let hay = format!(
-            "{} {} {} {} {}",
-            self.title,
-            self.artist,
-            self.subdir,
-            fname,
-            self.lyrics.badge()
-        )
-        .to_lowercase();
+        let hay = format!("{} {} {} {} {} {}", self.title, self.artist, self.album, self.subdir, fname, self.format).to_lowercase();
         q.split_whitespace().all(|tok| hay.contains(&tok.to_lowercase()))
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct ScanResult {
-    pub generation: u64,
+    pub folder: PathBuf,
     pub tracks: Vec<LibraryTrack>,
-    pub total_audio: usize,
-    pub hidden_without_lyrics: usize,
-    pub lyrics_only: bool,
     pub error: Option<String>,
 }
 
@@ -89,14 +138,13 @@ pub fn is_audio_file(path: &Path) -> bool {
 /// バックグラウンドスレッドでフォルダをスキャンし、完了時にコールバックへ通知する。
 pub fn spawn_scan(
     folder: PathBuf,
-    lyrics_only: bool,
     recursive: bool,
     gen_counter: Arc<AtomicU64>,
     send: impl FnOnce(ScanResult) + Send + 'static,
 ) -> u64 {
     let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        let result = scan_folder_sync(&folder, lyrics_only, recursive, &gen_counter, my_gen);
+        let result = scan_folder_sync(&folder, recursive, &gen_counter, my_gen);
         if gen_counter.load(Ordering::SeqCst) == my_gen {
             send(result);
         }
@@ -104,29 +152,14 @@ pub fn spawn_scan(
     my_gen
 }
 
-pub fn scan_folder_sync(
-    root: &Path,
-    lyrics_only: bool,
-    recursive: bool,
-    gen_counter: &AtomicU64,
-    my_gen: u64,
-) -> ScanResult {
+pub fn scan_folder_sync(root: &Path, recursive: bool, gen_counter: &AtomicU64, my_gen: u64) -> ScanResult {
+    let mut res = ScanResult { folder: root.to_path_buf(), tracks: Vec::new(), error: None };
     if !root.is_dir() {
-        return ScanResult {
-            generation: my_gen,
-            tracks: Vec::new(),
-            total_audio: 0,
-            hidden_without_lyrics: 0,
-            lyrics_only,
-            error: Some(format!("フォルダが見つかりません: {}", root.display())),
-        };
+        res.error = Some(format!("フォルダが見つかりません: {}", root.display()));
+        return res;
     }
 
-    let mut tracks = Vec::new();
-    let mut total_audio = 0usize;
-    let mut hidden_without_lyrics = 0usize;
     let mut stack = vec![root.to_path_buf()];
-
     while let Some(dir) = stack.pop() {
         if gen_counter.load(Ordering::SeqCst) != my_gen {
             break;
@@ -136,7 +169,7 @@ pub fn scan_folder_sync(
         };
         let mut files: Vec<PathBuf> = Vec::new();
         let mut subdirs: Vec<PathBuf> = Vec::new();
-        // stem(小文字) -> (lrc_path, txt_path)
+        // stem(小文字) -> 歌詞ファイル
         let mut lrc_map: HashMap<String, PathBuf> = HashMap::new();
         let mut txt_map: HashMap<String, PathBuf> = HashMap::new();
 
@@ -173,91 +206,101 @@ pub fn scan_folder_sync(
             if gen_counter.load(Ordering::SeqCst) != my_gen {
                 break;
             }
-            total_audio += 1;
-            let stem_key = audio_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_lowercase();
-            let (lyrics, lyrics_file) = if let Some(p) = lrc_map.get(&stem_key) {
-                (LyricsKind::Lrc, Some(p.as_path()))
-            } else if let Some(p) = txt_map.get(&stem_key) {
-                (LyricsKind::Txt, Some(p.as_path()))
-            } else {
-                (LyricsKind::None, None)
-            };
-
-            if lyrics_only && !lyrics.has_lyrics() {
-                hidden_without_lyrics += 1;
-                continue;
-            }
-
-            let (mut title, mut artist, duration, from_filename) = match decode::probe_meta(&audio_path) {
-                Ok((m, dur)) => {
-                    let stem = audio_path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-                    let inferred = m.title.as_deref() == Some(stem) && m.artist.is_none();
-                    (m.title.unwrap_or_default(), m.artist.unwrap_or_default(), dur, inferred)
-                }
-                Err(_) => {
-                    let (a, t) = infer_from_filename(&audio_path);
-                    (t, a, None, true)
-                }
-            };
-
-            let mut lyric_lines = 0usize;
-            if let Some(lf) = lyrics_file {
-                let info = inspect_lyrics_file(lf, lyrics);
-                lyric_lines = info.lines;
-                if (title.is_empty() || from_filename) && !info.title.is_empty() {
-                    title = info.title;
-                }
-                if artist.is_empty() && !info.artist.is_empty() {
-                    artist = info.artist;
-                }
-            }
-
-            if title.is_empty() {
-                let (a, t) = infer_from_filename(&audio_path);
-                title = t;
-                if artist.is_empty() {
-                    artist = a;
-                }
-            }
-            if artist.is_empty() {
-                artist = if subdir.is_empty() { "UNKNOWN ARTIST".into() } else { subdir.clone() };
-            }
-
-            let cached = loader::has_cache(&audio_path);
-            tracks.push(LibraryTrack {
-                path: audio_path,
-                title,
-                artist,
-                duration,
-                lyrics,
-                lyric_lines,
-                subdir: subdir.clone(),
-                cached,
-            });
+            let stem_key = audio_path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_lowercase();
+            let lyrics_file = lrc_map
+                .get(&stem_key)
+                .map(|p| (LyricsKind::Lrc, p.as_path()))
+                .or_else(|| txt_map.get(&stem_key).map(|p| (LyricsKind::Txt, p.as_path())));
+            res.tracks.push(read_track(&audio_path, &subdir, lyrics_file));
         }
     }
 
-    // LRC → TXT → AUDIO の優先度で同フォルダ内の曲名・アーティスト順に並べる
-    tracks.sort_by(|a, b| {
+    res.tracks.sort_by(|a, b| {
         a.subdir
             .to_lowercase()
             .cmp(&b.subdir.to_lowercase())
             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
             .then_with(|| a.path.cmp(&b.path))
     });
+    res
+}
 
-    ScanResult {
-        generation: my_gen,
-        tracks,
-        total_audio,
-        hidden_without_lyrics,
-        lyrics_only,
-        error: None,
+/// 単独のファイルをライブラリに追加するときの読み取り (同じフォルダの同名歌詞ファイルも探す)。
+pub fn read_single(audio_path: &Path) -> LibraryTrack {
+    let lyric = ["lrc", "LRC", "txt", "TXT"].iter().find_map(|ext| {
+        let p = audio_path.with_extension(ext);
+        p.is_file().then(|| (if ext.eq_ignore_ascii_case("lrc") { LyricsKind::Lrc } else { LyricsKind::Txt }, p))
+    });
+    read_track(audio_path, "", lyric.as_ref().map(|(k, p)| (*k, p.as_path())))
+}
+
+fn read_track(audio_path: &Path, subdir: &str, lyrics_file: Option<(LyricsKind, &Path)>) -> LibraryTrack {
+    let lyrics = lyrics_file.map(|(k, _)| k).unwrap_or(LyricsKind::None);
+    let (mut title, mut artist, album, duration, from_filename) = match decode::probe_meta(audio_path) {
+        Ok((m, dur)) => {
+            let stem = audio_path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            let inferred = m.title.as_deref() == Some(stem) && m.artist.is_none();
+            (m.title.unwrap_or_default(), m.artist.unwrap_or_default(), m.album.unwrap_or_default(), dur, inferred)
+        }
+        Err(_) => {
+            let (a, t) = infer_from_filename(audio_path);
+            (t, a, String::new(), None, true)
+        }
+    };
+
+    let mut lyric_lines = 0usize;
+    if let Some((kind, lf)) = lyrics_file {
+        let info = inspect_lyrics_file(lf, kind);
+        lyric_lines = info.lines;
+        if (title.is_empty() || from_filename) && !info.title.is_empty() {
+            title = info.title;
+        }
+        if artist.is_empty() && !info.artist.is_empty() {
+            artist = info.artist;
+        }
     }
+    if title.is_empty() {
+        let (a, t) = infer_from_filename(audio_path);
+        title = t;
+        if artist.is_empty() {
+            artist = a;
+        }
+    }
+
+    let (mtime, size) = file_stamp(audio_path);
+    LibraryTrack {
+        path: audio_path.to_path_buf(),
+        title,
+        artist,
+        album,
+        duration,
+        format: audio_path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_uppercase(),
+        lyrics,
+        lyric_lines,
+        subdir: subdir.to_string(),
+        analysis: AnalysisState::NotAnalyzed,
+        added_at: now_unix(),
+        last_played: None,
+        play_count: 0,
+        mtime,
+        size,
+    }
+}
+
+/// ファイルの更新時刻 (UNIX 秒) とサイズ。
+pub fn file_stamp(path: &Path) -> (i64, i64) {
+    let Ok(md) = std::fs::metadata(path) else { return (0, 0) };
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    (mtime, md.len() as i64)
+}
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 fn infer_from_filename(path: &Path) -> (String, String) {
@@ -311,7 +354,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scans_folder_with_lyrics_only_filter_by_default() {
+    fn scans_all_audio_and_detects_lyrics() {
         let tmp = std::env::temp_dir().join(format!("lucid_lib_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let sub = tmp.join("anime_op");
@@ -328,30 +371,27 @@ mod tests {
 
         let scan_gen = AtomicU64::new(1);
 
-        // lyrics_only = true (既定): 歌詞ありの 2 曲のみ読み込み、1 曲を除外
-        let filtered = scan_folder_sync(&tmp, true, true, &scan_gen, 1);
-        assert_eq!(filtered.total_audio, 3);
-        assert_eq!(filtered.hidden_without_lyrics, 1);
-        assert_eq!(filtered.tracks.len(), 2);
-        let neon = filtered.tracks.iter().find(|t| t.lyrics == LyricsKind::Lrc).unwrap();
+        let all = scan_folder_sync(&tmp, true, &scan_gen, 1);
+        assert_eq!(all.tracks.len(), 3);
+        let neon = all.tracks.iter().find(|t| t.lyrics == LyricsKind::Lrc).unwrap();
         assert_eq!(neon.title, "Neon Blade");
         assert_eq!(neon.artist, "Cyber Unit");
         assert_eq!(neon.lyric_lines, 2);
-        let star = filtered.tracks.iter().find(|t| t.lyrics == LyricsKind::Txt).unwrap();
+        assert_eq!(neon.format, "MP3");
+        let star = all.tracks.iter().find(|t| t.lyrics == LyricsKind::Txt).unwrap();
         assert_eq!(star.title, "Starlight");
         assert_eq!(star.artist, "Artist");
         assert_eq!(star.subdir, "anime_op");
         assert!(neon.matches_query("cyber blade"));
         assert!(!neon.matches_query("starlight"));
-
-        // lyrics_only = false: 歌詞なしも含めて 3 曲すべて読み込む
-        let all = scan_folder_sync(&tmp, false, true, &scan_gen, 1);
-        assert_eq!(all.tracks.len(), 3);
-        assert_eq!(all.hidden_without_lyrics, 0);
+        assert!(all.tracks.iter().any(|t| t.lyrics == LyricsKind::None));
 
         // recursive = false: サブフォルダは含めない
-        let shallow = scan_folder_sync(&tmp, true, false, &scan_gen, 1);
-        assert_eq!(shallow.tracks.len(), 1);
+        let shallow = scan_folder_sync(&tmp, false, &scan_gen, 1);
+        assert_eq!(shallow.tracks.len(), 2);
+
+        let single = read_single(&sub.join("Artist - Starlight.wav"));
+        assert_eq!(single.lyrics, LyricsKind::Txt);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

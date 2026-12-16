@@ -5,9 +5,10 @@
 //! ```json
 //! {
 //!   "llm": { "enabled": true, "endpoint": null, "model": null, "timeout_secs": 180, "batch": 8 },
-//!   "visual": { "mode": "cyberwire", "theme": "cyberpunk", "fx": "normal", "show_hud": true, "show_lyrics": true },
+//!   "general": { "default_view": "home" },
+//!   "visual": { "mode": "cyberwire", "theme": "original", "fx": "normal", "show_hud": true, "show_lyrics": true, "ui_theme": "standard" },
 //!   "audio": { "volume": 0.85, "repeat": "all", "shuffle": false, "auto_next": true },
-//!   "library": { "folder": null, "lyrics_only": true, "recursive": true },
+//!   "library": { "filter_lyrics": false, "recursive": true, "layout": "list" },
 //!   "analysis": { "offline": false }
 //! }
 //! ```
@@ -79,18 +80,53 @@ pub struct VisualConfig {
     pub show_hud: bool,
     /// 歌詞を表示する
     pub show_lyrics: bool,
+    /// 操作画面の UI テーマ: "standard" | "cyberpunk"
+    pub ui_theme: String,
 }
 
 impl Default for VisualConfig {
     fn default() -> Self {
         Self {
             mode: "cyberwire".into(),
-            theme: "cyberpunk".into(),
+            theme: "original".into(),
             fx: "normal".into(),
             motion: "balanced".into(),
             lyric_kinetic: true,
             show_hud: true,
             show_lyrics: true,
+            ui_theme: "standard".into(),
+        }
+    }
+}
+
+/// 操作画面の UI テーマ (要件定義書 8.1)。映像のカラーテーマ (`visual::Theme`) とは別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiTheme {
+    /// Premium / Minimal な標準デザイン
+    Standard,
+    /// v0.1 のサイバーパンク・ホログラム調
+    Cyberpunk,
+}
+
+impl UiTheme {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cyberpunk" | "cyber" => Self::Cyberpunk,
+            _ => Self::Standard,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Cyberpunk => "cyberpunk",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Cyberpunk => "Cyberpunk",
         }
     }
 }
@@ -157,21 +193,38 @@ impl Default for AudioConfig {
     }
 }
 
-/// フォルダライブラリの設定。デフォルトでは歌詞があるファイルだけを読み込む。
+/// ライブラリの表示設定。登録フォルダと楽曲はライブラリ DB (`library_db`) に保存する。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LibraryConfig {
-    /// ライブラリとして表示するフォルダ
+    /// v0.1 の単一ライブラリフォルダ。起動時にライブラリ DB へ移す
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
-    /// true のとき同名の .lrc / .txt 歌詞ファイルが存在する曲だけを読み込む (既定 true)
-    pub lyrics_only: bool,
-    /// サブフォルダも再帰的にスキャンする (既定 true)
+    /// 歌詞ファイルのある曲だけを表示するフィルタ (既定 false)
+    pub filter_lyrics: bool,
+    /// フォルダ追加時にサブフォルダも読み込む (既定 true)
     pub recursive: bool,
+    /// 一覧の表示形式: "list" | "grid"
+    pub layout: String,
 }
 
 impl Default for LibraryConfig {
     fn default() -> Self {
-        Self { folder: None, lyrics_only: true, recursive: true }
+        Self { folder: None, filter_lyrics: false, recursive: true, layout: "list".into() }
+    }
+}
+
+/// 起動時の動作。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    /// 起動時に開く画面: "home" | "library" | "stage"
+    pub default_view: String,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self { default_view: "home".into() }
     }
 }
 
@@ -186,6 +239,8 @@ pub struct AnalysisConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// 起動時の動作
+    pub general: GeneralConfig,
     /// ローカル LLM による歌詞解析
     pub llm: LlmConfig,
     /// 表示モード・カラーテーマ・ポストエフェクト設定
@@ -261,6 +316,11 @@ pub fn save_library(l: &LibraryConfig) {
     update(|c| c.library = l);
 }
 
+pub fn save_general(g: &GeneralConfig) {
+    let g = g.clone();
+    update(|c| c.general = g);
+}
+
 pub fn save_llm_enabled(enabled: bool) {
     update(|c| c.llm.enabled = enabled);
 }
@@ -315,10 +375,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_filter_lyrics_only_and_preserve_volume() {
+    fn defaults_show_all_tracks_and_preserve_volume() {
         let cfg = Config::default();
-        assert!(cfg.library.lyrics_only);
+        assert!(!cfg.library.filter_lyrics);
         assert!(cfg.library.recursive);
+        assert_eq!(UiTheme::parse(&cfg.visual.ui_theme), UiTheme::Standard);
         assert!((cfg.audio.volume - 0.85).abs() < 1e-6);
         assert_eq!(RepeatMode::parse(&cfg.audio.repeat), RepeatMode::All);
     }
@@ -331,7 +392,16 @@ mod tests {
         assert_eq!(cfg.visual.mode, "aurora");
         assert!(cfg.visual.show_hud);
         assert!(cfg.visual.show_lyrics);
-        assert!(cfg.library.lyrics_only);
+        assert!(!cfg.library.filter_lyrics);
         assert!((cfg.audio.volume - 0.85).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v01_library_folder_is_read_for_migration() {
+        let v01 = r#"{ "library": { "folder": "C:/Music", "lyrics_only": true, "recursive": false } }"#;
+        let cfg: Config = serde_json::from_str(v01).unwrap();
+        assert_eq!(cfg.library.folder.as_deref(), Some(std::path::Path::new("C:/Music")));
+        assert!(!cfg.library.recursive);
+        assert!(!cfg.library.filter_lyrics);
     }
 }

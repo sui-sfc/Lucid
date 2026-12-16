@@ -503,7 +503,30 @@ pub struct TextLayer {
 
 const FONT_CANDIDATES: [&str; 6] = ["BIZ UDPGothic", "Yu Gothic UI", "Yu Gothic", "Meiryo", "Noto Sans CJK JP", "Noto Sans JP"];
 
+/// 操作画面 (egui) 用の日本語フォント候補。UI 向けの字形を優先する
+const UI_FONT_CANDIDATES: [&str; 7] =
+    ["Yu Gothic UI", "BIZ UDPGothic", "Meiryo UI", "Meiryo", "Noto Sans CJK JP", "Noto Sans JP", "Yu Gothic"];
+
+/// フォントファイルの中身と、.ttc の中での番号。
+pub struct FontBytes {
+    pub data: Vec<u8>,
+    pub index: u32,
+}
+
 impl TextLayer {
+    /// egui に渡す日本語 UI フォントを、システムに入っているものから探す (標準と太字)。
+    pub fn ui_fonts(&self) -> (Option<FontBytes>, Option<FontBytes>) {
+        use glyphon::fontdb::{Family as DbFamily, Query, Weight as DbWeight};
+        let db = self.font_system.db();
+        let find = |weight: u16| {
+            UI_FONT_CANDIDATES.iter().find_map(|name| {
+                let id = db.query(&Query { families: &[DbFamily::Name(name)], weight: DbWeight(weight), ..Default::default() })?;
+                db.with_face_data(id, |data, index| FontBytes { data: data.to_vec(), index })
+            })
+        };
+        (find(400), find(700))
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let mut font_system = FontSystem::new();
         let family = FONT_CANDIDATES
