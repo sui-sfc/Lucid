@@ -442,6 +442,7 @@ fn scene_color(s: SceneId) -> Color32 {
         SceneId::Forest => Color32::from_rgb(48, 100, 64),
         SceneId::Mountain => Color32::from_rgb(90, 96, 110),
         SceneId::Sunset => Color32::from_rgb(160, 88, 52),
+        SceneId::ScanCity => Color32::from_rgb(150, 84, 40),
         SceneId::AbstractVoid => Color32::from_rgb(70, 70, 80),
     }
 }

@@ -10,6 +10,9 @@ use lucid_core::lyrics::lexicon::Motif;
 use lucid_core::score::{CueKind, OnsetKind, index_at};
 use lucid_core::semantics::{self, ForegroundStyle, RingStyle, SceneEnv, SceneId};
 use lucid_core::spectrum::BANDS;
+use std::sync::Arc;
+
+use crate::city::{CityFrame, CityGeometry, CityPalette, CityPlan, CityProfile};
 
 /// 描画モード (V キーで切替)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,6 +23,8 @@ pub enum VisualMode {
     CyberGrid,
     /// オーロラ流体 + スペクトルリング (HDR ブルーム対応)
     Aurora,
+    /// 線画の街を光が走査する SF ブリーフィング風 (情景をスキャン都市に固定する)
+    ScanCity,
 }
 
 impl VisualMode {
@@ -27,7 +32,8 @@ impl VisualMode {
         match self {
             VisualMode::CyberWire => VisualMode::CyberGrid,
             VisualMode::CyberGrid => VisualMode::Aurora,
-            VisualMode::Aurora => VisualMode::CyberWire,
+            VisualMode::Aurora => VisualMode::ScanCity,
+            VisualMode::ScanCity => VisualMode::CyberWire,
         }
     }
 
@@ -36,6 +42,7 @@ impl VisualMode {
             VisualMode::CyberWire => "CYBER WIRE",
             VisualMode::CyberGrid => "CYBER GRID",
             VisualMode::Aurora => "AURORA",
+            VisualMode::ScanCity => "SCAN CITY",
         }
     }
 
@@ -44,6 +51,8 @@ impl VisualMode {
             VisualMode::CyberWire => 0.0,
             VisualMode::CyberGrid => 1.0,
             VisualMode::Aurora => 2.0,
+            // 背景は街が覆うので CYBER WIRE と同じ抽象背景を使う
+            VisualMode::ScanCity => 0.0,
         }
     }
 
@@ -56,6 +65,7 @@ impl VisualMode {
             VisualMode::CyberWire => "cyberwire",
             VisualMode::CyberGrid => "cybergrid",
             VisualMode::Aurora => "aurora",
+            VisualMode::ScanCity => "scancity",
         }
     }
 
@@ -64,6 +74,7 @@ impl VisualMode {
             "cyberwire" | "wire" => Some(VisualMode::CyberWire),
             "cybergrid" | "grid" | "cyber" => Some(VisualMode::CyberGrid),
             "aurora" => Some(VisualMode::Aurora),
+            "scancity" | "scan_city" | "scan" => Some(VisualMode::ScanCity),
             _ => None,
         }
     }
@@ -343,6 +354,14 @@ fn scene_look(scene: SceneId, seed: f32, env: SceneEnv, aspect: f32) -> SceneLoo
             fog_amount: 0.22 * env.fog,
             fog_height: -0.3,
         },
+        SceneId::ScanCity => SceneLook {
+            light: [0.0, 0.0, 0.0, 0.0],
+            rays: 0.0,
+            grade: [-0.25, 0.9, 1.08, 0.0],
+            fog: [0.02, 0.025, 0.035],
+            fog_amount: 0.0,
+            fog_height: -1.0,
+        },
         SceneId::AbstractVoid => SceneLook {
             light: [0.0, 0.0, 0.0, 0.0],
             rays: 0.0,
@@ -460,6 +479,13 @@ pub struct VisualState {
     pre_break: f32,
     /// いま描いている前景の型 (None = 前景なし)
     pub foreground: Option<ForegroundStyle>,
+    /// スキャン都市の街 (曲の種から作る。描画側は seed が変わったら載せ直す)
+    pub city_geo: Option<Arc<CityGeometry>>,
+    city_plan: Option<CityPlan>,
+    /// スキャン都市のこのフレームの見え方 (見えていなければ None)
+    pub city: Option<CityFrame>,
+    /// アルバムアートを投影できるか (描画側に画像があるとき main が立てる)
+    pub city_art: bool,
 }
 
 impl VisualState {
@@ -498,6 +524,10 @@ impl VisualState {
             current_scene: None,
             pre_break: 0.0,
             foreground: Some(ForegroundStyle::Wire),
+            city_geo: None,
+            city_plan: None,
+            city: None,
+            city_art: false,
         }
     }
 
@@ -524,7 +554,16 @@ impl VisualState {
 
     /// リングと前景の値を更新する (情景の更新の後に呼ぶ)。
     fn update_layers(&mut self, score: Option<&VisualScore>, t: f64) {
-        let set = self.scene_settings;
+        let mut set = self.scene_settings;
+        // SCAN CITY は既定では何も重ねない (リング・前景はユーザーが選んだときだけ)
+        if self.mode == VisualMode::ScanCity {
+            if set.ring == Choice::Auto {
+                set.ring = Choice::Off;
+            }
+            if matches!(set.foreground, Choice::Auto | Choice::Fixed(ForegroundStyle::Wire)) {
+                set.foreground = Choice::Off;
+            }
+        }
         let mix = score.and_then(|sc| semantics::mix_at(&sc.direction.scenes, t));
         let (ra, rb, rk) = match (set.ring, mix) {
             (Choice::Off, _) => (RingStyle::Spectrum, RingStyle::Spectrum, 0.0),
@@ -560,6 +599,63 @@ impl VisualState {
             }
         }
         self.update_history(score, t);
+    }
+
+    /// スキャン都市の見せる量 (情景の混ぜ具合 × 強さ)。
+    pub fn city_weight(&self) -> f32 {
+        let scan = SceneId::ScanCity.shader_id();
+        let [a, b, k, _] = self.scene.ids;
+        let w = if (a - scan).abs() < 0.5 { 1.0 - k } else { 0.0 } + if (b - scan).abs() < 0.5 { k } else { 0.0 };
+        w * self.scene.misc[1].min(1.0)
+    }
+
+    /// スキャン都市の街・カメラ・走査を更新する (Visual Score の再生位置だけから決まる)。
+    fn update_city(&mut self, score: Option<&VisualScore>, t: f64, size: (f32, f32)) {
+        let weight = self.city_weight();
+        let Some(score) = score.filter(|_| weight > 0.002) else {
+            self.city = None;
+            return;
+        };
+        // 街の種: スキャン都市の情景の種 (固定表示のときは曲の最初の情景の種)
+        let seed = score
+            .direction
+            .scenes
+            .iter()
+            .find(|e| e.scene == SceneId::ScanCity)
+            .or(score.direction.scenes.first())
+            .map_or(0x5EED, |e| e.seed);
+        if self.city_geo.as_ref().is_none_or(|g| g.seed != seed) {
+            // ビルの高さ・街区・交通量などは曲の解析結果から (CityProfile)
+            self.city_geo = Some(Arc::new(CityGeometry::generate(seed, &CityProfile::from_score(score))));
+            self.city_plan = None;
+        }
+        let Some(geo) = self.city_geo.clone() else { return };
+        if self.city_plan.as_ref().is_none_or(|p| p.seed != seed) {
+            self.city_plan = Some(CityPlan::new(score, &geo));
+        }
+        let Some(plan) = &self.city_plan else { return };
+        let scan = SceneId::ScanCity.shader_id();
+        let env = if (self.scene.ids[0] - scan).abs() < 0.5 { self.scene.env_a } else { self.scene.env_b };
+        let mut f = plan.frame(&geo, t, size, self.scene_settings.camera_movement, env[2], self.kick_pulse, self.globals.energy[0], self.city_art);
+        let g = &self.globals;
+        // 線は青みの白にテーマの色を少し、走査光は暖色 (橙) にテーマのアクセントを少し
+        let mix3 = |a: [f32; 3], b: [f32; 4], k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+        // 配色はセクションごと (CityPalette)。標準のときだけテーマの色を少し混ぜる
+        let (base_line, base_scan) = f.palette.colors();
+        let tint = if f.palette == CityPalette::Standard { 1.0 } else { 0.3 };
+        let line = mix3(base_line, g.col_main, 0.22 * tint);
+        let accent = mix3(base_scan, g.col_accent, 0.18 * tint);
+        f.uniform.col_line = [line[0], line[1], line[2], 0.55 + 0.45 * env[2]];
+        f.uniform.col_scan = [accent[0], accent[1], accent[2], 1.0 + 0.6 * g.energy[0]];
+        f.uniform.look[0] = weight;
+        // スペアナ: 64 帯域を 16 にまとめる (低い音 → 高い音)
+        let sp: Vec<f32> = g.spectrum.iter().flatten().copied().collect();
+        let per = (sp.len() / crate::city::SPEC_BANDS).max(1);
+        for b in 0..crate::city::SPEC_BANDS {
+            let v = sp.iter().skip(b * per).take(per).fold(0.0f32, |a, &x| a.max(x));
+            f.uniform.spec[b / 4][b % 4] = v;
+        }
+        self.city = Some(f);
     }
 
     /// 年輪・波紋・墨流しに渡す、音量の履歴と直近の強拍 (Visual Score から引くのでシークしても崩れない)。
@@ -604,7 +700,15 @@ impl VisualState {
 
     /// 情景レイヤーの値を更新する (再生位置 t の Visual Score から)。
     fn update_scene(&mut self, score: Option<&VisualScore>, t: f64, dt: f32, aspect: f32, build: f32, playing: bool) {
-        let set = self.scene_settings;
+        let mut set = self.scene_settings;
+        // SCAN CITY モードでは情景の設定によらずスキャン都市を出す
+        if self.mode == VisualMode::ScanCity {
+            set.enabled = true;
+            set.fixed = Some(SceneId::ScanCity);
+            set.scene_intensity = set.scene_intensity.max(0.8);
+            // 抽象背景も重ねない
+            set.abstract_intensity = 0.0;
+        }
         let mix = score.and_then(|sc| semantics::mix_at(&sc.direction.scenes, t));
         let mix = match (set.fixed, mix) {
             (Some(f), Some(m)) => {
@@ -671,7 +775,7 @@ impl VisualState {
         grade[1] *= (1.0 + (sat_emo - 1.0) * pres) * set.saturation;
         let cam_k = set.camera_movement.clamp(0.0, 1.0);
 
-        let abstract_mix = (m.abstract_mix * set.abstract_intensity + 0.25 * build).clamp(0.0, 1.0);
+        let abstract_mix = if self.mode == VisualMode::ScanCity { 0.0 } else { (m.abstract_mix * set.abstract_intensity + 0.25 * build).clamp(0.0, 1.0) };
         let keep = 1.0 + (abstract_mix - 1.0) * pres;
         let strength = pres * set.scene_intensity.clamp(0.0, 1.5);
         self.scene = SceneUniform {
@@ -699,6 +803,8 @@ impl VisualState {
             VisualMode::CyberWire => 1.0,
             VisualMode::CyberGrid => 0.45,
             VisualMode::Aurora => 0.0,
+            // 街だけを見せる (前景を選べばそちらが出る)
+            VisualMode::ScanCity => 0.0,
         };
     }
 
@@ -713,7 +819,11 @@ impl VisualState {
     pub fn reset_for(&mut self, score: &VisualScore) {
         let (mode, theme, fx_level, wire_target, scene_settings) = (self.mode, self.theme, self.fx_level, self.wire_target, self.scene_settings);
         let (bloom_scale, wire_user, foreground) = (self.bloom_scale, self.wire_user, self.foreground);
+        let (city_geo, city_art) = (self.city_geo.take(), self.city_art);
         *self = Self::new();
+        // 街は種が同じなら作り直さない (演出の計画は曲ごとに作り直す)
+        self.city_geo = city_geo;
+        self.city_art = city_art;
         self.scene_settings = scene_settings;
         self.bloom_scale = bloom_scale;
         self.wire_user = wire_user;
@@ -780,6 +890,7 @@ impl VisualState {
             }
             self.update_scene(None, t, dt, aspect, 0.0, playing);
             self.update_layers(None, t);
+            self.update_city(None, t, size);
             self.globals.extra[3] = self.scene.ids[3];
             self.step_particles(dt, aspect);
             return;
@@ -943,6 +1054,7 @@ impl VisualState {
 
         self.update_scene(Some(score), t, dt, aspect, build, playing);
         self.update_layers(Some(score), t);
+        self.update_city(Some(score), t, size);
         // 抽象背景に情景の出現度を伝える (具体物と重なる要素を引っ込める)
         self.globals.extra[3] = self.scene.ids[3];
 

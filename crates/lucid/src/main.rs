@@ -9,6 +9,7 @@
 #[macro_use]
 mod i18n;
 mod art;
+mod city;
 mod audio_source;
 mod batch;
 mod config;
@@ -131,6 +132,11 @@ struct App {
     layout: ui::LibLayout,
     recursive: bool,
     scans_in_flight: usize,
+    /// 再生中の曲のアルバムアート (スキャン都市に投影する)。裏のスレッドで読む
+    city_art: Option<art::ArtImage>,
+    city_art_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Option<art::ArtImage>)>>,
+    /// city_art を描画側へ渡したか (GPU を作り直したら渡し直す)
+    city_art_sent: bool,
     scan_error: Option<String>,
     /// 次に再生する曲 (要件定義書 3.1)
     queue: Vec<PathBuf>,
@@ -144,6 +150,8 @@ struct App {
     loading: bool,
     last_input: Instant,
     last_frame: Instant,
+    /// ならした 1 フレームの時間 (ms、FPS 表示用)
+    frame_ms: f32,
     rng_state: u64,
     /// Desktop モードに入る前のウィンドウの状態 (戻すときに使う)
     desktop_restore: Option<WindowRestore>,
@@ -516,6 +524,18 @@ impl App {
                 t.play_count += 1;
                 t.last_played = Some(library::now_unix());
             }
+        }
+        // アルバムアートは裏で読む (スキャン都市のサビで街に投影する)
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = l.path.clone();
+            std::thread::spawn(move || {
+                let img = art::load_art(&path);
+                let _ = tx.send((path, img));
+            });
+            self.city_art_rx = Some(rx);
+            self.city_art = None;
+            self.city_art_sent = false;
         }
         self.song = Some(Song {
             spectrum: RealtimeSpectrum::new(l.sample_rate as f32),
@@ -939,6 +959,11 @@ impl App {
                 self.apply_scene_settings();
                 self.ui.notify(if self.cfg.visual.scene_layer { tr("情景: オン") } else { tr("情景: オフ") });
             }
+            UiAction::ToggleScanHud => {
+                self.cfg.visual.scan_hud = !self.cfg.visual.scan_hud;
+                self.ui.notify(if self.cfg.visual.scan_hud { tr("スキャン都市の計器表示: オン") } else { tr("スキャン都市の計器表示: オフ") });
+                self.save_visual_prefs();
+            }
             UiAction::SetDefaultScene(k) => {
                 self.cfg.visual.scene = k;
                 self.apply_scene_settings();
@@ -1004,6 +1029,10 @@ impl App {
             }
             UiAction::SetFpsLimit(n) => {
                 self.cfg.performance.fps_limit = n;
+                config::save_performance(&self.cfg.performance);
+            }
+            UiAction::ToggleShowFps => {
+                self.cfg.performance.show_fps = !self.cfg.performance.show_fps;
                 config::save_performance(&self.cfg.performance);
             }
             UiAction::ToggleVsync => {
@@ -1202,6 +1231,7 @@ impl App {
                 }
             }
             Key::Named(NamedKey::Space) => self.handle_action(UiAction::TogglePlay),
+            Key::Named(NamedKey::F3) => self.handle_action(UiAction::ToggleShowFps),
             Key::Named(NamedKey::ArrowLeft) => {
                 if let Some(s) = &self.song {
                     s.source.seek(s.source.position() - 5.0);
@@ -1279,6 +1309,7 @@ impl App {
         match pollster::block_on(Renderer::new(window.clone(), display, &perf.gpu, perf.vsync)) {
             Ok(mut r) => {
                 r.set_scene_scale(self.cfg.visual.scene_scale());
+                self.city_art_sent = false;
                 self.gui = Some(Gui::new(&window, r.ui_fonts()));
                 self.renderer = Some(r);
                 self.ui.notify(tr("GPU をリセットしたので描画を作り直しました"));
@@ -1290,8 +1321,11 @@ impl App {
     fn frame(&mut self) {
         self.recover_gpu();
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        let raw_dt = (now - self.last_frame).as_secs_f32();
+        let dt = raw_dt.min(0.1);
         self.last_frame = now;
+        // FPS 表示用: 1 フレームの時間をならす
+        self.frame_ms = self.frame_ms + (raw_dt * 1000.0 - self.frame_ms) * 0.05;
 
         // スライダードラッグ中の音量保存は 250ms ごとにまとめて書き戻す
         if self.volume_dirty && !self.ui.mouse_down && self.last_volume_save.elapsed() > Duration::from_millis(250) {
@@ -1401,6 +1435,29 @@ impl App {
             }
         }
 
+        // スキャン都市の計器表示 (映像の一部。Stage だけ)
+        if in_stage
+            && self.cfg.visual.scan_hud
+            && let (Some(cf), Some(s)) = (&self.visual.city, &self.song)
+        {
+            let weight = self.visual.city_weight();
+            if weight > 0.05 {
+                let title = s.score.meta.title.clone().unwrap_or_else(|| file_stem(&s.path).to_string());
+                let inp = city::HudInput {
+                    score: &s.score,
+                    t: song_t,
+                    title: &title,
+                    level: self.visual.globals.energy[0],
+                    left: text.hud_left.max(26.0),
+                    top_left_free: text.hud.is_none(),
+                    alpha: ((weight - 0.05) / 0.5).clamp(0.0, 1.0),
+                };
+                let (labels, mut rects) = city::hud(cf, &inp, size);
+                text.labels = labels;
+                ui_rects.append(&mut rects);
+            }
+        }
+
         // 操作画面 (egui)。Stage でも同じナビゲーションとミニプレイヤーを重ね、操作がなければ消す
         let mut gui_actions = Vec::new();
         let gui_frame = match (self.gui.take(), self.window.clone()) {
@@ -1478,6 +1535,7 @@ impl App {
                     layout: self.layout,
                     default_view: self.default_view,
                     toast: self.ui.toast(),
+                    fps: self.cfg.performance.show_fps.then(|| (1000.0 / self.frame_ms.max(0.01), self.frame_ms)),
                 };
                 let out = g.run(&window, &input);
                 if let Some(r) = out.visual_rect {
@@ -1517,6 +1575,22 @@ impl App {
             view_scale,
         };
         self.wire.update(self.song.as_ref().map(|s| &s.score), &frame);
+
+        // スキャン都市のアルバムアート
+        if let Some(rx) = &self.city_art_rx
+            && let Ok((path, img)) = rx.try_recv()
+        {
+            self.city_art_rx = None;
+            if self.song.as_ref().is_some_and(|s| s.path == path) {
+                self.city_art = img;
+                self.city_art_sent = false;
+            }
+        }
+        if !self.city_art_sent && let Some(r) = self.renderer.as_mut() {
+            r.set_city_art(self.city_art.as_ref().map(|a| (a.rgba.as_slice(), a.size[0] as u32, a.size[1] as u32)));
+            self.visual.city_art = self.city_art.is_some();
+            self.city_art_sent = true;
+        }
 
         if let Some(renderer) = self.renderer.as_mut() {
             let mode = match self.visual.foreground {
@@ -1676,6 +1750,7 @@ impl ApplicationHandler<AppEvent> for App {
         match pollster::block_on(Renderer::new(window.clone(), el.owned_display_handle(), &perf.gpu, perf.vsync)) {
             Ok(mut r) => {
                 r.set_scene_scale(self.cfg.visual.scene_scale());
+                self.city_art_sent = false;
                 self.gui = Some(Gui::new(&window, r.ui_fonts()));
                 self.renderer = Some(r);
             }
@@ -1951,6 +2026,9 @@ fn main() -> anyhow::Result<()> {
         layout: ui::LibLayout::parse(&cfg.library.layout),
         recursive: cfg.library.recursive,
         scans_in_flight: 0,
+        city_art: None,
+        city_art_rx: None,
+        city_art_sent: true,
         scan_error: None,
         queue: Vec::new(),
         play_context: Vec::new(),
@@ -1960,6 +2038,7 @@ fn main() -> anyhow::Result<()> {
         loading: false,
         last_input: Instant::now(),
         last_frame: Instant::now(),
+        frame_ms: 16.7,
         rng_state: seed,
         desktop_restore: None,
         display: None,
