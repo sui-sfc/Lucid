@@ -93,6 +93,10 @@ pub enum UiAction {
     ToggleWire,
     /// ワイヤーフレームの強さ (0..1.5)
     SetWireIntensity(f32),
+    /// 前景の型 (auto / 型のキー)
+    SetForeground(String),
+    /// 中央リングの型 (auto / off / 型のキー)
+    SetRing(String),
     SetGpu(String),
     SetCacheLimit(u32),
     ClearCache,

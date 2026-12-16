@@ -31,6 +31,19 @@ const TRANSITION: f64 = 0.8;
 
 pub struct WireLayer {
     pub segs: Vec<Seg>,
+    /// 前景の型に合わせて組み替えた線分 (星座・HUD のみ)。毎フレーム再利用する。
+    alt: Vec<Seg>,
+}
+
+/// 線分を前景の型に合わせて組み替える方法。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SegMode {
+    /// ワイヤーそのまま
+    Wire,
+    /// 星座: 頂点を星として光らせ、辺は細く暗い線にする
+    Constellation,
+    /// ワイヤーを使わない前景 (光の帯・前ボケ・万華鏡) やオフ: HUD だけ残す
+    HudOnly,
 }
 
 /// 感情ごとの動きの質。
@@ -122,7 +135,23 @@ pub struct Frame<'a> {
 
 impl WireLayer {
     pub fn new() -> Self {
-        Self { segs: Vec::with_capacity(12_000) }
+        Self { segs: Vec::with_capacity(12_000), alt: Vec::with_capacity(12_000) }
+    }
+
+    /// 前景の型に合わせた描画用の線分を返す。
+    pub fn segs_for(&mut self, mode: SegMode, t: f32) -> &[Seg] {
+        match mode {
+            SegMode::Wire => &self.segs,
+            SegMode::HudOnly => {
+                self.alt.clear();
+                self.alt.extend(self.segs.iter().filter(|s| is_hud(s)).copied());
+                &self.alt
+            }
+            SegMode::Constellation => {
+                constellation_into(&self.segs, t, &mut self.alt);
+                &self.alt
+            }
+        }
     }
 
     pub fn update(&mut self, score: Option<&VisualScore>, f: &Frame) {
@@ -556,4 +585,43 @@ fn tint(st: &Style, c: [f32; 3]) -> [f32; 3] {
     let m = c[0].max(c[1]).max(c[2]).max(1e-3);
     let lift = (0.62 / m).max(1.0);
     c.map(|v| (v * lift).min(1.6))
+}
+
+fn is_hud(s: &Seg) -> bool {
+    s.params[2] > 0.5
+}
+
+/// 星座への変形。辺は細く淡い線、始点は瞬く星 (短く太い線分) にする。
+/// 同じ頂点を何度も光らせないよう、量子化した座標で重複を除く。
+fn constellation_into(src: &[Seg], t: f32, out: &mut Vec<Seg>) {
+    out.clear();
+    let mut seen = std::collections::HashSet::with_capacity(src.len());
+    for s in src {
+        if is_hud(s) {
+            out.push(*s);
+            continue;
+        }
+        let mut line = *s;
+        line.params[0] *= 0.35;
+        line.color[3] *= 0.28;
+        out.push(line);
+        for p in [s.a, s.b] {
+            let key = ((p[0] * 160.0) as i32, (p[1] * 160.0) as i32);
+            if !seen.insert(key) {
+                continue;
+            }
+            let h = (key.0.wrapping_mul(73_856_093) ^ key.1.wrapping_mul(19_349_663)) as u32;
+            let ph = (h % 1000) as f32 / 1000.0 * std::f32::consts::TAU;
+            let tw = 0.55 + 0.45 * (t * (1.3 + (h % 7) as f32 * 0.25) + ph).sin();
+            let d = 0.0016;
+            let mut star = *s;
+            star.a = [p[0] - d, p[1]];
+            star.b = [p[0] + d, p[1]];
+            star.params[0] = (s.params[0] * 2.6).max(2.5);
+            star.params[1] = s.params[1] * 1.6 + 0.4;
+            star.color = [s.color[0] * 0.6 + 0.4, s.color[1] * 0.6 + 0.4, s.color[2] * 0.6 + 0.4, s.color[3] * tw];
+            out.push(star);
+        }
+    }
+    out.truncate(MAX_SEGS);
 }

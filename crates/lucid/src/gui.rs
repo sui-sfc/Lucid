@@ -80,6 +80,9 @@ pub struct GuiInput<'a> {
     /// 歌詞のワイヤーフレームを描くか・その強さ
     pub wire_on: bool,
     pub wire_intensity: f32,
+    /// 前景とリングの選択 (設定の文字列: auto / off / 型のキー)
+    pub foreground: &'a str,
+    pub ring: &'a str,
     pub show_lyrics: bool,
     pub show_hud: bool,
     /// Stage の表示モードと歌詞の位置
@@ -860,8 +863,12 @@ impl Gui {
                 }
             }
         });
-        toggle_row(ui, pal, "ワイヤーフレーム (歌詞に合わせて動く最前面の線画。W キーでも切り替え)", input.wire_on, UiAction::ToggleWire, out);
-        setting_row(ui, pal, "ワイヤーフレームの強さ", |ui| {
+        toggle_row(ui, pal, "前景 (歌詞に合わせて動く最前面の表現。W キーでも切り替え)", input.wire_on, UiAction::ToggleWire, out);
+        setting_row(ui, pal, "前景の種類", |ui| {
+            ui.add_enabled_ui(input.wire_on, |ui| foreground_choices(ui, input.foreground, out));
+        });
+        setting_row(ui, pal, "中央のリング", |ui| ring_choices(ui, input.ring, out));
+        setting_row(ui, pal, "前景の強さ", |ui| {
             let mut v = input.wire_intensity;
             let r = ui.add_enabled(input.wire_on, egui::Slider::new(&mut v, 0.0..=1.5).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)));
             if r.changed() {
@@ -1258,7 +1265,7 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                                 }
                             }
                         });
-                        ui.menu_button("ワイヤー", |ui| {
+                        ui.menu_button("前景", |ui| {
                             if ui.checkbox(&mut input.wire_on.clone(), "表示する (W)").clicked() {
                                 out.push(UiAction::ToggleWire);
                             }
@@ -1266,6 +1273,13 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                             if ui.add_enabled(input.wire_on, egui::Slider::new(&mut v, 0.0..=1.5).text("強さ").custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
                                 out.push(UiAction::SetWireIntensity(v));
                             }
+                            ui.separator();
+                            ui.add_enabled_ui(input.wire_on, |ui| {
+                                ui.vertical(|ui| foreground_choices(ui, input.foreground, out));
+                            });
+                        });
+                        ui.menu_button("リング", |ui| {
+                            ui.vertical(|ui| ring_choices(ui, input.ring, out));
                         });
                         ui.menu_button("歌詞", |ui| {
                             if ui.checkbox(&mut input.show_lyrics.clone(), "表示する").clicked() {
@@ -1749,4 +1763,33 @@ fn apply_style(ctx: &egui::Context, theme: UiTheme) {
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));
     });
+}
+
+/// 前景の型の選択肢 (自動 = 曲ごとに Visual Score が選ぶ)。
+fn foreground_choices(ui: &mut egui::Ui, current: &str, out: &mut Vec<UiAction>) {
+    use lucid_core::semantics::ForegroundStyle;
+    if ui.selectable_label(current == "auto", "自動").on_hover_text("曲の雰囲気に合わせて選ぶ").clicked() {
+        out.push(UiAction::SetForeground("auto".into()));
+    }
+    for f in ForegroundStyle::ALL {
+        if ui.selectable_label(current == f.key(), f.label_ja()).clicked() {
+            out.push(UiAction::SetForeground(f.key().into()));
+        }
+    }
+}
+
+/// 中央リングの型の選択肢。
+fn ring_choices(ui: &mut egui::Ui, current: &str, out: &mut Vec<UiAction>) {
+    use lucid_core::semantics::RingStyle;
+    if ui.selectable_label(current == "auto", "自動").on_hover_text("曲ごとに選び、サビで切り替える").clicked() {
+        out.push(UiAction::SetRing("auto".into()));
+    }
+    for r in RingStyle::ALL {
+        if ui.selectable_label(current == r.key(), r.label_ja()).clicked() {
+            out.push(UiAction::SetRing(r.key().into()));
+        }
+    }
+    if ui.selectable_label(current == "off", "なし").clicked() {
+        out.push(UiAction::SetRing("off".into()));
+    }
 }

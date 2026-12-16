@@ -72,6 +72,8 @@ struct CoreRenderer {
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     bg_pipeline: wgpu::RenderPipeline,
+    ring_pipeline: wgpu::RenderPipeline,
+    fg_pipeline: wgpu::RenderPipeline,
     scene_buf: wgpu::Buffer,
     scene_u_bg: wgpu::BindGroup,
     scene_pipeline: wgpu::RenderPipeline,
@@ -138,8 +140,6 @@ impl CoreRenderer {
             immediate_size: 0,
         });
 
-        let bg_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/background.wgsl"));
-        let bg_pipeline = pipeline(&device, &scene_layout, &bg_module, "fs_main", HDR_FORMAT, &[], None, "background");
 
         // ── Scene Layer: 情景シェーダー (group 0 = Globals, group 1 = SceneUniform) ──
         let scene_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -167,6 +167,23 @@ impl CoreRenderer {
         });
         let scene_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/scene.wgsl"));
         let scene_pipeline = pipeline(&device, &scene_layer_layout, &scene_module, "fs_main", HDR_FORMAT, &[], None, "scene_layer");
+        // 抽象背景もリングの指定 (SceneUniform) を読む
+        let bg_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/background.wgsl"));
+        let bg_pipeline = pipeline(&device, &scene_layer_layout, &bg_module, "fs_main", HDR_FORMAT, &[], None, "background");
+        // 円形リング (型 1〜5): rgb は加算、a で背後を暗くする (日食の円盤)
+        let ring_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent::OVER,
+        };
+        let ring_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/ring.wgsl"));
+        let ring_pipeline = pipeline(&device, &scene_layer_layout, &ring_module, "fs_main", HDR_FORMAT, &[], Some(ring_blend), "ring");
+        // 前景 (光の帯・前ボケ・万華鏡): 加算
+        let fg_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent::OVER,
+        };
+        let fg_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/foreground.wgsl"));
+        let fg_pipeline = pipeline(&device, &scene_layer_layout, &fg_module, "fs_main", HDR_FORMAT, &[], Some(fg_blend), "foreground");
 
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("composite_bgl"),
@@ -370,6 +387,8 @@ impl CoreRenderer {
             globals_buf,
             globals_bg,
             bg_pipeline,
+            ring_pipeline,
+            fg_pipeline,
             scene_buf,
             scene_u_bg,
             scene_pipeline,
@@ -538,6 +557,7 @@ impl CoreRenderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(1, &self.scene_u_bg, &[]);
             pass.set_pipeline(&self.bg_pipeline);
             pass.draw(0..3, 0..1);
             if scene_on {
@@ -549,6 +569,11 @@ impl CoreRenderer {
                 pass.draw(0..3, 0..1);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
             }
+            if vs.ring_active() {
+                pass.set_bind_group(1, &self.scene_u_bg, &[]);
+                pass.set_pipeline(&self.ring_pipeline);
+                pass.draw(0..3, 0..1);
+            }
             if !vs.particles.is_empty() {
                 pass.set_pipeline(&self.particle_pipeline);
                 pass.set_vertex_buffer(0, self.inst_buf.slice(..));
@@ -558,6 +583,11 @@ impl CoreRenderer {
                 pass.set_pipeline(&self.wire_pipeline);
                 pass.set_vertex_buffer(0, self.wire_buf.slice(..));
                 pass.draw(0..6, 0..wire.len() as u32);
+            }
+            if vs.fg_shader_active() {
+                pass.set_bind_group(1, &self.scene_u_bg, &[]);
+                pass.set_pipeline(&self.fg_pipeline);
+                pass.draw(0..3, 0..1);
             }
         }
 
@@ -1350,6 +1380,8 @@ mod preview_tests {
                     lyric_kinetic: true,
                     wire_on: true,
                     wire_intensity: 1.0,
+                    foreground: "wire",
+                    ring: "auto",
                     show_lyrics: true,
                     show_hud: true,
                     stage: &Default::default(),
@@ -1800,9 +1832,25 @@ mod scene_preview_tests {
         let score = director::direct(&audio.meta, features, Some(lyr));
         eprintln!("scene events: {:?}", score.direction.scenes.iter().map(|e| (e.start, e.scene, e.source)).collect::<Vec<_>>());
 
+        // LUCID_PREVIEW_LAYERS=1 ならリング 6 種と前景 5 種を、そうでなければ 7 シーンを描く
+        use crate::visual::Choice;
+        use lucid_core::semantics::{ForegroundStyle, RingStyle};
+        let mut variants: Vec<(String, SceneId, Choice<RingStyle>, Choice<ForegroundStyle>)> = Vec::new();
+        if std::env::var("LUCID_PREVIEW_LAYERS").is_ok() {
+            for r in RingStyle::ALL {
+                variants.push((format!("ring_{}", r.key()), SceneId::NightSky, Choice::Fixed(r), Choice::Off));
+            }
+            for f in ForegroundStyle::ALL {
+                variants.push((format!("fg_{}", f.key()), SceneId::NightSky, Choice::Off, Choice::Fixed(f)));
+            }
+        } else {
+            for scene in SceneId::ALL {
+                variants.push((scene.key().to_string(), scene, Choice::Auto, Choice::Fixed(ForegroundStyle::Wire)));
+            }
+        }
         let only = std::env::var("LUCID_SCENE_ONLY").ok();
-        for scene in SceneId::ALL {
-            if only.as_deref().is_some_and(|o| o != scene.key()) {
+        for (name, scene, ring, fg) in variants {
+            if only.as_deref().is_some_and(|o| o != name) {
                 continue;
             }
             let mut vs = VisualState::new();
@@ -1811,6 +1859,8 @@ mod scene_preview_tests {
             vs.set_fx_level(FxLevel::Normal);
             vs.reset_for(&score);
             vs.scene_settings.fixed = Some(scene);
+            vs.scene_settings.ring = ring;
+            vs.scene_settings.foreground = fg;
             let mut wire = WireLayer::new();
             let mut spec = [0.0f32; 64];
             let target_t = 14.0;
@@ -1852,7 +1902,13 @@ mod scene_preview_tests {
                 accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
             };
             let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            core.encode_frame(&mut enc, &out_view, &vs, &wire.segs, &[], &tf);
+            let mode = match vs.foreground {
+                Some(ForegroundStyle::Wire) => crate::wire::SegMode::Wire,
+                Some(ForegroundStyle::Constellation) => crate::wire::SegMode::Constellation,
+                _ => crate::wire::SegMode::HudOnly,
+            };
+            let segs = wire.segs_for(mode, g.res_time[2]).to_vec();
+            core.encode_frame(&mut enc, &out_view, &vs, &segs, &[], &tf);
             enc.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) } },
@@ -1878,7 +1934,7 @@ mod scene_preview_tests {
             }
             drop(data);
             readback.unmap();
-            let path = format!("{out_dir}/{}.ppm", scene.key());
+            let path = format!("{out_dir}/{name}.ppm");
             std::fs::write(&path, ppm).unwrap();
             eprintln!("Wrote {path} (scene uniform: {:?})", vs.scene.ids);
         }

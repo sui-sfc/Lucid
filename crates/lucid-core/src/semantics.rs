@@ -87,6 +87,163 @@ impl SceneId {
     }
 }
 
+/// 背景の円形リングの型 (Abstract Layer)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RingStyle {
+    /// 鏡像スペクトルリング (v0.3 までの形)
+    #[default]
+    Spectrum,
+    /// 内=低音の太い弧 / 外=高音の細い目盛りが逆回転する二重リング
+    Twin,
+    /// 音の波形を閉じた輪で描き、残像が外へ広がる
+    Wave,
+    /// 同心円に並んだ光の粒
+    Dots,
+    /// 黒い円盤の縁から光条が伸びる日食
+    Corona,
+    /// 入れ子の多角形がコードで回る
+    Geometric,
+}
+
+impl RingStyle {
+    pub const ALL: [RingStyle; 6] = [RingStyle::Spectrum, RingStyle::Twin, RingStyle::Wave, RingStyle::Dots, RingStyle::Corona, RingStyle::Geometric];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            RingStyle::Spectrum => "spectrum",
+            RingStyle::Twin => "twin",
+            RingStyle::Wave => "wave",
+            RingStyle::Dots => "dots",
+            RingStyle::Corona => "corona",
+            RingStyle::Geometric => "geometric",
+        }
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            RingStyle::Spectrum => "スペクトル",
+            RingStyle::Twin => "二重反転",
+            RingStyle::Wave => "波形サークル",
+            RingStyle::Dots => "粒子リング",
+            RingStyle::Corona => "日食コロナ",
+            RingStyle::Geometric => "幾何学",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        RingStyle::ALL.into_iter().find(|r| r.key() == s.trim().to_ascii_lowercase())
+    }
+
+    pub fn shader_id(self) -> f32 {
+        self as u8 as f32
+    }
+}
+
+/// 最前面の表現 (ワイヤーの代わりに選べる)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForegroundStyle {
+    /// 歌詞の 3D ワイヤーフレーム
+    #[default]
+    Wire,
+    /// 主旋律の高さに沿って流れる光の帯
+    Ribbon,
+    /// 歌詞のモチーフを光の粒と細い線で結ぶ星座
+    Constellation,
+    /// 手前を漂うぼけた光の玉
+    Bokeh,
+    /// コードと拍で組み変わる光の万華鏡
+    Kaleidoscope,
+}
+
+impl ForegroundStyle {
+    pub const ALL: [ForegroundStyle; 5] =
+        [ForegroundStyle::Wire, ForegroundStyle::Ribbon, ForegroundStyle::Constellation, ForegroundStyle::Bokeh, ForegroundStyle::Kaleidoscope];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            ForegroundStyle::Wire => "wire",
+            ForegroundStyle::Ribbon => "ribbon",
+            ForegroundStyle::Constellation => "constellation",
+            ForegroundStyle::Bokeh => "bokeh",
+            ForegroundStyle::Kaleidoscope => "kaleidoscope",
+        }
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            ForegroundStyle::Wire => "ワイヤー",
+            ForegroundStyle::Ribbon => "光の帯",
+            ForegroundStyle::Constellation => "星座",
+            ForegroundStyle::Bokeh => "前ボケ",
+            ForegroundStyle::Kaleidoscope => "万華鏡",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        ForegroundStyle::ALL.into_iter().find(|r| r.key() == s.trim().to_ascii_lowercase())
+    }
+
+    /// 歌詞の線画 (ワイヤーの形) を使う表現か
+    pub fn uses_wire_geometry(self) -> bool {
+        matches!(self, ForegroundStyle::Wire | ForegroundStyle::Constellation)
+    }
+}
+
+/// 曲の性格からリングの型を選ぶ (曲ごとの「ホーム」と、山場で切り替える型)。
+pub fn ring_for_song(music: &MusicFeatures, home_scene: SceneId, seed: u32) -> (RingStyle, RingStyle) {
+    let s = &music.summary;
+    let tempo = if music.bpm > 0.0 { ((music.bpm - 70.0) / 100.0).clamp(0.0, 1.0) } else { 0.3 };
+    let j = track_jitter(seed.rotate_left(7));
+    let mut v = [
+        0.3,                                                              // Spectrum
+        0.25 + 0.35 * s.percussiveness + 0.2 * tempo,                     // Twin
+        0.2 + 0.35 * s.vocal_presence + 0.2 * (1.0 - s.percussiveness),   // Wave
+        0.2 + 0.3 * (1.0 - s.noisiness) + 0.1 * (1.0 - tempo),            // Dots
+        0.15 + 0.35 * s.dynamic_range,                                    // Corona
+        0.2 + 0.35 * s.harmonic_complexity + 0.15 * s.noisiness,          // Geometric
+    ];
+    // 情景との相性
+    match home_scene {
+        SceneId::NightSky => v[3] += 0.2,
+        SceneId::DeepOcean => v[2] += 0.2,
+        SceneId::Sunset | SceneId::Mountain => v[4] += 0.2,
+        SceneId::RainyCity | SceneId::AbstractVoid => v[5] += 0.15,
+        SceneId::Forest => v[3] += 0.1,
+    }
+    for (x, y) in v.iter_mut().zip(j) {
+        *x += y * 1.5;
+    }
+    let best = |v: &[f32; 6]| (0..6).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap_or(0);
+    let home = best(&v);
+    // 山場は「開く」型 (コロナ・二重反転・幾何学) からホームと違うもの
+    let mut w = v;
+    w[home] = f32::MIN;
+    w[1] += 0.25;
+    w[4] += 0.3;
+    w[5] += 0.15;
+    let peak = best(&w);
+    (RingStyle::ALL[home], RingStyle::ALL[peak])
+}
+
+/// 曲ごとの前景の型 (設定が「自動」のとき)。歌詞の情景があれば線画、無ければ抽象的な光。
+pub fn foreground_for_song(lyrics: Option<&LyricsAnalysis>, music: &MusicFeatures, seed: u32) -> ForegroundStyle {
+    let lyric_lines = lyrics.map(|l| l.lines.len()).unwrap_or(0);
+    let pick = seed.rotate_left(13) % 4;
+    if lyric_lines > 0 {
+        if pick == 0 { ForegroundStyle::Constellation } else { ForegroundStyle::Wire }
+    } else if music.summary.vocal_presence > 0.45 {
+        ForegroundStyle::Ribbon
+    } else {
+        match pick {
+            0 | 1 => ForegroundStyle::Ribbon,
+            2 => ForegroundStyle::Kaleidoscope,
+            _ => ForegroundStyle::Bokeh,
+        }
+    }
+}
+
 /// 感情ベクトル (各軸 0..1)。単一ラベルではなく混ざり具合で持つ (要件書 5.3)。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct EmotionVector {
@@ -316,6 +473,12 @@ pub struct SceneEvent {
     pub transition: Transition,
     /// 情景の乱数の種 (街並み・星の配置など。曲ごとに変わる)
     pub seed: u32,
+    /// 背景の円形リングの型 (山場では別の型に切り替わる)
+    #[serde(default)]
+    pub ring: RingStyle,
+    /// 前景の型 (設定が「自動」のときに使う。曲の中では同じ)
+    #[serde(default)]
+    pub foreground: ForegroundStyle,
     pub confidence: f32,
     pub source: EventSource,
 }
@@ -722,6 +885,8 @@ pub fn scene_events(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, seed
     let song_conf = (0.45 + (home_score - second) * 1.5).clamp(0.3, 0.95);
     let has_llm = lyrics.is_some_and(|l| l.lines.iter().any(|x| x.scene.is_some()));
 
+    let (ring_home, ring_peak) = ring_for_song(music, home, seed);
+    let foreground = foreground_for_song(lyrics, music, seed);
     let mut out: Vec<SceneEvent> = Vec::new();
     let mut prev_emotion: Option<EmotionVector> = None;
     for (si, sec) in sections.iter().enumerate() {
@@ -828,6 +993,8 @@ pub fn scene_events(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, seed
             abstract_mix,
             transition,
             seed: seed.wrapping_add((scene as u32).wrapping_mul(0x9E37_79B9)),
+            ring: if climax { ring_peak } else { ring_home },
+            foreground,
             confidence: conf,
             source,
         });
@@ -862,6 +1029,11 @@ pub struct SceneMix {
     pub seed_b: u32,
     pub abstract_mix: f32,
     pub camera: Camera,
+    /// リング (a → b を k で)
+    pub ring_a: RingStyle,
+    pub ring_b: RingStyle,
+    pub ring_k: f32,
+    pub foreground: ForegroundStyle,
 }
 
 /// イベント列を時刻 t で評価する。境界の前後 `duration / 2` ずつを使って移り変わる。
@@ -900,6 +1072,10 @@ pub fn mix_at(events: &[SceneEvent], t: f64) -> Option<SceneMix> {
             seed_b: a.seed,
             abstract_mix: lerp(a.abstract_mix, b.abstract_mix),
             camera: Camera { movement: if k < 0.5 { a.camera.movement } else { b.camera.movement }, intensity: lerp(a.camera.intensity, b.camera.intensity) },
+            ring_a: a.ring,
+            ring_b: b.ring,
+            ring_k: if a.ring == b.ring { 0.0 } else { k },
+            foreground: if k < 0.5 { a.foreground } else { b.foreground },
         });
     }
     Some(SceneMix {
@@ -912,6 +1088,10 @@ pub fn mix_at(events: &[SceneEvent], t: f64) -> Option<SceneMix> {
         seed_b: b.seed,
         abstract_mix: lerp(a.abstract_mix, b.abstract_mix),
         camera: Camera { movement: if k < 0.5 { a.camera.movement } else { b.camera.movement }, intensity: lerp(a.camera.intensity, b.camera.intensity) },
+            ring_a: a.ring,
+            ring_b: b.ring,
+            ring_k: if a.ring == b.ring { 0.0 } else { k },
+            foreground: if k < 0.5 { a.foreground } else { b.foreground },
     })
 }
 

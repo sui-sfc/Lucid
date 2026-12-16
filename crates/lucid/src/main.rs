@@ -889,7 +889,18 @@ impl App {
             UiAction::ToggleWire => {
                 self.cfg.visual.wire_layer = !self.cfg.visual.wire_layer;
                 self.visual.wire_user = self.cfg.visual.wire_scale();
-                self.ui.notify(if self.cfg.visual.wire_layer { "ワイヤーフレーム: オン" } else { "ワイヤーフレーム: オフ" });
+                self.visual.scene_settings = self.cfg.visual.scene_settings();
+                self.ui.notify(if self.cfg.visual.wire_layer { "前景: オン" } else { "前景: オフ" });
+                self.save_visual_prefs();
+            }
+            UiAction::SetForeground(k) => {
+                self.cfg.visual.foreground = k;
+                self.visual.scene_settings = self.cfg.visual.scene_settings();
+                self.save_visual_prefs();
+            }
+            UiAction::SetRing(k) => {
+                self.cfg.visual.ring = k;
+                self.visual.scene_settings = self.cfg.visual.scene_settings();
                 self.save_visual_prefs();
             }
             UiAction::SetWireIntensity(v) => {
@@ -1394,6 +1405,8 @@ impl App {
                     lyric_kinetic: self.lyric_kinetic,
                     wire_on: self.cfg.visual.wire_layer,
                     wire_intensity: self.cfg.visual.wire_intensity,
+                    foreground: &self.cfg.visual.foreground,
+                    ring: &self.cfg.visual.ring,
                     show_lyrics: self.show_lyrics,
                     show_hud: self.show_hud,
                     stage: &self.cfg.stage,
@@ -1450,7 +1463,13 @@ impl App {
         self.wire.update(self.song.as_ref().map(|s| &s.score), &frame);
 
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.render(&self.visual, &self.wire.segs, &ui_rects, &text, gui_frame.as_ref());
+            let mode = match self.visual.foreground {
+                Some(lucid_core::semantics::ForegroundStyle::Wire) => wire::SegMode::Wire,
+                Some(lucid_core::semantics::ForegroundStyle::Constellation) => wire::SegMode::Constellation,
+                _ => wire::SegMode::HudOnly,
+            };
+            let segs = self.wire.segs_for(mode, g.res_time[2]);
+            renderer.render(&self.visual, segs, &ui_rects, &text, gui_frame.as_ref());
         }
         self.handle_actions(gui_actions);
     }

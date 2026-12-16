@@ -102,6 +102,11 @@ pub struct VisualConfig {
     pub wire_layer: bool,
     /// ワイヤーフレームの強さ (0..1.5)
     pub wire_intensity: f32,
+    /// 前景の表現: "auto" | "wire" | "ribbon" | "constellation" | "bokeh" | "kaleidoscope"
+    /// (オン・オフは wire_layer、強さは wire_intensity を共用する)
+    pub foreground: String,
+    /// 背景の円形リング: "auto" | "off" | "spectrum" | "twin" | "wave" | "dots" | "corona" | "geometric"
+    pub ring: String,
 }
 
 impl VisualConfig {
@@ -119,6 +124,20 @@ impl VisualConfig {
             film_grain: c(self.film_grain, 0.0, 1.0, 0.35),
             saturation: c(self.saturation, 0.0, 2.0, 1.0),
             camera_movement: c(self.camera_movement, 0.0, 1.0, 0.6),
+            ring: match self.ring.trim() {
+                "" | "auto" => crate::visual::Choice::Auto,
+                "off" | "none" => crate::visual::Choice::Off,
+                s => lucid_core::semantics::RingStyle::parse(s).map_or(crate::visual::Choice::Auto, crate::visual::Choice::Fixed),
+            },
+            foreground: if !self.wire_layer {
+                crate::visual::Choice::Off
+            } else {
+                match self.foreground.trim() {
+                    "auto" => crate::visual::Choice::Auto,
+                    "off" | "none" => crate::visual::Choice::Off,
+                    s => crate::visual::Choice::Fixed(lucid_core::semantics::ForegroundStyle::parse(s).unwrap_or_default()),
+                }
+            },
         }
     }
 
@@ -156,6 +175,8 @@ impl Default for VisualConfig {
             film_grain: 0.35,
             wire_layer: true,
             wire_intensity: 1.0,
+            foreground: "wire".into(),
+            ring: "auto".into(),
         }
     }
 }
