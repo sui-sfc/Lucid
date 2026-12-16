@@ -1001,7 +1001,7 @@ impl Gui {
 
         section(ui, pal, tr("映像"));
         setting_row(ui, pal, tr("モード"), |ui| {
-            for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora] {
+            for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora, VisualMode::ScanCity] {
                 if ui.selectable_label(input.mode == m, m.label()).clicked() {
                     out.push(UiAction::SetMode(m));
                 }
@@ -1028,7 +1028,7 @@ impl Gui {
                     if ui.selectable_label(SceneId::parse(vc.scene.trim()).is_none(), tr("自動 (曲ごとに選ぶ)")).clicked() {
                         out.push(UiAction::SetDefaultScene("auto".into()));
                     }
-                    for sc in SceneId::ALL {
+                    for sc in SceneId::ALL.into_iter().filter(|s| s.auto_selectable()) {
                         if ui.selectable_label(vc.scene == sc.key(), tr(sc.label_ja())).clicked() {
                             out.push(UiAction::SetDefaultScene(sc.key().into()));
                         }
@@ -1441,14 +1441,14 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                                 if ui.selectable_label(auto, tr("自動 (曲ごとに選ぶ)")).clicked() {
                                     out.push(UiAction::SetDefaultScene("auto".into()));
                                 }
-                                for sc in SceneId::ALL {
+                                for sc in SceneId::ALL.into_iter().filter(|s| s.auto_selectable()) {
                                     if ui.selectable_label(input.visual_cfg.scene == sc.key(), tr(sc.label_ja())).clicked() {
                                         out.push(UiAction::SetDefaultScene(sc.key().into()));
                                     }
                                 }
                             }
                             ui.separator();
-                            for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora] {
+                            for m in [VisualMode::CyberWire, VisualMode::CyberGrid, VisualMode::Aurora, VisualMode::ScanCity] {
                                 if ui.selectable_label(input.mode == m, m.label()).clicked() {
                                     out.push(UiAction::SetMode(m));
                                 }

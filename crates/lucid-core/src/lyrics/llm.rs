@@ -768,7 +768,7 @@ fn user_prompt(chunk: &[usize], lines: &[String], music_ctx: Option<&MusicContex
 
 /// LLM が選べるシーンの名前 (Scene ID と "none")。
 fn scene_names() -> Vec<&'static str> {
-    SceneId::ALL.iter().map(|s| s.key()).chain(["none"]).collect()
+    SceneId::ALL.iter().filter(|s| s.auto_selectable()).map(|s| s.key()).chain(["none"]).collect()
 }
 
 /// LLM に渡す出力の JSON スキーマ。Ollama はこれで出力を縛れる (他のサーバーでは目安)。

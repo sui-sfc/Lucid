@@ -23,6 +23,8 @@ pub enum VisualMode {
     CyberGrid,
     /// オーロラ流体 + スペクトルリング (HDR ブルーム対応)
     Aurora,
+    /// 線画の街を光が走査する SF ブリーフィング風 (情景をスキャン都市に固定する)
+    ScanCity,
 }
 
 impl VisualMode {
@@ -30,7 +32,8 @@ impl VisualMode {
         match self {
             VisualMode::CyberWire => VisualMode::CyberGrid,
             VisualMode::CyberGrid => VisualMode::Aurora,
-            VisualMode::Aurora => VisualMode::CyberWire,
+            VisualMode::Aurora => VisualMode::ScanCity,
+            VisualMode::ScanCity => VisualMode::CyberWire,
         }
     }
 
@@ -39,6 +42,7 @@ impl VisualMode {
             VisualMode::CyberWire => "CYBER WIRE",
             VisualMode::CyberGrid => "CYBER GRID",
             VisualMode::Aurora => "AURORA",
+            VisualMode::ScanCity => "SCAN CITY",
         }
     }
 
@@ -47,6 +51,8 @@ impl VisualMode {
             VisualMode::CyberWire => 0.0,
             VisualMode::CyberGrid => 1.0,
             VisualMode::Aurora => 2.0,
+            // 背景は街が覆うので CYBER WIRE と同じ抽象背景を使う
+            VisualMode::ScanCity => 0.0,
         }
     }
 
@@ -59,6 +65,7 @@ impl VisualMode {
             VisualMode::CyberWire => "cyberwire",
             VisualMode::CyberGrid => "cybergrid",
             VisualMode::Aurora => "aurora",
+            VisualMode::ScanCity => "scancity",
         }
     }
 
@@ -67,6 +74,7 @@ impl VisualMode {
             "cyberwire" | "wire" => Some(VisualMode::CyberWire),
             "cybergrid" | "grid" | "cyber" => Some(VisualMode::CyberGrid),
             "aurora" => Some(VisualMode::Aurora),
+            "scancity" | "scan_city" | "scan" => Some(VisualMode::ScanCity),
             _ => None,
         }
     }
@@ -546,7 +554,16 @@ impl VisualState {
 
     /// リングと前景の値を更新する (情景の更新の後に呼ぶ)。
     fn update_layers(&mut self, score: Option<&VisualScore>, t: f64) {
-        let set = self.scene_settings;
+        let mut set = self.scene_settings;
+        // SCAN CITY は既定では何も重ねない (リング・前景はユーザーが選んだときだけ)
+        if self.mode == VisualMode::ScanCity {
+            if set.ring == Choice::Auto {
+                set.ring = Choice::Off;
+            }
+            if matches!(set.foreground, Choice::Auto | Choice::Fixed(ForegroundStyle::Wire)) {
+                set.foreground = Choice::Off;
+            }
+        }
         let mix = score.and_then(|sc| semantics::mix_at(&sc.direction.scenes, t));
         let (ra, rb, rk) = match (set.ring, mix) {
             (Choice::Off, _) => (RingStyle::Spectrum, RingStyle::Spectrum, 0.0),
@@ -672,7 +689,15 @@ impl VisualState {
 
     /// 情景レイヤーの値を更新する (再生位置 t の Visual Score から)。
     fn update_scene(&mut self, score: Option<&VisualScore>, t: f64, dt: f32, aspect: f32, build: f32, playing: bool) {
-        let set = self.scene_settings;
+        let mut set = self.scene_settings;
+        // SCAN CITY モードでは情景の設定によらずスキャン都市を出す
+        if self.mode == VisualMode::ScanCity {
+            set.enabled = true;
+            set.fixed = Some(SceneId::ScanCity);
+            set.scene_intensity = set.scene_intensity.max(0.8);
+            // 抽象背景も重ねない
+            set.abstract_intensity = 0.0;
+        }
         let mix = score.and_then(|sc| semantics::mix_at(&sc.direction.scenes, t));
         let mix = match (set.fixed, mix) {
             (Some(f), Some(m)) => {
@@ -739,7 +764,7 @@ impl VisualState {
         grade[1] *= (1.0 + (sat_emo - 1.0) * pres) * set.saturation;
         let cam_k = set.camera_movement.clamp(0.0, 1.0);
 
-        let abstract_mix = (m.abstract_mix * set.abstract_intensity + 0.25 * build).clamp(0.0, 1.0);
+        let abstract_mix = if self.mode == VisualMode::ScanCity { 0.0 } else { (m.abstract_mix * set.abstract_intensity + 0.25 * build).clamp(0.0, 1.0) };
         let keep = 1.0 + (abstract_mix - 1.0) * pres;
         let strength = pres * set.scene_intensity.clamp(0.0, 1.5);
         self.scene = SceneUniform {
@@ -767,6 +792,8 @@ impl VisualState {
             VisualMode::CyberWire => 1.0,
             VisualMode::CyberGrid => 0.45,
             VisualMode::Aurora => 0.0,
+            // 街だけを見せる (前景を選べばそちらが出る)
+            VisualMode::ScanCity => 0.0,
         };
     }
 

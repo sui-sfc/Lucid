@@ -88,6 +88,11 @@ impl SceneId {
         self as u8 as f32
     }
 
+    /// 曲ごとの自動選択・情景の一覧に出すか。スキャン都市は映像モード (SCAN CITY) で選ぶので出さない
+    pub fn auto_selectable(self) -> bool {
+        self != SceneId::ScanCity
+    }
+
     fn idx(self) -> usize {
         self as usize
     }
@@ -841,6 +846,8 @@ fn gather(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, sec: &Section)
         .flatten()
         .filter(|s| llm_votes[s.idx()] >= 0.5 * llm_total);
     let slots = SceneSlots { location: most(&locs), time: most(&times), weather: most(&weathers) };
+    mask_manual_only(&mut votes);
+    let llm = llm.filter(|s| s.auto_selectable());
     SectionInfo { votes, llm, emotion, motifs, slots, lyric_weight }
 }
 
@@ -878,7 +885,15 @@ pub fn song_votes(music: &MusicFeatures, lyrics: Option<&LyricsAnalysis>, seed: 
             add_votes(&mut v, llm.map(|x| x / total), 0.9);
         }
     }
+    mask_manual_only(&mut v);
     SceneVotes(v)
+}
+
+/// 自動では選ばない情景 (スキャン都市) の票を消す。
+fn mask_manual_only(v: &mut [f32; N]) {
+    for s in SceneId::ALL.into_iter().filter(|s| !s.auto_selectable()) {
+        v[s.idx()] = -1e6;
+    }
 }
 
 /// 感情の転換点 (要件書 5.3): 隣り合う行の感情ベクトルが大きく変わる所で、長い区間を 2 つに分ける。

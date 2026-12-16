@@ -7,6 +7,10 @@ use crate::city::{CityGeometry, CityPoint, CitySeg, CityUniform, CityVert};
 use std::sync::Arc;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// カメラの周りに敷く区画の数 (一辺)。点群は中央の 3×3 だけ
+const TILES: i32 = 5;
+/// 動的オフセットの間隔 (wgpu の最小アラインメント)
+const TILE_STRIDE: u64 = 256;
 
 pub struct CityPass {
     face_pipeline: wgpu::RenderPipeline,
@@ -18,6 +22,8 @@ pub struct CityPass {
     sampler: wgpu::Sampler,
     art_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
+    tile_buf: wgpu::Buffer,
+    tile_bg: wgpu::BindGroup,
     geo: Option<(Arc<CityGeometry>, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)>,
 }
 
@@ -66,8 +72,34 @@ impl CityPass {
         });
         let art_view = art_texture(device, queue, 1, 1, &[0, 0, 0, 255]);
         let bind_group = make_bg(device, &bgl, &uniform_buf, &art_view, &sampler);
-        let layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("city"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let tile_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("city_tile_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(16) },
+                count: None,
+            }],
+        });
+        let tile_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("city_tiles"),
+            size: TILE_STRIDE * (TILES * TILES) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tile_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("city_tile_bg"),
+            layout: &tile_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &tile_buf, offset: 0, size: wgpu::BufferSize::new(16) }),
+            }],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("city"),
+            bind_group_layouts: &[Some(&bgl), Some(&tile_bgl)],
+            immediate_size: 0,
+        });
         let module = device.create_shader_module(wgpu::include_wgsl!("../shaders/city.wgsl"));
         let additive = wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
@@ -125,7 +157,7 @@ impl CityPass {
         let line_pipeline = mk("city_line", "vs_line", "fs_line", &[Some(seg_layout)], additive, false);
         let point_pipeline = mk("city_point", "vs_point", "fs_point", &[Some(point_layout)], additive, false);
         let depth_view = depth_texture(device, w, h);
-        Self { face_pipeline, line_pipeline, point_pipeline, uniform_buf, bgl, bind_group, sampler, art_view, depth_view, geo: None }
+        Self { face_pipeline, line_pipeline, point_pipeline, uniform_buf, bgl, bind_group, sampler, art_view, depth_view, tile_buf, tile_bg, geo: None }
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {
@@ -173,6 +205,19 @@ impl CityPass {
     ) {
         self.sync(device, queue, geo);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(u));
+        // カメラのいる区画を中心に、近い順に敷く
+        let span = 2.0 * crate::city::WORLD;
+        let (cx, cz) = ((u.cam[0] / span).round() as i32, (u.cam[2] / span).round() as i32);
+        let r = TILES / 2;
+        let mut tiles: Vec<(i32, i32)> = (-r..=r).flat_map(|dx| (-r..=r).map(move |dz| (dx, dz))).collect();
+        tiles.sort_by_key(|&(dx, dz)| dx * dx + dz * dz);
+        let mut bytes = vec![0u8; (TILE_STRIDE as usize) * tiles.len()];
+        for (i, &(dx, dz)) in tiles.iter().enumerate() {
+            let v = [(cx + dx) as f32 * span, (cz + dz) as f32 * span, 0.0f32, 0.0];
+            let o = i * TILE_STRIDE as usize;
+            bytes[o..o + 16].copy_from_slice(bytemuck::bytes_of(&v));
+        }
+        queue.write_buffer(&self.tile_buf, 0, &bytes);
         let Some((g, faces, segs, points)) = &self.geo else {
             return;
         };
@@ -194,15 +239,29 @@ impl CityPass {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.bind_group, &[]);
+        let offset = |i: usize| (i as u64 * TILE_STRIDE) as u32;
+        // 面を先に全部描いて深度を埋め、線と点はその後 (手前のビルが奥を隠す)
         pass.set_pipeline(&self.face_pipeline);
         pass.set_vertex_buffer(0, faces.slice(..));
-        pass.draw(0..g.faces.len() as u32, 0..1);
+        for i in 0..tiles.len() {
+            pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
+            pass.draw(0..g.faces.len() as u32, 0..1);
+        }
         pass.set_pipeline(&self.line_pipeline);
         pass.set_vertex_buffer(0, segs.slice(..));
-        pass.draw(0..6, 0..g.segs.len() as u32);
+        for i in 0..tiles.len() {
+            pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
+            pass.draw(0..6, 0..g.segs.len() as u32);
+        }
         pass.set_pipeline(&self.point_pipeline);
         pass.set_vertex_buffer(0, points.slice(..));
-        pass.draw(0..6, 0..g.points.len() as u32);
+        for (i, &(dx, dz)) in tiles.iter().enumerate() {
+            if dx.abs() > 1 || dz.abs() > 1 {
+                continue;
+            }
+            pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
+            pass.draw(0..6, 0..g.points.len() as u32);
+        }
     }
 }
 

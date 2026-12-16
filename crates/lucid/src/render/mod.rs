@@ -2100,13 +2100,10 @@ mod scene_preview_tests {
             .unwrap_or_else(|| vec![1.0, 2.5, 6.0, 13.0, 19.0, 25.5, 30.0, 37.0, 44.0]);
         for (n, &target_t) in times.iter().enumerate() {
             let mut vs = VisualState::new();
-            vs.set_mode(VisualMode::CyberWire);
+            vs.set_mode(VisualMode::ScanCity);
             vs.set_theme(Theme::Original);
             vs.set_fx_level(FxLevel::Normal);
             vs.reset_for(&score);
-            vs.scene_settings.fixed = Some(SceneId::ScanCity);
-            vs.scene_settings.foreground = crate::visual::Choice::Off;
-            vs.scene_settings.ring = crate::visual::Choice::Off;
             vs.city_art = true;
             let spec = [0.35f32; 64];
             for step in 0..240 {

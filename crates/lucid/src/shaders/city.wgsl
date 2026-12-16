@@ -30,6 +30,12 @@ struct CityU {
 @group(0) @binding(0) var<uniform> c: CityU;
 @group(0) @binding(1) var art_tex: texture_2d<f32>;
 @group(0) @binding(2) var art_smp: sampler;
+// 街の繰り返し: この描画で敷く区画のずれ (x, z)
+@group(1) @binding(0) var<uniform> tile: vec4<f32>;
+
+fn tiled(p: vec3<f32>) -> vec3<f32> {
+    return p + vec3<f32>(tile.x, 0.0, tile.y);
+}
 
 const HEIGHT_W: f32 = 2.5;
 
@@ -66,9 +72,11 @@ fn ping_light(p: vec3<f32>) -> f32 {
     return exp(-abs(d - c.ping.z) * 0.9) * c.ping.w;
 }
 
+// 遠くは闇に溶かす (街の切れ目や繰り返しを見せない)
 fn fog(p: vec3<f32>) -> f32 {
     let dist = length(p - c.cam.xyz);
-    return 0.2 + 0.8 * exp(-dist / max(c.look.w, 1.0));
+    let k = max(dist - 40.0, 0.0) / max(c.look.w, 1.0);
+    return exp(-k * k * 1.6);
 }
 
 fn art_at(p: vec3<f32>) -> vec4<f32> {
@@ -120,8 +128,9 @@ struct FaceOut {
 @vertex
 fn vs_face(@location(0) p: vec4<f32>) -> FaceOut {
     var o: FaceOut;
-    o.pos = c.view_proj * vec4<f32>(p.xyz, 1.0);
-    o.world = p.xyz;
+    let w = tiled(p.xyz);
+    o.pos = c.view_proj * vec4<f32>(w, 1.0);
+    o.world = w;
     o.rnd = p.w;
     return o;
 }
@@ -139,7 +148,7 @@ fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
     col = mix(col, heat(0.08 + 0.12 * in.rnd) * 0.08, c.look.z);
     let a = art_at(in.world);
     col = mix(col, a.rgb * 0.22, a.w * 0.5);
-    let k = c.look.x * rv;
+    let k = c.look.x * rv * fog(in.world);
     // rgb は加算ぶん、a は背後を暗くする量
     return vec4<f32>(col * k, 0.9 * k);
 }
@@ -159,8 +168,8 @@ fn vs_line(@builtin(vertex_index) vid: u32, @location(0) a: vec4<f32>, @location
     var o: LineOut;
     let kind = b.w;
     let layer = a.w;
-    let pa = pull(a.xyz);
-    let pb = pull(b.xyz);
+    let pa = pull(tiled(a.xyz));
+    let pb = pull(tiled(b.xyz));
     var ca = c.view_proj * vec4<f32>(pa, 1.0);
     var cb = c.view_proj * vec4<f32>(pb, 1.0);
     let near = 0.3;
@@ -245,7 +254,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     var line_col = c.col_line.rgb;
     // サーモ表示では建物を沈んだ青紫に
     line_col = mix(line_col, vec3<f32>(0.22, 0.25, 0.75), c.look.z * 0.8);
-    var col = line_col * c.col_line.w * base * (sl.z + 0.9 * sl.y) * fog(in.world);
+    var col = line_col * c.col_line.w * base * (sl.z + 0.9 * sl.y);
     // 前線: 橙の帯と白熱した芯
     let front = sl.x * (1.0 + 0.6 * c.look.y);
     col = col + c.col_scan.rgb * c.col_scan.w * front * (1.2 + 1.4 * base);
@@ -258,7 +267,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     // アルバムアートの投影
     let a = art_at(in.world);
     col = mix(col, a.rgb * (0.6 + 1.6 * base), a.w * 0.55);
-    return vec4<f32>(col * aa * rv * c.look.x, 0.0);
+    return vec4<f32>(col * aa * rv * c.look.x * fog(in.world), 0.0);
 }
 
 // ───────────────────────── 3. 点 ─────────────────────────
@@ -274,7 +283,7 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
     var o: PointOut;
     o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     let kind = p.w;
-    var world = p.xyz;
+    var world = tiled(p.xyz);
     var size = c.res.z;
     var col = vec3<f32>(0.0);
     let t = c.reveal.z;
@@ -282,7 +291,7 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
         // 人と車: 道路に沿って行き来する
         let ph = fract(v.w + t * v.z);
         let k = 1.0 - abs(ph * 2.0 - 1.0);
-        world = vec3<f32>(mix(p.x, v.x, k), p.y, mix(p.z, v.y, k));
+        world = tiled(vec3<f32>(mix(p.x, v.x, k), p.y, mix(p.z, v.y, k)));
         let d = scan_dist(world);
         let rv = revealed(d, 3.0);
         if (rv < 0.01) {
