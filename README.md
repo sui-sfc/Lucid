@@ -15,15 +15,23 @@
 - 設計と技術選定の解説: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 要件定義書 (今後の開発方針): [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)
 
-### 操作画面 (Home / Library / Settings) と Visual Stage
+### 操作画面 (Home / Library / Visual Score / Settings) と Visual Stage
 
 操作画面 (Home・Library・Settings・ミニプレイヤー) は使いやすさを優先し、映像だけを見る **Visual Stage** は UI を最小限にしています (要件定義書の不変条件 4)。Home では映像を背景に再生中の曲と最近再生した曲を表示します。Library は SQLite に保存され、複数フォルダ・解析状態 (未解析 / 解析中 / 解析済み / 歌詞なし / 解析失敗)・検索・並べ替え・絞り込み・リスト / グリッド表示・再生キューに対応します。アルバムアートは埋め込み画像かフォルダの `cover.jpg` などから表示し、未解析の曲は裏で順に解析しておくので、再生を待たずに始められます (設定でオフにできます)。出力デバイスも Settings で選べます。UI の見た目は **Standard** (既定) と **Cyberpunk** から選べます。
+
+**Visual Score** 画面では、曲のエネルギー・曲構造 (イントロ / A メロ / サビ / C メロ など。推定の確からしさ付き)・コード・歌詞・感情・配色・演出をタイムラインで見られ、クリックでその位置へ移動できます。確からしさが低い区間は、役割に頼った大きな演出をせず音の特徴だけで演出します。
+
+Visual Stage は操作画面と同じナビゲーションとミニプレイヤーを使い、マウスを止めると消えます。右上のメニューから映像・歌詞・表示モードを切り替えられます。表示モードは **Standard** / **Immersive** (端にカーソルを寄せたときだけ UI を出す) / **Fullscreen** / **Desktop** (枠のない小さな常時最前面ウィンドウ。映像をドラッグで移動) の 4 つです。歌詞は下部と中央を選べます。
+
+Settings では、FPS の上限・垂直同期・ブルームの強さ・使う GPU・音声バッファ・解析キャッシュの上限、起動時のウィンドウと前回の曲の続き、歌詞フォルダと言語の優先、AI のプロバイダと LLM に送るデータ (歌詞は必須、曲の解析結果は選択可。曲名・ファイル・音声は送らない) を設定できます。ライブラリは「歌詞ファイルがある曲だけを取り込む」設定で曲数を絞れます。
 
 | Home (Standard) | Library リスト表示 (Standard) |
 |---|---|
 | ![home](docs/images/home.jpg) | ![library list](docs/images/library_list.jpg) |
 | Library グリッド表示 (Cyberpunk テーマ) | Settings |
 | ![library grid cyberpunk](docs/images/library_grid_cyberpunk.jpg) | ![settings](docs/images/settings.jpg) |
+| Visual Score | Visual Stage (操作 UI と右上メニューを表示中) |
+| ![visual score](docs/images/score.jpg) | ![stage](docs/images/stage_dock.jpg) |
 | 曲解析連動カットイン歌詞 (左スライド帯 × 電脳コア) | ドロップ中央インパクト (ワイド帯 × 交差する刃) |
 | ![cutin left](docs/images/cutin_left.jpg) | ![cutin impact](docs/images/cutin_impact.jpg) |
 
@@ -92,11 +100,11 @@
 3. 一覧の曲をダブルクリックすると解析 (数秒) のあと再生が始まります。右クリックで「次に再生」「キューに追加」ができます。ミニプレイヤーの `ステージ` ボタンまたは `Tab` キーで映像だけの Visual Stage へ移ります
 4. 音量は自動で記憶され、次の曲や次回起動時にもそのまま引き継がれます。表示・再生・ライブラリ・LLM などの設定は Settings (`Ctrl+,`) で変えられます
 
-単体の音声ファイル (MP3 / FLAC / WAV / OGG / M4A など) をドラッグ＆ドロップ、または `Ctrl+O` / `+ ファイル` から直接開くこともできます。歌詞が無い場合は LRCLIB (無料・登録不要の歌詞データベース) を曲名で検索します。
+単体の音声ファイル (MP3 / FLAC / WAV / OGG / Opus / M4A / AIFF など) をドラッグ＆ドロップ、または `Ctrl+O` / `+ ファイル` から直接開くこともできます。歌詞が無い場合は LRCLIB (無料・登録不要の歌詞データベース) を曲名で検索します。
 
 | キー | 動作 |
 |---|---|
-| Ctrl+1 / Ctrl+2 / Ctrl+3 | Home / Library / Visual Stage |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 | Home / Library / Visual Stage / Visual Score |
 | Ctrl+, | Settings |
 | Tab | 操作画面と Visual Stage の切替 |
 | Ctrl+F | ライブラリ検索ボックスへフォーカス |
@@ -113,9 +121,9 @@
 | G | ポストエフェクト強度切替 (`NORMAL` / `OVERDRIVE` / `MINIMAL`) |
 | L | 歌詞の表示切替 |
 | H | テレメトリ HUD・先読みタイムラインの表示切替 |
+| R | 解析をやり直す |
 
 V / T / G / H / L / R / F は Visual Stage でだけ効きます (操作画面では文字入力と衝突しないように無効)。
-| R | 解析をやり直す |
 
 コマンドライン: `lucid.exe [音声ファイルまたはフォルダ] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-endpoint URL] [--llm-model 名前] [--llm-api-key KEY] [--mode wire|grid|aurora] [--theme cyberpunk|tokyo|matrix|original] [--fx normal|overdrive|minimal]`
 - `--offline`: 歌詞のネット検索をしない (設定した LLM / API は使う)
@@ -208,6 +216,8 @@ docs/
 - [x] 先読み演出 (溜め・ドロップ・転調) と先読みセクションタイムライン HUD
 - [x] 2 段 HDR ピラミッドブルーム・色収差・グリッチのポストエフェクト、サイバーパンク空間モード、4 種のカラーテーマ
 - [x] v0.2: 操作画面の刷新 (egui の Home / Library / Settings・ミニプレイヤー)・SQLite ライブラリ (解析状態 5 種)・再生キュー・Standard / Cyberpunk テーマ・API キーの資格情報マネージャー保存・アルバムアート・裏での一括解析・出力デバイスの選択・リアルタイム Peak / Spectral Flux / Stereo Width
-- [ ] v0.3: Scene Layer (雨の都市・深海・星空) と Wire の合成、感情ベクトルと情景の解析、Visual Score 画面
-- [ ] 将来: Spotify 等の外部プレイヤー連携 (WASAPI ループバック + Windows メディアセッション)。方針は ARCHITECTURE.md の 9 章
+- [x] Visual Score 画面 (閲覧・プレビュー)、サビ / C メロの推定と確からしさ、Stage の表示モード 4 種、描画と性能の設定、解析のキャンセル、GPU デバイスロストからの復帰
+- [ ] v0.3: Scene Layer (雨の都市・深海・星空) と Wire の合成、感情ベクトルと情景の解析
+- [ ] 表示言語の切り替え (日本語 / English)
+- 外部プレイヤー連携は当面行いません
 - 詳細は [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) の 14 章
