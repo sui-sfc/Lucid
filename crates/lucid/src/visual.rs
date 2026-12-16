@@ -228,7 +228,7 @@ pub struct SceneUniform {
     pub grade: [f32; 4],
     /// 抽象を残す量, 情景の強さ (合成時の係数), カメラの時間, フィルムグレイン
     pub misc: [f32; 4],
-    /// 光芒の強さ, 霧の高さ, 未使用, 未使用
+    /// 光芒の強さ, 霧の高さ, 背景のサイバー都市を見せる量, 未使用
     pub atmo: [f32; 4],
     /// 霧の色 (rgb), 霧の量
     pub fog_col: [f32; 4],
@@ -448,6 +448,8 @@ pub struct VisualState {
     pub scene_settings: SceneSettings,
     /// 情景の出現度 (設定の切り替えをなめらかにする)
     scene_presence: f32,
+    /// 抽象背景のサイバー都市を見せる量 (雨の都市の情景か、情景がオフのときだけ 1)
+    city_vis: f32,
     /// 情景のカメラの時間 (溜めで速くなる)
     scene_cam_time: f32,
     /// いま主に見えているシーン (Home の表示用)
@@ -488,6 +490,7 @@ impl VisualState {
             scene: SceneUniform::zeroed(),
             scene_settings: SceneSettings::default(),
             scene_presence: 0.0,
+            city_vis: 1.0,
             scene_cam_time: 0.0,
             current_scene: None,
             pre_break: 0.0,
@@ -631,10 +634,20 @@ impl VisualState {
         if playing {
             self.scene_cam_time += dt * (1.0 + 2.5 * build) * (0.3 + 1.2 * self.scene_settings.camera_movement);
         }
+        // 背景のサイバー都市は「都市」の情景か、情景を使わないときだけ出す
+        let city_target = match mix {
+            _ if !set.enabled => 1.0,
+            None => 1.0,
+            Some(m) => {
+                let c = |id: SceneId| if id == SceneId::RainyCity { 1.0 } else { 0.0 };
+                c(m.a) + (c(m.b) - c(m.a)) * m.k
+            }
+        };
+        self.city_vis += (city_target - self.city_vis) * (1.0 - (-dt / 0.8).exp());
         let Some(m) = mix else {
             self.current_scene = None;
             self.scene.misc = [1.0, 0.0, self.scene_cam_time, 0.0];
-            self.scene.atmo = [0.0, -1.0, 0.0, 0.0];
+            self.scene.atmo = [0.0, -1.0, self.city_vis, 0.0];
             self.scene.fog_col = [0.0; 4];
             self.scene.grade = [0.0, set.saturation, 1.0, 0.0];
             return;
@@ -666,7 +679,7 @@ impl VisualState {
             light_b: lb.light,
             grade,
             misc: [keep, strength, self.scene_cam_time, set.film_grain * pres],
-            atmo: [lk(la.rays, lb.rays) * strength, lk(la.fog_height, lb.fog_height), 0.0, 0.0],
+            atmo: [lk(la.rays, lb.rays) * strength, lk(la.fog_height, lb.fog_height), self.city_vis, 0.0],
             fog_col: [lk(la.fog[0], lb.fog[0]), lk(la.fog[1], lb.fog[1]), lk(la.fog[2], lb.fog[2]), lk(la.fog_amount, lb.fog_amount) * strength],
             ring: self.scene.ring,
             fg: self.scene.fg,
