@@ -401,6 +401,68 @@ pub fn save_performance(p: &PerformanceConfig) {
     update(|c| c.performance = p);
 }
 
+/// 動画の書き出し (前回選んだ設定を覚えておく)。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportConfig {
+    /// 縦の画素数 (1080 / 1440 / 2160)。幅は 16:9
+    pub height: u32,
+    /// 30 / 60
+    pub fps: u32,
+    /// "h264" | "hevc"
+    pub codec: String,
+    /// 映像のビットレート (Mbps)。0 は解像度と fps に合わせて自動
+    pub bitrate_mbps: u32,
+    /// スキャン都市の計器表示・ワイヤーの HUD 枠を入れる
+    pub hud: bool,
+    /// 歌詞を入れる
+    pub lyrics: bool,
+    /// 最後に書き出したフォルダ
+    pub dir: Option<std::path::PathBuf>,
+}
+
+impl Default for ExportConfig {
+    fn default() -> Self {
+        Self { height: 2160, fps: 60, codec: "h264".into(), bitrate_mbps: 0, hud: true, lyrics: true, dir: None }
+    }
+}
+
+pub const EXPORT_HEIGHTS: [(u32, &str); 3] = [(1080, "1080p (1920x1080)"), (1440, "1440p (2560x1440)"), (2160, "4K (3840x2160)")];
+
+impl ExportConfig {
+    pub fn size(&self) -> (u32, u32) {
+        let h = EXPORT_HEIGHTS.iter().map(|e| e.0).find(|&v| v == self.height).unwrap_or(2160);
+        (h * 16 / 9, h)
+    }
+
+    pub fn fps(&self) -> u32 {
+        if self.fps == 30 { 30 } else { 60 }
+    }
+
+    /// 自動のビットレート (Mbps)。YouTube の推奨アップロード設定 (SDR) の上のほうに合わせる
+    pub fn auto_bitrate(&self) -> u32 {
+        let high = self.fps() > 30;
+        match self.size().1 {
+            1080 => if high { 12 } else { 8 },
+            1440 => if high { 24 } else { 16 },
+            _ => if high { 68 } else { 45 },
+        }
+    }
+
+    pub fn bitrate(&self) -> u32 {
+        if self.bitrate_mbps == 0 { self.auto_bitrate() } else { self.bitrate_mbps.clamp(2, 200) }
+    }
+
+    pub fn hevc(&self) -> bool {
+        self.codec == "hevc"
+    }
+}
+
+pub fn save_export(e: &ExportConfig) {
+    let e = e.clone();
+    update(|c| c.export = e);
+}
+
 /// Visual Stage の表示 (要件定義書 8.6)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -464,6 +526,9 @@ pub struct Config {
     /// Visual Stage の表示
     #[serde(default)]
     pub stage: StageConfig,
+    /// 動画の書き出し
+    #[serde(default)]
+    pub export: ExportConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

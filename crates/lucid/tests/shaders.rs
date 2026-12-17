@@ -61,3 +61,8 @@ fn foreground_shader_is_valid() {
 fn city_shader_is_valid() {
     validate("city.wgsl", include_str!("../src/shaders/city.wgsl"));
 }
+
+#[test]
+fn nv12_shader_is_valid() {
+    validate("nv12.wgsl", include_str!("../src/shaders/nv12.wgsl"));
+}

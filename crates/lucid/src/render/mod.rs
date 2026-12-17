@@ -10,6 +10,7 @@
 //! 4. 歌詞とテレメトリ HUD (glyphon): トーンマップ後にくっきり重ねる
 
 mod city_pass;
+pub mod offscreen;
 pub mod text;
 
 use crate::visual::{Globals, Particle, SceneUniform, VisualState};
@@ -794,6 +795,11 @@ impl Renderer {
         (self.config.width as f32, self.config.height as f32)
     }
 
+    /// 動画の書き出しで、画面と同じ GPU デバイスを使う。
+    pub fn gpu(&self) -> (wgpu::Device, wgpu::Queue) {
+        (self.core.device.clone(), self.core.queue.clone())
+    }
+
     /// egui に渡す日本語 UI フォント (標準と太字)。
     pub fn ui_fonts(&self) -> (Option<text::FontBytes>, Option<text::FontBytes>) {
         self.core.text.ui_fonts()
@@ -1494,7 +1500,7 @@ mod preview_tests {
 
         // (名前, 画面, UI テーマ, グリッド, 映像モード, 映像テーマ, 時刻, Stage の操作 UI)
         #[allow(clippy::type_complexity)]
-        let shots: [(&str, ViewMode, UiTheme, bool, VisualMode, Theme, f64, bool); 13] = [
+        let shots: [(&str, ViewMode, UiTheme, bool, VisualMode, Theme, f64, bool); 16] = [
             ("20_home", ViewMode::Home, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 13.45, false),
             ("21_library_list", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
             ("22_library_grid_cyberpunk", ViewMode::Library, UiTheme::Cyberpunk, true, VisualMode::CyberGrid, Theme::Cyberpunk, 9.8, false),
@@ -1508,6 +1514,9 @@ mod preview_tests {
             ("25_library_en", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
             ("26_settings_en", ViewMode::Settings, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
             ("27_score_en", ViewMode::Score, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+            ("31_export_progress", ViewMode::Score, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+            ("30_export_dialog", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+            ("32_export_dialog_en", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
         ];
 
         for (name, view, ui_theme, grid, mode, theme, target_t, show_dock) in shots {
@@ -1553,6 +1562,9 @@ mod preview_tests {
             // 操作画面 (egui)。レイアウトが落ち着くまで数フレーム回し、フォントの画像も GPU に送る
             let mut gui_frame = None;
             gui.set_stage_chrome_override(Some(show_dock));
+            if name.contains("export_dialog") {
+                gui.open_export(PathBuf::from("/Music/Crimson/01.flac"), "Crimson Pulse".into(), crate::config::ExportConfig::default());
+            }
             gui.set_open_album(name.contains("album_open").then(|| ("Crimson".to_string(), std::path::PathBuf::from("/Music"))));
             {
                 let input = GuiInput {
@@ -1638,6 +1650,7 @@ mod preview_tests {
                     default_view: ViewMode::Home,
                     toast: None,
                     fps: None,
+                    export: name.contains("export_progress").then(|| crate::gui::ExportStatus { title: "Crimson Pulse", progress: 0.42, eta: Some(95.0) }),
                     chrome: crate::gui::WindowChrome { custom: true, maximized: false, focused: true, fullscreen: false },
                 };
                 for _ in 0..3 {

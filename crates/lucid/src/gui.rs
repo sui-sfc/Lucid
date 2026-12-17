@@ -9,6 +9,9 @@ use crate::i18n::tr;
 use crate::art::ArtCache;
 #[path = "gui_score.rs"]
 mod score_view;
+#[path = "gui_export.rs"]
+mod export_view;
+pub use export_view::ExportStatus;
 pub use score_view::ScoreView;
 use crate::config::{VisualConfig, AI_PROVIDERS, GeneralConfig, MotionLevel, PerformanceConfig, RepeatMode, STAGE_DISPLAYS, StageConfig, UiTheme};
 use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
@@ -110,6 +113,8 @@ pub struct GuiInput<'a> {
     pub toast: Option<&'a str>,
     /// FPS 表示 (FPS, 1 フレームの ms)。None なら出さない
     pub fps: Option<(f32, f32)>,
+    /// 動いている動画の書き出し
+    pub export: Option<ExportStatus<'a>>,
     /// ウィンドウの状態 (独自のタイトルバーと端のリサイズに使う)
     pub chrome: WindowChrome,
 }
@@ -269,6 +274,8 @@ pub struct Gui {
     score: score_view::ScoreState,
     /// 歌詞の手入力ダイアログ (曲, 曲名, 本文)
     lyrics_editor: Option<(PathBuf, String, String)>,
+    /// 動画の書き出しダイアログ (曲, 曲名, 設定)
+    export_dialog: Option<(PathBuf, String, crate::config::ExportConfig)>,
     /// アルバム表示で開いているアルバム
     open_album: Option<(String, PathBuf)>,
     /// 今の画面と、それに切り替えた時刻 (画面遷移のフェード用)
@@ -320,6 +327,7 @@ impl Gui {
             stage_chrome_override: None,
             score: Default::default(),
             lyrics_editor: None,
+            export_dialog: None,
             open_album: None,
             view_since: (ViewMode::Home, f64::NEG_INFINITY),
             fade: true,
@@ -455,6 +463,10 @@ impl Gui {
         }
         self.confirm_dialog(ui, &pal, out);
         self.lyrics_dialog(ui, &pal, out);
+        self.export_dialog(ui, &pal, out);
+        if let Some(e) = &input.export {
+            export_view::progress_card(ui, &pal, e, out);
+        }
         if let Some(msg) = input.toast {
             toast(ui, &pal, msg);
         }
@@ -939,6 +951,10 @@ impl Gui {
             }
             if ui.button(tr("Visual Score を開く")).clicked() {
                 out.push(UiAction::OpenScore(t.path.clone()));
+                ui.close();
+            }
+            if ui.button(tr("動画を書き出す…")).clicked() {
+                out.push(UiAction::OpenExport(t.path.clone()));
                 ui.close();
             }
             ui.separator();

@@ -15,6 +15,7 @@ const THUMB: u32 = 256;
 const MAX_TEXTURES: usize = 300;
 const FOLDER_IMAGES: [&str; 8] = ["cover", "folder", "front", "album", "Cover", "Folder", "Front", "Album"];
 
+#[derive(Clone)]
 pub struct ArtImage {
     pub size: [usize; 2],
     pub rgba: Vec<u8>,

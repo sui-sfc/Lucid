@@ -98,6 +98,9 @@ fn header(ui: &mut egui::Ui, v: &ScoreView, st: &mut ScoreState, pal: &Pal, out:
             ui.add_space(14.0);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(tr("動画を書き出す…")).clicked() {
+                out.push(UiAction::OpenExport(v.path.to_path_buf()));
+            }
             if !v.is_playing_track {
                 if ui.add(super::accent_button(pal, tr("この曲を再生"))).clicked() {
                     out.push(UiAction::PlayTrack(v.path.to_path_buf()));

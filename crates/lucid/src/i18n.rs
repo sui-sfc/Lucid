@@ -92,7 +92,7 @@ mod tests {
             keys
         };
         let mut missing = Vec::new();
-        for f in ["gui.rs", "gui_score.rs", "main.rs", "library.rs", "loader.rs"] {
+        for f in ["gui.rs", "gui_score.rs", "gui_export.rs", "main.rs", "library.rs", "loader.rs"] {
             let src = std::fs::read_to_string(dir.join(f)).unwrap();
             for k in re_key(&src) {
                 match table().get(k.as_str()) {
