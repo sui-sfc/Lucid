@@ -839,6 +839,11 @@ impl VisualState {
         if self.scene_presence < 0.002 && target == 0.0 {
             self.scene_presence = 0.0;
         }
+        // SCAN CITY は情景だけを見せるモードなので、曲の頭から情景を出しきる
+        // (0 から溶け込ませると、その間は抽象背景 (他のモードの波形・粒子・格子) が透けて見える)
+        if self.mode == VisualMode::ScanCity && target == 1.0 {
+            self.scene_presence = 1.0;
+        }
         if playing {
             self.scene_cam_time += dt * (1.0 + 2.5 * build) * (0.3 + 1.2 * self.scene_settings.camera_movement);
         }

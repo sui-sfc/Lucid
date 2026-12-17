@@ -1275,6 +1275,20 @@ fn street_near(geo: &CityGeometry, target: [f32; 3], seed: u32, flip: bool) -> (
     (center, if flip { scale(dir, -1.0) } else { dir }, st.width)
 }
 
+/// 走査の光の最後の速さ (平均の速さに対する割合)。0 にすると端で止まって見える
+const END_SPEED: f32 = 0.25;
+
+/// 走査の光の広がり方 (0..1 → 0..1)。勢いよく飛び出して減速するが、最後まで止まらない
+fn front_ease(u: f32, k: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    (1.0 - END_SPEED) * (1.0 - (1.0 - u).powf(k)) + END_SPEED * u
+}
+
+/// 走査の光の強さ: 減速しはじめる 7 割から薄くなりはじめ、広がりきった時に 4 割
+fn front_fade(u: f32) -> f32 {
+    1.0 - 0.6 * smooth((u - 0.7) / 0.3)
+}
+
 fn smooth(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
@@ -1565,12 +1579,14 @@ impl CityPlan {
         let r = self.reach(geo, sc.shape);
         // 曲調で広がり方を変える: 落ち着いた区間はなめらかに、強い区間は勢いよく飛び出して減速する
         let k = 1.5 + 1.5 * sc.energy.clamp(0.0, 1.0);
-        // 広がりきったら、少しだけ伸びながら 1 小節ほどかけて薄くなって消える (建物に光の帯を残さない)
+        // 減速しても止まりきらず (最後まで秒速 r/4/sweep ほどで進む)、減速しはじめたら薄くなりはじめ、
+        // 広がりきったあとも同じ速さで進みながら 1 小節ほどで消える (同じ所で止まった光の帯を建物に残さない)
+        let v_end = r * END_SPEED / sc.sweep as f32;
         let (radius, fade) = if u >= 1.0 {
             let a = ((t - sc.start - sc.sweep) / self.front_fade_len()) as f32;
-            if a >= 1.0 { (1e4, 0.0) } else { (r + 40.0 * smooth(a), 1.0 - smooth(a)) }
+            if a >= 1.0 { (1e4, 0.0) } else { (r + v_end * (t - sc.start - sc.sweep) as f32, front_fade(1.0) * (1.0 - smooth(a))) }
         } else {
-            (r * (1.0 - (1.0 - u).powf(k)), 1.0)
+            (r * front_ease(u, k), front_fade(u))
         };
         Some(Front { origin: sc.origin, radius, heading: sc.heading, fade, prev: None })
     }
@@ -1593,14 +1609,14 @@ impl CityPlan {
         let p = ((t - tp) / (period * 1.6)).max(0.0) as f32;
         let r = self.reach(geo, sc.shape);
         let k = 2.0 + 1.5 * sc.energy.clamp(0.0, 1.0);
-        // 伸びきったら、次の打ち直しまでの間に薄くなって消える (ひとつ前の光として描かれる間に消えきる)
+        // 伸びきったら、同じ速さで進みながら次の打ち直しまでの間に薄くなって消える (ひとつ前の光として描かれる間に消えきる)
         let (radius, fade) = if p >= 1.25 {
             (1e4, 0.0)
         } else if p >= 1.0 {
             let a = (p - 1.0) / 0.25;
-            (r + 40.0 * smooth(a), 1.0 - smooth(a))
+            (r + r * END_SPEED * (p - 1.0), front_fade(1.0) * (1.0 - smooth(a)))
         } else {
-            (r * (1.0 - (1.0 - p).powf(k)), 1.0)
+            (r * front_ease(p, k), front_fade(p))
         };
         let lms = &geo.landmarks;
         let lp = lms[(hash_u32(self.seed ^ n as u32) as usize) % lms.len().min(5)].pos;
