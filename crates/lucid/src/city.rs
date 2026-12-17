@@ -485,13 +485,13 @@ impl CityGeometry {
         None
     }
 
-    /// 投影する歌詞の点 `p` (刻んだときのカメラ `cam0` の前の仮の面の上) を、今のカメラ `now` から投げて最初に当たる面へ移した位置と、面までの距離の倍率
-    pub fn project_lyric_point(&self, cam0: &ProjCam, now: &ProjCam, p: [f32; 3]) -> Option<([f32; 3], f32)> {
-        let d = cam0.carry(now, p);
-        let dir = scale(d, 1.0 / len(d).max(1e-3));
-        // 仮の面 (目から 10) と同じ見かけの大きさにするための、点の間隔の倍率
-        let l = 10.0 / now.fov_scale(cam0);
-        let src = now.eye;
+    /// 歌詞の点 `p` (カメラ `cam` の前の仮の面の上) を、`cam` から見て最初に当たる壁・路面へ刻んだ位置と、面までの距離の倍率
+    /// (仮の面と同じ見かけの大きさにするための点の間隔の倍率)
+    pub fn project_lyric_point(&self, cam: &ProjCam, p: [f32; 3]) -> Option<([f32; 3], f32)> {
+        let d = sub(p, cam.eye);
+        let l = len(d).max(1e-3);
+        let dir = scale(d, 1.0 / l);
+        let src = cam.eye;
         let t = self.ray_hit(src, dir, 160.0)?;
         // 面の少し手前 (面に埋もれない)。路面は少し浮かせる
         let mut q = add(src, scale(dir, (t - 0.15).max(0.0)));
@@ -2468,11 +2468,6 @@ pub struct ProjCam {
 }
 
 impl ProjCam {
-    /// 画角が変わったぶんの、画面の上の大きさの倍率の逆数
-    fn fov_scale(&self, cam0: &ProjCam) -> f32 {
-        (self.fov * 0.5).tan() / (cam0.fov * 0.5).tan()
-    }
-
     /// 投影の向き (画面の中ほどより少し下) と、仮の面の右・上
     fn axes(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
         let dir = norm(sub(self.fwd, scale(self.up, 0.1)));
@@ -2481,7 +2476,7 @@ impl ProjCam {
     }
 
     /// カメラの前の仮の面 (画面の幅の半分。ここを通る光が壁と路面に当たった所に文字が映る)
-    fn panel(&self, aspect: f32) -> LyricWall {
+    pub fn panel(&self, aspect: f32) -> LyricWall {
         let fov = self.fov;
         let (dir, right, upv) = self.axes();
         let dd = 10.0f32;
@@ -2490,18 +2485,6 @@ impl ProjCam {
         let height = width * 0.28;
         let origin = sub(c, add(scale(right, width * 0.5), scale(upv, height * 0.5)));
         LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: false, project: true }
-    }
-
-    /// 刻んだときのカメラ `self` の前の仮の面の点 `p` を、今のカメラ `now` から投げた光の向きへ。
-    /// カメラと一緒に動き、一緒に向きを変え、画角が変わっても画面の上の同じ所・同じ大きさに映る
-    pub fn carry(&self, now: &ProjCam, p: [f32; 3]) -> [f32; 3] {
-        let (d0, r0, u0) = self.axes();
-        let (d1, r1, u1) = now.axes();
-        let q = sub(p, self.eye);
-        let z = dot(q, d0).max(1e-3);
-        let k = (now.fov * 0.5).tan() / (self.fov * 0.5).tan();
-        let (x, y) = (dot(q, r0) / z * k, dot(q, u0) / z * k);
-        add(add(scale(r1, x), scale(u1, y)), d1)
     }
 }
 

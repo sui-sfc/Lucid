@@ -417,13 +417,20 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
         // カメラに合わせて動き、近づいても大きくなりすぎないよう縮む
         let s = max(c.lyric_move.w, 0.05);
         world = tiled(c.lyric_pivot.xyz + (p.xyz - c.lyric_pivot.xyz) * s + c.lyric_move.xyz);
-        let edge = c.lyric.x - u;
-        if (edge < 0.0 || c.lyric.y < 0.01) {
+        var edge = c.lyric.x - u;
+        var fade = 1.0;
+        if (c.lyric.z > 0.5) {
+            // 刻み継ぎ: 語ごとに v.x の時刻に白く焼き付き、v.w の時刻に消える
+            edge = c.lyric.w - v.x;
+            fade = clamp(edge / 0.12, 0.0, 1.0) * clamp((v.w - c.lyric.w) / 0.3, 0.0, 1.0);
+            edge = edge * 0.25;
+        }
+        if (edge < 0.0 || c.lyric.y < 0.01 || fade < 0.01) {
             return o;
         }
         let fresh = exp(-edge * 12.0);
         let tw = 0.75 + 0.25 * sin(t * 6.0 + v.z * 40.0);
-        col = mix(c.col_scan.rgb * 2.0 * tw, vec3<f32>(1.0, 0.97, 0.9) * 2.6, fresh) * c.lyric.y;
+        col = mix(c.col_scan.rgb * 2.0 * tw, vec3<f32>(1.0, 0.97, 0.9) * 2.6, fresh) * c.lyric.y * fade;
         // 点の大きさは点の間隔 (ワールド) を画面に映した大きさに合わせる (字がつぶれず、すき間も空かない)
         let cl0 = c.view_proj * vec4<f32>(world, 1.0);
         let cl1 = c.view_proj * vec4<f32>(world + vec3<f32>(0.0, v.y * 3.0 * s, 0.0), 1.0);

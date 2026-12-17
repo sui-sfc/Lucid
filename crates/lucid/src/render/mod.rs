@@ -587,21 +587,8 @@ impl CoreRenderer {
             // 同じ行でも刻み直した (シークなど) ときは並べ直す
             let want = vs.city_lyric.as_ref().map(|l| l.key ^ l.shown_at.to_bits().rotate_left(17));
             if want != self.city.lyric_key() {
-                let pts = vs.city_lyric.as_ref().map(|l| (l.key ^ l.shown_at.to_bits().rotate_left(17), lyric_points(&mut self.text, &l.text, &l.wall, geo)));
+                let pts = vs.city_lyric.as_ref().map(|l| (l.key ^ l.shown_at.to_bits().rotate_left(17), if l.wall.project { relay_points(&mut self.text, &l.relay, geo) } else { lyric_points(&mut self.text, &l.text, &l.wall, geo) }));
                 self.city.set_lyric(&self.device, &self.queue, pts.as_ref().map(|(k, p)| (*k, p.as_slice())));
-            }
-            // 投影する歌詞: カメラと一緒に動き向きを変えるので、毎フレーム壁と路面へ映し直す (当たらない点は隠す)
-            if let Some(l) = vs.city_lyric.as_ref().filter(|l| l.wall.project) {
-                let pts: Vec<crate::city::CityPoint> = self
-                    .city
-                    .lyric_base()
-                    .iter()
-                    .map(|b| match geo.project_lyric_point(&l.cam0, &l.cam, [b.p[0], b.p[1], b.p[2]]) {
-                        Some((q, k)) => crate::city::CityPoint { p: [q[0], q[1], q[2], b.p[3]], v: [b.v[0], b.v[1] * k, b.v[2], b.v[3]] },
-                        None => crate::city::CityPoint { p: b.p, v: [2.0, b.v[1], b.v[2], b.v[3]] },
-                    })
-                    .collect();
-                self.city.write_lyric(&self.queue, &pts);
             }
             self.city.encode(&self.device, &self.queue, enc, &self.targets.scene_view, geo, &cf.uniform);
         }
@@ -1073,6 +1060,21 @@ fn lyric_points(text_layer: &mut TextLayer, text: &str, wall: &crate::city::Lyri
             crate::city::CityPoint { p: [p[0], p[1], p[2], 5.0], v: [d[0] / tw.max(1.0), s, rnd, crate::city::LAYER_BUILDING] }
         })
         .collect()
+}
+
+/// 刻み継ぐ歌詞: 語ごとに、そのカメラの前の仮の面に並べた字の点を、カメラから見て最初に当たる壁・路面へ刻む。
+/// 点は v = [現れる時刻, 点の間隔, 乱数, 消える時刻] (時刻は行の頭からの秒)。どこにも当たらない点は捨てる
+fn relay_points(text_layer: &mut TextLayer, words: &[crate::visual::RelayWord], geo: &crate::city::CityGeometry) -> Vec<crate::city::CityPoint> {
+    let mut out = Vec::new();
+    for w in words {
+        let flat = lyric_points(text_layer, &w.text, &w.panel, geo);
+        for b in flat {
+            if let Some((q, k)) = geo.project_lyric_point(&w.cam, [b.p[0], b.p[1], b.p[2]]) {
+                out.push(crate::city::CityPoint { p: [q[0], q[1], q[2], b.p[3]], v: [w.t0, b.v[1] * k, b.v[2], w.t1] });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

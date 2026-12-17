@@ -507,9 +507,50 @@ pub struct CityLyric {
     pub shown_at: f64,
     /// 刻んだときのカメラの位置 (ここからの動きに合わせて、歌詞を少し動かす)
     pub eye0: [f32; 3],
-    /// 投影するとき: 刻んだときのカメラと今のカメラ (投影はカメラと一緒に動き、一緒に向きを変える)
-    pub cam0: ProjCam,
+    /// 刻み継ぎ (ビルの谷間など、壁や空中に置ける所が無いとき): 単語ごとの刻む時刻とカメラ
+    pub relay: Vec<RelayWord>,
+}
+
+/// 刻み継ぐ歌詞の 1 語。歌う時刻の少し後のカメラから前方の壁・路面へ刻む (刻んだ文字はその場に残る)。
+/// 歌う少し前に前方に現れ、近づくにつれて形がそろい、歌う時刻のすぐ後に正しく読め、そのあと後ろへ流れ去る
+#[derive(Clone, Debug)]
+pub struct RelayWord {
+    pub text: String,
+    /// 現れる時刻と消える時刻 (行の頭からの秒)
+    pub t0: f32,
+    pub t1: f32,
+    /// 刻むカメラと、その前の仮の面
     pub cam: ProjCam,
+    pub panel: LyricWall,
+}
+
+/// 行を刻み継ぐ単位に分ける: (文字, 歌い出しの時刻)。単語の時刻 (拡張 LRC) があればそれを使い、
+/// 無ければ空白で区切って文字数で行の 9 割に割り振る。空白の無い長い行 (日本語など) は 5 文字ほどずつ
+fn relay_chunks(ln: &lucid_core::lyrics::LyricLine, start: f64, end: f64) -> Vec<(String, f64)> {
+    let words: Vec<(String, f64)> = ln.words.iter().filter(|w| !w.text.trim().is_empty()).map(|w| (w.text.trim().to_string(), w.t)).collect();
+    if words.len() > 1 {
+        return words;
+    }
+    let mut parts: Vec<String> = ln.text.split_whitespace().map(str::to_string).collect();
+    if parts.len() == 1 {
+        let cs: Vec<char> = parts[0].chars().collect();
+        if cs.len() > 6 {
+            let n = cs.len().div_ceil(5);
+            let per = cs.len().div_ceil(n);
+            parts = cs.chunks(per).map(|c| c.iter().collect()).collect();
+        }
+    }
+    let total: usize = parts.iter().map(|p| p.chars().count().max(1)).sum::<usize>().max(1);
+    let span = (end - start) * 0.9;
+    let mut acc = 0usize;
+    parts
+        .into_iter()
+        .map(|p| {
+            let t = start + span * acc as f64 / total as f64;
+            acc += p.chars().count().max(1);
+            (p, t)
+        })
+        .collect()
 }
 
 impl VisualState {
@@ -715,9 +756,28 @@ impl VisualState {
         let same = self.city_lyric.as_ref().is_some_and(|c| c.key == key);
         let retry = self.city_lyric_miss.is_none_or(|(k, tm)| k != key || t - tm > 0.5 || t < tm);
         if !same && retry {
-            let cam0 = plan.camera_at(geo, t, size, motion);
-            let eye0 = cam0.eye;
-            self.city_lyric = plan.lyric_place(geo, t, end, size, motion).map(|wall| CityLyric { key, text: text.clone(), wall, shown_at: t, eye0, cam0, cam: cam0 });
+            let eye0 = plan.eye_at(geo, t, size, motion);
+            let ln = &score.lyrics.as_ref().expect("歌詞の行がある").lines[i];
+            self.city_lyric = plan.lyric_place(geo, t, end, size, motion).map(|wall| {
+                let relay = if wall.project {
+                    let chunks = relay_chunks(ln, start, end);
+                    let aspect = size.0.max(1.0) / size.1.max(1.0);
+                    (0..chunks.len())
+                        .map(|k| {
+                            let (text, ts) = (chunks[k].0.clone(), chunks[k].1);
+                            let next = chunks.get(k + 1).map_or(end, |c| c.1);
+                            // 歌い出しの 0.6 秒前に前方の路面・壁に現れ (道路標示のように遠くからも読める)、
+                            // 0.25 秒後にカメラから正しくそろって読め、次の語の 0.25 秒後 (最長 2 秒) に消える
+                            let cam = plan.camera_at(geo, (ts + 0.25).min(end), size, motion);
+                            let t1 = (next + 0.25).min(ts + 2.0).min(end);
+                            RelayWord { text, t0: (ts - 0.6 - start).max(0.0) as f32, t1: (t1 - start) as f32, cam, panel: cam.panel(aspect) }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                CityLyric { key, text: text.clone(), wall, shown_at: t, eye0, relay }
+            });
             self.city_lyric_miss = if self.city_lyric.is_none() { Some((key, t)) } else { None };
         }
         let Some(c) = self.city_lyric.as_ref().filter(|c| c.key == key) else {
@@ -728,16 +788,14 @@ impl VisualState {
         // 置き場所が遅れて見つかったときも、現れ方は行の頭から数える (歌より遅れて文字が出てこない)
         let reveal = ((t - start) / ((end - start) * 0.4).clamp(0.2, 1.2)).clamp(0.0, 1.0) as f32;
         let alpha = (((t - c.shown_at.max(start)) / 0.15).min((end - t) / 0.35)).clamp(0.0, 1.0) as f32;
-        f.uniform.lyric = [reveal, alpha, 0.0, 0.0];
-        let (dm, s) = CityPlan::lyric_motion(&c.wall, c.eye0, plan.eye_at(geo, t, size, motion), t - c.shown_at);
-        let pv = c.wall.center();
         if c.wall.project {
-            // 投影: 点は描く側で毎フレーム面へ映し直す (ここでは動かさない)
-            let cam = plan.camera_at(geo, t, size, motion);
-            if let Some(cm) = self.city_lyric.as_mut() {
-                cm.cam = cam;
-            }
+            // 刻み継ぎ: 語ごとの現れる・消える時刻は点が持つ (z = 刻み継ぎ, w = 行の頭からの秒)
+            let alpha = ((end - t) / 0.35).clamp(0.0, 1.0) as f32;
+            f.uniform.lyric = [1.0, alpha, 1.0, (t - start) as f32];
         } else {
+            f.uniform.lyric = [reveal, alpha, 0.0, 0.0];
+            let (dm, s) = CityPlan::lyric_motion(&c.wall, c.eye0, plan.eye_at(geo, t, size, motion), t - c.shown_at);
+            let pv = c.wall.center();
             f.uniform.lyric_move = [dm[0], dm[1], dm[2], s];
             f.uniform.lyric_pivot = [pv[0], pv[1], pv[2], 0.0];
         }
