@@ -39,6 +39,13 @@ struct SceneU {
     // 光芒の強さ, 霧の高さ, 未使用, 未使用
     atmo: vec4<f32>,
     fog_col: vec4<f32>,
+    ring: vec4<f32>,
+    fg: vec4<f32>,
+    melody: array<vec4<f32>, 8>,
+    hist: array<vec4<f32>, 8>,
+    drops: array<vec4<f32>, 6>,
+    // 歌詞が映っている画面の範囲 (0..1 の x0, y0, x1, y1)。ここは色収差とグリッチ帯をかけない
+    calm: vec4<f32>,
 };
 @group(1) @binding(4) var<uniform> s: SceneU;
 
@@ -97,6 +104,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let bloom_strength = g.fx.w;
 
     var uv = in.uv;
+    // 歌詞の範囲 (縁はなめらかに): 字をにじませない
+    let cr = s.calm;
+    let in_x = smoothstep(cr.x - 0.03, cr.x, in.uv.x) * (1.0 - smoothstep(cr.z, cr.z + 0.03, in.uv.x));
+    let in_y = smoothstep(cr.y - 0.03, cr.y, in.uv.y) * (1.0 - smoothstep(cr.w, cr.w + 0.03, in.uv.y));
+    let calm = select(0.0, in_x * in_y, cr.z > cr.x);
 
     // 1. 音連動のサイバーグリッチ帯 (ドロップ・転調・極高ノイズの一撃のみ鋭く発動)
     let glitch_trig = max(drop * 1.05, max(mod_pulse * 1.15, max(snare * 0.55, max(0.0, noisiness - 0.72) * 1.3)));
@@ -107,7 +119,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let row = floor(uv.y * 26.0);
         let r_row = hash1(row + t_quant * 17.3);
         if (r_row > 0.91 - 0.09 * min(glitch_amt, 1.4)) {
-            band_shift = (hash1(row * 3.1 + t_quant) - 0.5) * 0.022 * min(glitch_amt - 0.25, 1.3);
+            band_shift = (hash1(row * 3.1 + t_quant) - 0.5) * 0.022 * min(glitch_amt - 0.25, 1.3) * (1.0 - calm);
             uv.x = clamp(uv.x + band_shift, 0.0, 1.0);
         }
     }
@@ -117,7 +129,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dist_c = length(from_c);
     let ca_base = (0.00035 + 0.0011 * dist_c * dist_c) * fx_level;
     let ca_dyn = (0.0022 * kick + 0.0055 * drop + 0.0075 * mod_pulse + 0.0028 * snare + abs(band_shift) * 0.35) * fx_level;
-    let ca = (ca_base + ca_dyn) * (from_c / max(dist_c, 0.001));
+    let ca = (ca_base + ca_dyn) * (1.0 - calm) * (from_c / max(dist_c, 0.001));
 
     let uv_r = clamp(uv + ca, vec2<f32>(0.0), vec2<f32>(1.0));
     let uv_b = clamp(uv - ca, vec2<f32>(0.0), vec2<f32>(1.0));

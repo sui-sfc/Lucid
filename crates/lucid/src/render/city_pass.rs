@@ -29,6 +29,11 @@ pub struct CityPass {
     sky_pipeline: wgpu::RenderPipeline,
     /// 壁の歌詞の点 (識別子, バッファ, 点の数)
     lyric: Option<(u64, wgpu::Buffer, u32)>,
+    /// 歌詞の語ごとの箱 (色収差をかけない範囲を出すため)
+    lyric_boxes: Vec<LyricBox>,
+    /// 電車の線 (毎フレーム書き換える)
+    train_buf: wgpu::Buffer,
+    train_n: u32,
 }
 
 impl CityPass {
@@ -178,7 +183,43 @@ impl CityPass {
             geo: None,
             sky_pipeline,
             lyric: None,
+            lyric_boxes: Vec::new(),
+            train_buf: train_buffer(device, 4096),
+            train_n: 0,
         }
+    }
+
+    /// いま見えている歌詞が映る画面の範囲 (0..1 の x0, y0, x1, y1。無ければ全部 0)。
+    /// ポストプロセスはこの範囲に色収差とグリッチ帯をかけない (字がにじまない)
+    pub fn lyric_rect(&self, u: &CityUniform) -> [f32; 4] {
+        if u.lyric[1] < 0.01 {
+            return [0.0; 4];
+        }
+        let relay = u.lyric[2] > 0.5;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for b in &self.lyric_boxes {
+            if relay && !(b.t0 - 0.05..=b.t1).contains(&u.lyric[3]) {
+                continue;
+            }
+            for k in 0..8 {
+                let p = [
+                    if k & 1 == 0 { b.lo[0] } else { b.hi[0] },
+                    if k & 2 == 0 { b.lo[1] } else { b.hi[1] },
+                    if k & 4 == 0 { b.lo[2] } else { b.hi[2] },
+                ];
+                if let Some(q) = crate::city::project(&u.view_proj, p, 1.0, 1.0) {
+                    x0 = x0.min(q[0]);
+                    y0 = y0.min(q[1]);
+                    x1 = x1.max(q[0]);
+                    y1 = y1.max(q[1]);
+                }
+            }
+        }
+        if x0 > x1 {
+            return [0.0; 4];
+        }
+        let m = 0.02;
+        [(x0 - m).max(0.0), (y0 - m).max(0.0), (x1 + m).min(1.0), (y1 + m).min(1.0)]
     }
 
     /// 壁の歌詞の識別子 (同じなら点を作り直さなくてよい)
@@ -188,6 +229,7 @@ impl CityPass {
 
     /// 壁の歌詞の点を載せる (None で消す)。
     pub fn set_lyric(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lyric: Option<(u64, &[CityPoint])>) {
+        self.lyric_boxes = lyric.map(|(_, p)| lyric_boxes(p)).unwrap_or_default();
         self.lyric = lyric.filter(|(_, p)| !p.is_empty()).map(|(key, pts)| {
             let bytes: &[u8] = bytemuck::cast_slice(pts);
             let b = device.create_buffer(&wgpu::BufferDescriptor {
@@ -246,6 +288,15 @@ impl CityPass {
     ) {
         self.sync(device, queue, geo);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(u));
+        let train = geo.train_segs(u.reveal[2] as f64);
+        let bytes: &[u8] = bytemuck::cast_slice(&train);
+        if bytes.len() as u64 > self.train_buf.size() {
+            self.train_buf = train_buffer(device, bytes.len() as u64);
+        }
+        if !bytes.is_empty() {
+            queue.write_buffer(&self.train_buf, 0, bytes);
+        }
+        self.train_n = train.len() as u32;
         // カメラに映る区画を、霞で消える距離まで近い順に敷く (街の端が見えないように)
         let span = 2.0 * crate::city::WORLD;
         let tiles = crate::city::visible_tiles(u, geo.max_height);
@@ -297,10 +348,19 @@ impl CityPass {
             pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
             pass.draw(0..6, 0..g.segs.len() as u32);
         }
+        // 電車 (ときどき線路を走る)
+        if self.train_n > 0 {
+            pass.set_vertex_buffer(0, self.train_buf.slice(..));
+            for i in 0..tiles.len() {
+                pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
+                pass.draw(0..6, 0..self.train_n);
+            }
+        }
         pass.set_pipeline(&self.point_pipeline);
         pass.set_vertex_buffer(0, points.slice(..));
         for (i, &(dx, dz)) in tiles.iter().enumerate() {
-            let (fx, fz) = ((u.focus[0] / span).round() as i32, (u.focus[2] / span).round() as i32);
+            // focus = [前寄りの点の x, z, 光の強さ, 0] (z は [1]。[2] を読んでいたため、z の遠くへ飛ぶと人と車が消えていた)
+            let (fx, fz) = ((u.focus[0] / span).round() as i32, (u.focus[1] / span).round() as i32);
             if (dx - fx).abs() > 1 || (dz - fz).abs() > 1 {
                 continue;
             }
@@ -315,6 +375,40 @@ impl CityPass {
             pass.draw(0..6, 0..*n);
         }
     }
+}
+
+/// 歌詞の 1 語 (刻み継ぎでは現れる時刻と消える時刻が同じ点の並び) を囲む箱
+struct LyricBox {
+    t0: f32,
+    t1: f32,
+    lo: [f32; 3],
+    hi: [f32; 3],
+}
+
+fn lyric_boxes(pts: &[CityPoint]) -> Vec<LyricBox> {
+    let mut out: Vec<LyricBox> = Vec::new();
+    for p in pts {
+        let q = [p.p[0], p.p[1], p.p[2]];
+        let n = out.len();
+        let join = out.last().is_some_and(|b| b.t0 == p.v[0] && b.t1 == p.v[3]) || n >= 256;
+        if join {
+            let b = &mut out[n - 1];
+            b.lo = std::array::from_fn(|a| b.lo[a].min(q[a]));
+            b.hi = std::array::from_fn(|a| b.hi[a].max(q[a]));
+        } else {
+            out.push(LyricBox { t0: p.v[0], t1: p.v[3], lo: q, hi: q });
+        }
+    }
+    out
+}
+
+fn train_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("city_train"),
+        size: size.max(4096),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn make_bg(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, buf: &wgpu::Buffer, art: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
