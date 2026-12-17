@@ -337,6 +337,9 @@ pub struct GeneralConfig {
     pub ui_follow_window: bool,
     /// ウィンドウの枠: "custom" (Lucid のタイトルバー) | "system" (OS 標準の枠)
     pub window_frame: String,
+    /// 全画面にするディスプレイ (モニター名)。空ならウィンドウがあるディスプレイ
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub monitor: String,
 }
 
 impl GeneralConfig {
@@ -365,7 +368,7 @@ impl GeneralConfig {
 
 impl Default for GeneralConfig {
     fn default() -> Self {
-        Self { default_view: "home".into(), window_mode: "remember".into(), window_size: None, resume_last: false, last_track: None, last_position: 0.0, language: "auto".into(), ui_size: "medium".into(), ui_follow_window: true, window_frame: "custom".into() }
+        Self { default_view: "home".into(), window_mode: "remember".into(), window_size: None, resume_last: false, last_track: None, last_position: 0.0, language: "auto".into(), ui_size: "medium".into(), ui_follow_window: true, window_frame: "custom".into(), monitor: String::new() }
     }
 }
 
@@ -419,7 +422,7 @@ impl Default for StageConfig {
 }
 
 pub const STAGE_DISPLAYS: [(&str, &str); 4] =
-    [("standard", "Standard"), ("immersive", "Immersive"), ("fullscreen", "Fullscreen"), ("desktop", "Desktop")];
+    [("standard", "標準"), ("immersive", "没入"), ("fullscreen", "全画面"), ("desktop", "小窓 (常に手前)")];
 
 pub fn save_stage(s: &StageConfig) {
     let s = s.clone();

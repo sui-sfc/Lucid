@@ -73,6 +73,8 @@ struct App {
     batch: batch::BatchAnalyzer,
     /// 出力デバイスの一覧 (Settings を開いたときに読み直す)
     output_devices: Vec<(String, String)>,
+    /// 接続されているディスプレイの名前 (Settings を開いたときに読み直す)
+    monitors: Vec<String>,
     /// Visual Score 画面で開いた、再生中ではない曲
     score_other: Option<(PathBuf, VisualScore)>,
     /// 次に読み込んだ曲を一時停止のまま開く (前回の続きから開くとき)
@@ -251,6 +253,7 @@ impl App {
         if v == ViewMode::Settings {
             self.output_devices = player::output_devices();
             self.cache_bytes = loader::cache_usage();
+            self.monitors = self.window.as_ref().map(|w| w.available_monitors().filter_map(|m| m.name()).collect()).unwrap_or_default();
         }
         let leaving_stage = self.ui.view == ViewMode::Stage;
         if leaving_stage
@@ -323,8 +326,14 @@ impl App {
             }
         }
         if in_stage && display == "fullscreen" && w.fullscreen().is_none() {
-            w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            w.set_fullscreen(Some(self.fullscreen_on(&w)));
         }
+    }
+
+    /// 全画面の行き先。設定で選んだディスプレイが見つからなければウィンドウがあるディスプレイ
+    fn fullscreen_on(&self, w: &Window) -> Fullscreen {
+        let name = &self.cfg.general.monitor;
+        Fullscreen::Borderless(w.available_monitors().find(|m| !name.is_empty() && m.name().as_deref() == Some(name)))
     }
 
     // ───────────── ライブラリ ─────────────
@@ -1171,6 +1180,16 @@ impl App {
                     w.show_window_menu(winit::dpi::PhysicalPosition::new(x as f64 * k, y as f64 * k));
                 }
             }
+            UiAction::SetMonitor(m) => {
+                self.cfg.general.monitor = m;
+                config::save_general(&self.cfg.general);
+                // 全画面中ならすぐ移す
+                if let Some(w) = self.window.clone()
+                    && w.fullscreen().is_some()
+                {
+                    w.set_fullscreen(Some(self.fullscreen_on(&w)));
+                }
+            }
             UiAction::SetWindowFrame(k) => {
                 self.cfg.general.window_frame = k;
                 config::save_general(&self.cfg.general);
@@ -1345,7 +1364,7 @@ impl App {
         if let Some(w) = &self.window {
             w.set_fullscreen(match w.fullscreen() {
                 Some(_) => None,
-                None => Some(Fullscreen::Borderless(None)),
+                None => Some(self.fullscreen_on(w)),
             });
         }
     }
@@ -1563,6 +1582,7 @@ impl App {
                     gpu_in_use: self.renderer.as_ref().map(|r| r.adapter_name.as_str()).unwrap_or(""),
                     cache_bytes: self.cache_bytes,
                     output_devices: &self.output_devices,
+                    monitors: &self.monitors,
                     output_device: self.cfg.audio.output_device.as_deref(),
                     score_view: if view == ViewMode::Score { self.score_view_input(song_t) } else { None },
                     scan_error: self.scan_error.as_deref(),
@@ -1843,7 +1863,10 @@ impl ApplicationHandler<AppEvent> for App {
             .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 480.0));
         match g.window_mode.as_str() {
             "maximized" => attrs = attrs.with_maximized(true),
-            "fullscreen" => attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None))),
+            "fullscreen" => {
+                let m = el.available_monitors().find(|m| !g.monitor.is_empty() && m.name().as_deref() == Some(g.monitor.as_str()));
+                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(m)));
+            }
             _ => {}
         }
         #[cfg(windows)]
@@ -2088,6 +2111,7 @@ fn main() -> anyhow::Result<()> {
         proxy: event_loop.create_proxy(),
         batch,
         output_devices: Vec::new(),
+        monitors: Vec::new(),
         score_other: None,
         start_paused: false,
         resume,

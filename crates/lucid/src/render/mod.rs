@@ -1589,6 +1589,7 @@ mod preview_tests {
                     gpu_in_use: "lavapipe",
                     cache_bytes: 12_345_678,
                     output_devices: &[],
+                    monitors: &[],
                     output_device: None,
                     score_view: (view == ViewMode::Score).then(|| crate::gui::ScoreView {
                         path: &tracks[4].path,
