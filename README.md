@@ -1,85 +1,66 @@
-# Lucid
+# Lucid — SCAN CITY
 
-**歌詞と音楽の構造を先読みして描く、Windows 向けオーディオビジュアライザー**
+**曲を先読みして、線画の夜の街を一曲かけて飛ぶ。Windows 向けオーディオビジュアライザー**
 
-再生前に曲全体を解析し、テンポ・キー・コード・曲構造 (サビの位置) と歌詞のムードから「演出の台本 (Visual Score)」を作ります。そのうえで、サビの手前で光を溜め、サビの頭で弾けさせるといった先読みの演出をします。歌詞が無い曲でも、音だけから演出を組み立てます。
+![SCAN CITY: サビで光が満ちた街を、歌詞を投影しながらドローンで越えていく](docs/images/scan_hero.jpg)
 
-### デモ動画
+**[⬇ Windows 版をダウンロード (最新リリース)](https://github.com/sui-sfc/Lucid/releases/latest/download/lucid-windows-x64.zip)** ・ [リリース一覧](https://github.com/sui-sfc/Lucid/releases) ・ ▶ [デモ動画 (YouTube)](https://youtu.be/WdiJ_4d7Z2I)
 
-[![Lucid デモ動画 (YouTube)](https://img.youtube.com/vi/WdiJ_4d7Z2I/hqdefault.jpg)](https://youtu.be/WdiJ_4d7Z2I)
+## SCAN CITY
 
-▶ [YouTube で見る](https://youtu.be/WdiJ_4d7Z2I) (使用楽曲: 魔王魂「シャイニングスター」)
+曲ごとに 3D 線画の街をまるごと組み立て、その上をカメラが飛び、光の走査線が街をなぞっていくモードです。リアルタイムの音量に反応するだけではなく、再生前に曲全体を解析して作った**演出の台本 (Visual Score)** から、どこでカットを切り、どこで街を光らせ、どこで暗転させるかを前もって決めています。だから曲の展開と映像の展開がそろいます。
 
-**[⬇ Windows 版をダウンロード (最新リリース)](https://github.com/sui-sfc/Lucid/releases/latest/download/lucid-windows-x64.zip)** ・ [リリース一覧](https://github.com/sui-sfc/Lucid/releases)
+- **一曲で一本の飛行ルート**: 曲の頭から終わりまで、街を横断する 1 本のショットとして飛びます。最後の 1 割強で街を抜け、夜明けの郊外に出ます
+- **歌詞を街に刻む**: いま歌っている行を光の点の文字にして、見下ろすときは屋上と通りにまたがって投影し、横から見るときはビルの壁に刻みます
+- **ブレイクで停電**: 間奏や山場直前の静かな区間で街の明かりが一斉に落ち、次の区間の頭で遠くの端から 2 拍で一気に点きます
+- **小節頭でカット**: 俯瞰・急降下・ビルの谷間の高速飛行・ドリーズーム・魚眼・ローアングルなどのショットを、セクションの小節数とフレーズに合わせて切り替えます
+- **走査と描き方が曲で変わる**: 走査の形 (同心円 / 光の壁 / 昇る水平面) と描き方 (線画 / 透視 / 点群 / 等高線 / スペアナ) と配色をセクションごとに選びます。サビではアルバムアートを街に投影し、山場は拍に合わせて光を打ち直します
+- **街は曲から生まれる**: 同じ曲なら同じ街、シークしても同じ絵になります。テンポと曲調でカメラの速さも変わります
+
+| ビルの谷間を抜ける (急降下 → 高速飛行) | ドリーズームで街が迫る |
+|---|---|
+| ![street dive](docs/images/scan_street_dive.jpg) | ![dolly zoom](docs/images/scan_dolly.jpg) |
+| 山場はサーモ表示で街が燃える (魚眼) | 描き方「スペアナ」: ビルが 16 帯域の音の強さで満ちる |
+| ![fisheye thermal](docs/images/scan_fisheye_thermal.jpg) | ![spectrum](docs/images/scan_spectrum.jpg) |
+| 真上から: 走査が広がり、歌詞が街に投影される | 上昇しながら街を見渡す |
+| ![overhead lyric](docs/images/scan_overhead_lyric.jpg) | ![drone rise](docs/images/scan_drone_rise.jpg) |
+
+※ SCAN CITY の画像は、テスト用の合成曲 (128 BPM) と英語の歌詞で、最新の実レンダラ (wgpu / WGSL) をそのまま書き出したものです。
+
+Visual Stage で `V` キーを押すと SCAN CITY に切り替わります (`--mode scancity` で起動時から選ぶこともできます)。歌詞の刻印と飛行ルートは Settings でそれぞれオフにできます。
+
+## 曲を先読みする仕組み
+
+再生前に曲全体を解析し、テンポ・拍・キー・コード・曲構造 (イントロ / A メロ / サビ / C メロなど。推定の確からしさ付き) と歌詞のムードから Visual Score を作ります。サビの手前で光を溜めてサビの頭で弾けさせる、ブレイクで暗転させるといった演出は、この台本を先に読んでいるからできます。歌詞が無い曲でも、音だけから演出を組み立てます。LLM (任意) は演出の方針を決めるディレクター役で、映像そのものは Rust と WGSL のレンダラが描きます。
 
 - 設計と技術選定の解説: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 要件定義書 (今後の開発方針): [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)
 
-### 操作画面 (Home / Library / Visual Score / Settings) と Visual Stage
+## ほかの映像モード
 
-操作画面 (Home・Library・Settings・ミニプレイヤー) は使いやすさを優先し、映像だけを見る **Visual Stage** は UI を最小限にしています (要件定義書の不変条件 4)。Home では映像を背景に再生中の曲と最近再生した曲を表示します。Library は SQLite に保存され、複数フォルダ・解析状態 (未解析 / 解析中 / 解析済み / 歌詞なし / 解析失敗)・検索・並べ替え・絞り込み・リスト / グリッド / アルバム表示 (アルバムをクリックすると収録曲がトラック番号順に出ます)・再生キューに対応します。アルバムアートは埋め込み画像かフォルダの `cover.jpg` などから表示し、未解析の曲は裏で順に解析しておくので、再生を待たずに始められます (設定でオフにできます)。出力デバイスも Settings で選べます。UI の見た目は **Standard** (既定) と **Cyberpunk** から選べます。
+SCAN CITY のほかに、歌詞の言葉から選んだ形を 3D の線で描く **CYBER WIRE**、ネオンの透視グリッドとスカイラインの **CYBER GRID**、光の粒子の **AURORA** があります。`V` でモード、`T` でカラーテーマ、`G` でエフェクト強度を切り替えます。
 
-**Visual Score** 画面では、曲のエネルギー・曲構造 (イントロ / A メロ / サビ / C メロ など。推定の確からしさ付き)・コード・歌詞・感情・配色・演出をタイムラインで見られ、クリックでその位置へ移動できます。確からしさが低い区間は、役割に頼った大きな演出をせず音の特徴だけで演出します。
-
-Visual Stage は操作画面と同じナビゲーションとミニプレイヤーを使い、マウスを止めると消えます。右上のメニューから映像・歌詞・表示モードを切り替えられます。表示モードは **Standard** / **Immersive** (端にカーソルを寄せたときだけ UI を出す) / **Fullscreen** / **Desktop** (枠のない小さな常時最前面ウィンドウ。映像をドラッグで移動) の 4 つです。歌詞は下部と中央を選べます。
-
-Settings では、FPS の上限・垂直同期・ブルームの強さ・使う GPU・音声バッファ・解析キャッシュの上限、起動時のウィンドウと前回の曲の続き、歌詞フォルダと言語の優先、AI のプロバイダと LLM に送るデータ (歌詞は必須、曲の解析結果は選択可。曲名・ファイル・音声は送らない) を設定できます。ライブラリは「歌詞ファイルがある曲だけを取り込む」設定で曲数を絞れます。
-
-| Home (Standard) | Library リスト表示 (Standard) |
+| CYBER WIRE (歌詞「壊れた」の瞬間にハートが砕ける) | CYBER GRID |
 |---|---|
-| ![home](docs/images/home.jpg) | ![library list](docs/images/library_list.jpg) |
-| Library グリッド表示 (Cyberpunk テーマ) | Settings |
-| ![library grid cyberpunk](docs/images/library_grid_cyberpunk.jpg) | ![settings](docs/images/settings.jpg) |
-| Visual Score | Visual Stage (操作 UI と右上メニューを表示中) |
-| ![visual score](docs/images/score.jpg) | ![stage](docs/images/stage_dock.jpg) |
-| 曲解析連動カットイン歌詞 (左スライド帯 × 電脳コア) | ドロップ中央インパクト (ワイド帯 × 交差する刃) |
-| ![cutin left](docs/images/cutin_left.jpg) | ![cutin impact](docs/images/cutin_impact.jpg) |
+| ![wire break](docs/images/wire_break.jpg) | ![cyber grid](docs/images/cyber_grid.jpg) |
+| AURORA (サビ頭のドロップ) | LLM が描き下ろした自由図形 (「赤い傘をさして雨の中を歩く」→ 傘 + 雨) |
+| ![aurora drop](docs/images/drop.jpg) | ![llm umbrella](docs/images/llm_custom_umbrella.jpg) |
 
-### サイバーパンク表現 (CYBER WIRE / CYBER GRID / テーマ切替)
+手元やクラウドの LLM を設定すると、LLM が音楽解析結果と歌詞を読んで絵コンテを作り、用意されていないモチーフも 3D ワイヤーフレームとして描き下ろします (下の「AI / LLM で歌詞解析＆自由図形生成する」を参照)。
 
-2 段 HDR ピラミッドブルーム・3D ネオン透視グリッド・メガシティ FFT スカイライン・色収差/グリッチ・ホログラムワイヤー・先読みセクションタイムライン HUD を組み合わせたサイバーパンク空間で描画します。`V` でモード、`T` でカラーテーマ、`G` でエフェクト強度をいつでも切り替えられます。
+## プレイヤーとしての画面
 
-| CYBER WIRE × CYBERPUNK (電脳コア) | CYBER WIRE × NEON TOKYO × OVERDRIVE (刃) |
+ライブラリや設定は使いやすさを優先し、映像を見る **Visual Stage** は UI を極力消しています。Stage の UI はマウスを止めると消え、表示モードは Standard / Immersive (端にカーソルを寄せたときだけ UI を出す) / Fullscreen / Desktop (枠のない小さな常時最前面ウィンドウ) から選べます。
+
+| Home (映像を背景に、再生中の曲と最近の曲) | Visual Stage (操作 UI を表示中) |
 |---|---|
-| ![cyber wire](docs/images/cyber_wire.jpg) | ![cyber blade](docs/images/cyber_blade.jpg) |
-| CYBER GRID × CYBERPUNK (時計歯車) | CYBER WIRE × NETRUNNER (鏡プリズム×2) |
-| ![cyber grid](docs/images/cyber_grid.jpg) | ![cyber matrix](docs/images/cyber_matrix.jpg) |
+| ![home](docs/images/home.jpg) | ![stage](docs/images/stage.jpg) |
+| Library (Cyberpunk テーマ) | Visual Score (曲の構造・コード・歌詞・演出のタイムライン) |
+| ![library](docs/images/library_grid_cyberpunk.jpg) | ![visual score](docs/images/score.jpg) |
 
-### ワイヤーモード (歌詞のモチーフ・動きの対応例)
-
-歌詞の 1 行ごとに、言葉から選んだ形を 3D の線で描きます。線は歌に合わせて一筆書きのように伸び、感情や動きの語で変形します。
-
-| 「静かな街で 涙がこぼれる」→ 街並み・悲しみ | 「君と二人 手を繋いで走る」→ 2 つの形が並んで繋がる |
-|---|---|
-| ![city](docs/images/wire_city.jpg) | ![us](docs/images/wire_us.jpg) |
-| 「輝け 空に 響け この声」(サビ) → 光る球が膨らむ | 「Dance in the fire, we are free!」→ 2 つの炎が踊る |
-| ![sun](docs/images/wire_sun.jpg) | ![fire](docs/images/wire_fire.jpg) |
-| 「硝子の 心が 壊れた 夜」→「壊れた」の瞬間にハートが砕ける | 「花びらが舞う 春の風」→ 花が開いて揺れる |
-| ![break](docs/images/wire_break.jpg) | ![flower](docs/images/wire_flower.jpg) |
-
-### ローカル LLM の絵コンテ・自由図形生成 (任意)
-
-手元で LLM サーバー (Ollama など) が動いていれば、LLM が**音楽解析結果 (BPM・キー・コード進行・区間・エネルギー・転調) と歌詞**を読み、24 種の既製部品だけでなく**用意されていないモチーフも自由な 3D ワイヤーフレーム (`shape: "custom"`) として描き下ろします**。LLM が返したシンプルな 2D/3D 制御点に Catmull-Rom スプライン補間と 5 種の立体化モディファイア (`mirror_x` 左右対称・`lathe` 回転体・`radial` 6 回放射・`extrude` 3D 押し出し・`none`) を自動適用するため、7B クラスのローカルモデルでも翼・傘・砂時計・魔法陣・鳥居・鍵などの造形が破綻なく立体描画されます。
-
-| 自由図形 `extrude` + `smooth`: 「赤い傘をさして雨の中を歩く」→ 傘 + 雨 | 自由図形 `radial` + `smooth`: 「光る魔法陣が未来を照らす」→ 魔法陣 + きらめき |
-|---|---|
-| ![llm custom umbrella](docs/images/llm_custom_umbrella.jpg) | ![llm custom magic circle](docs/images/llm_custom_magic_circle.jpg) |
-| 「静かな街で 涙がこぼれる」→ 雫×3 (落ちる) + ビル×7 | 「君と二人 手を繋いで走る」→ ハート×2 (回り合う) + 地面の格子 |
-| ![llm city](docs/images/llm_city.jpg) | ![llm us](docs/images/llm_us.jpg) |
-| 「輝け 空に 響け この声」→ 光線 (脈打つ) + 輪 (回る) + きらめき (昇る) | 「花びらが舞う 春の風」→ 花×6 (漂う) + 木 (揺れる) + 波 |
-| ![llm sun](docs/images/llm_sun.jpg) | ![llm flower](docs/images/llm_flower.jpg) |
-
-※ これらの画像は、本物の LLM ではなくテスト用の手書き絵コンテ / 偽の LLM サーバー (`examples/mock_llm.rs`) の出力を実レンダラで描画したものです。開発環境から LLM のモデルをダウンロードできなかったため、実モデルが返す造形精度は未計測です。
-
-### オーロラモード (V キーで切替)
-
-| ヴァース (歌詞「雨」→ 雨の粒子) | サビ前の溜め (BuildUp) |
-|---|---|
-| ![verse](docs/images/verse.jpg) | ![buildup](docs/images/buildup.jpg) |
-| **サビ頭のドロップ (衝撃波)** | **2 回目のサビ (歌詞「花びら」→ 花びらの粒子)** |
-| ![drop](docs/images/drop.jpg) | ![chorus](docs/images/chorus.jpg) |
-
-※ 合成したデモ曲 (124 BPM / C メジャー) と自作の LRC を、ソフトウェアレンダラで描画したもの
+- **Library**: SQLite に保存。複数フォルダ・解析状態 (未解析 / 解析中 / 解析済み / 歌詞なし / 解析失敗)・検索・並べ替え・絞り込み・リスト / グリッド / アルバム表示・再生キュー。アルバムアートは埋め込み画像か `cover.jpg` などから表示し、未解析の曲は裏で順に解析しておきます。「歌詞ファイルがある曲だけを取り込む」設定もあります
+- **Visual Score**: 曲のエネルギー・曲構造・コード・歌詞・感情・配色・演出をタイムラインで見られ、クリックでその位置へ移動できます
+- **Settings**: FPS の上限・垂直同期・ブルーム・使う GPU・音声バッファ・出力デバイス・解析キャッシュ、歌詞フォルダと言語、AI のプロバイダと LLM に送るデータ (歌詞は必須、曲の解析結果は選択可。曲名・ファイル・音声は送らない)、UI のテーマ (Standard / Cyberpunk) と表示言語 (日本語 / English)
 
 ## ダウンロード
 
@@ -116,7 +97,7 @@ Settings では、FPS の上限・垂直同期・ブルームの強さ・使う 
 | F / F11 | 全画面 |
 | Esc | 全画面解除 / Visual Stage を抜ける |
 | Ctrl+O / Ctrl+Shift+O | 音声ファイルを開く / フォルダを追加 |
-| V | 表示モード切替 (`CYBER WIRE` / `CYBER GRID` / `AURORA`) |
+| V | 表示モード切替 (`CYBER WIRE` / `CYBER GRID` / `AURORA` / `SCAN CITY`) |
 | T | カラーテーマ切替 (`CYBERPUNK` / `NEON TOKYO` / `NETRUNNER` / `ORIGINAL`) |
 | G | ポストエフェクト強度切替 (`NORMAL` / `OVERDRIVE` / `MINIMAL`) |
 | L | 歌詞の表示切替 |
@@ -125,7 +106,7 @@ Settings では、FPS の上限・垂直同期・ブルームの強さ・使う 
 
 V / T / G / H / L / R / F は Visual Stage でだけ効きます (操作画面では文字入力と衝突しないように無効)。
 
-コマンドライン: `lucid.exe [音声ファイルまたはフォルダ] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-endpoint URL] [--llm-model 名前] [--llm-api-key KEY] [--mode wire|grid|aurora] [--theme cyberpunk|tokyo|matrix|original] [--fx normal|overdrive|minimal]`
+コマンドライン: `lucid.exe [音声ファイルまたはフォルダ] [--offline] [--reanalyze] [--start 秒] [--no-llm] [--llm-endpoint URL] [--llm-model 名前] [--llm-api-key KEY] [--mode wire|grid|aurora|scancity] [--theme cyberpunk|tokyo|matrix|original] [--fx normal|overdrive|minimal]`
 - `--offline`: 歌詞のネット検索をしない (設定した LLM / API は使う)
 - `--reanalyze`: 解析キャッシュを使わない
 - `--start 秒`: 指定した位置から再生する
@@ -217,7 +198,8 @@ docs/
 - [x] 2 段 HDR ピラミッドブルーム・色収差・グリッチのポストエフェクト、サイバーパンク空間モード、4 種のカラーテーマ
 - [x] v0.2: 操作画面の刷新 (egui の Home / Library / Settings・ミニプレイヤー)・SQLite ライブラリ (解析状態 5 種)・再生キュー・Standard / Cyberpunk テーマ・API キーの資格情報マネージャー保存・アルバムアート・裏での一括解析・出力デバイスの選択・リアルタイム Peak / Spectral Flux / Stereo Width
 - [x] Visual Score 画面 (閲覧・プレビュー)、サビ / C メロの推定と確からしさ、Stage の表示モード 4 種、描画と性能の設定、解析のキャンセル、GPU デバイスロストからの復帰
-- [ ] v0.3: Scene Layer (雨の都市・深海・星空) と Wire の合成、感情ベクトルと情景の解析
+- [x] v0.3: Scene Layer (雨の都市・深海・星空) と Wire の合成、感情ベクトルと情景の解析
+- [x] SCAN CITY: 曲から組み立てる線画の街・走査・小節頭のカット・歌詞の刻印・ブレイクの停電・一曲で一本の飛行ルート
 - [x] 表示言語の切り替え (自動 / 日本語 / English)
 - 外部プレイヤー連携は当面行いません
 - 詳細は [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) の 14 章
