@@ -431,13 +431,14 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
         if (c.lyric.z > 0.5) {
             // 刻み継ぎ: 語ごとに v.x の時刻に白く焼き付き、v.w の時刻に消える
             edge = c.lyric.w - v.x;
-            fade = clamp(edge / 0.12, 0.0, 1.0) * clamp((v.w - c.lyric.w) / 0.3, 0.0, 1.0);
+            // 現れるのも消えるのも 0.3 秒かけてなめらかに (刻み直しが重なって入れ替わる)
+            fade = smoothstep(0.0, 0.3, edge) * smoothstep(0.0, 0.3, v.w - c.lyric.w);
             edge = edge * 0.25;
         }
         if (edge < 0.0 || c.lyric.y < 0.01 || fade < 0.01) {
             return o;
         }
-        let fresh = exp(-edge * 12.0);
+        let fresh = select(exp(-edge * 12.0), 0.0, v.z > 1.5);
         let tw = 0.75 + 0.25 * sin(t * 6.0 + v.z * 40.0);
         // 字の色は走査光 (背後で光っている色) の反対の色相を白に寄せたもの (背景の光に溶けず読める)
         let sc = c.col_scan.rgb / max(max(c.col_scan.r, max(c.col_scan.g, c.col_scan.b)), 1e-3);

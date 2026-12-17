@@ -1075,7 +1075,9 @@ fn lyric_points(text_layer: &mut TextLayer, text: &str, wall: &crate::city::Lyri
             if wall.drape {
                 p[1] = geo.roof_at(p[0], p[2]) + 0.12;
             }
-            crate::city::CityPoint { p: [p[0], p[1], p[2], 5.0], v: [d[0] / tw.max(1.0), s, rnd, crate::city::LAYER_BUILDING] }
+            // v.x = 読む順の位置 (0..1。横書きは左から、縦書きは上から)。この順に字が現れる
+            let read = if wall.vertical { d[1] / th.max(1.0) } else { d[0] / tw.max(1.0) };
+            crate::city::CityPoint { p: [p[0], p[1], p[2], 5.0], v: [read.clamp(0.0, 1.0), s, rnd, crate::city::LAYER_BUILDING] }
         })
         .collect()
 }
@@ -1110,6 +1112,9 @@ fn vertical_form(ch: char, dots: &[[f32; 2]], dx: f32, px: f32) -> Vec<[f32; 2]>
     };
     dots.iter().map(|q| [q[0] + dx + ox, q[1] + oy]).collect()
 }
+
+/// 刻み継ぐ語が読む順に現れきるまでの秒
+const RELAY_SWEEP: f32 = 0.35;
 
 /// 平面 (面の上の点, 法線)
 type Plane = ([f32; 3], [f32; 3]);
@@ -1151,7 +1156,11 @@ fn relay_points(text_layer: &mut TextLayer, words: &[crate::visual::RelayWord], 
         for (mut q, k, b) in pts {
             q[1] += lift;
             if q[1] >= 0.05 {
-                out.push(crate::city::CityPoint { p: [q[0], q[1], q[2], b.p[3]], v: [w.t0, b.v[1] * k, b.v[2], w.t1] });
+                // 語の最初の刻みは読む順に流れるように現れる (横書きも縦書きも同じ出方)。刻み直しは重ねて入れ替える
+                let t0 = if w.sweep { w.t0 + b.v[0] * RELAY_SWEEP } else { w.t0 };
+                // 刻み直しは白く焼き付かせない (v.z に 2 を足して知らせる。光ると入れ替わりがちらつく)
+                let rnd = if w.sweep { b.v[2] } else { b.v[2] + 2.0 };
+                out.push(crate::city::CityPoint { p: [q[0], q[1], q[2], b.p[3]], v: [t0, b.v[1] * k, rnd, w.t1] });
             }
         }
         last = Some((w.text.clone(), plane, start..out.len()));

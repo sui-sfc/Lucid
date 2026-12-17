@@ -524,6 +524,8 @@ pub struct RelayWord {
     /// 刻むカメラと、その前の仮の面
     pub cam: ProjCam,
     pub panel: LyricWall,
+    /// 語の最初の刻み (字を読む順に流れるように出す)。刻み直しは前の刻みと重ねて入れ替える
+    pub sweep: bool,
 }
 
 /// 行を刻み継ぐ単位に分ける: (文字, 歌い出しの時刻)。単語の時刻 (拡張 LRC) があればそれを使い、
@@ -870,16 +872,16 @@ impl VisualState {
                         let t1w = (next + 0.25).min(ts + 2.0).min(end);
                         // 道路標示のように、同じ語を RELAY_STEP 秒おきに先の路面・壁へ刻み直す。
                         // 1 つの刻みは歌い出し (または前の刻み) の 0.6 秒前に前方に現れ、カメラが追いつく頃に正しく読め、
-                        // 次の刻みが現れて少ししたら消える (2 つが重なって見える時間を短く)。高速でも 1 語が 1.5 秒ほど読める
+                        // 次の刻みが現れるのと入れ替わりに 0.3 秒かけて消える。高速でも 1 語が 1.5 秒ほど読める
                         let mut al = (ts + 0.25).min(end);
                         let mut first = true;
                         loop {
                             let nx = al + RELAY_STEP;
                             let last = nx >= t1w;
                             let t0 = if first { (ts - 0.6).max(start) } else { al - 0.6 };
-                            let t1 = if last { t1w } else { (nx - 0.45).min(t1w) };
+                            let t1 = if last { t1w } else { (nx - 0.3).min(t1w) };
                             let cam = plan.camera_at(geo, al, size, motion);
-                            words.push(RelayWord { text: text.clone(), t0: (t0 - start) as f32, t1: (t1 - start) as f32, cam, panel: relay_panel(&cam, aspect, text) });
+                            words.push(RelayWord { text: text.clone(), t0: (t0 - start) as f32, t1: (t1 - start) as f32, cam, panel: relay_panel(&cam, aspect, text), sweep: first });
                             if last {
                                 break;
                             }
