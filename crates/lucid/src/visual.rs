@@ -253,6 +253,8 @@ pub struct SceneUniform {
     pub hist: [[f32; 4]; 8],
     /// 直近の強拍 6 つ: 経過秒 (無ければ 99), 強さ, 位置の種 x, y (0..1)
     pub drops: [[f32; 4]; 6],
+    /// 歌詞が映っている画面の範囲 (0..1 の x0, y0, x1, y1)。ポストプロセスはここをにじませない。描画の直前に入れる
+    pub calm: [f32; 4],
 }
 
 /// 設定の「自動 / 固定 / オフ」。
@@ -573,6 +575,10 @@ fn relay_chunks(ln: &lucid_core::lyrics::LyricLine, start: f64, end: f64) -> Vec
         .collect()
 }
 
+fn add3(a: [f32; 3], d: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] + d[0] * k, a[1] + d[1] * k, a[2] + d[2] * k]
+}
+
 /// 短い語を隣の語につなぐ。英字どうしは空白をはさみ、日本語などはそのままつなぐ
 fn join_word(a: &mut String, b: &str) {
     if a.chars().last().is_some_and(|c| c.is_ascii_alphanumeric()) && b.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
@@ -584,14 +590,30 @@ fn join_word(a: &mut String, b: &str) {
 /// 同じ語を刻み直す間隔 (秒)。測定 (谷間の高速ルート 7 語) で 1 語の読める時間が平均 1.6 秒・最短 0.7 秒
 const RELAY_STEP: f64 = 0.35;
 
-/// 刻み継ぐ語の仮の面。短い語は面を縦に広げ、文字が面の横幅を使い切れるようにする (奥で小さくならない)
+/// 刻み継ぐ語の仮の面。短い語は面を縦に広げ、文字が面の横幅を使い切れるようにする (奥で小さくならない)。
+/// 日本語などは縦書きにして画面の真ん中に縦長に置く (谷間の奥の縦長のビルの正面に、縦看板のように刻まれる)
 fn relay_panel(cam: &ProjCam, aspect: f32, text: &str) -> LyricWall {
     let mut w = cam.panel(aspect);
-    let n = text.chars().map(|c| if c.is_ascii() { 1.0 } else { 1.6 }).sum::<f32>().max(1.0);
-    let h = (w.width * 1.2 / n).clamp(w.height, w.width * 0.5);
     let c = w.center();
-    w.origin = std::array::from_fn(|a| c[a] - w.right[a] * w.width * 0.5 - w.up[a] * h * 0.5);
-    w.height = h;
+    let wide = text.chars().filter(|c| !c.is_whitespace() && !c.is_ascii()).count();
+    if wide * 2 >= text.chars().filter(|c| !c.is_whitespace()).count().max(1) {
+        // 縦書き: 地平線 (画面の真ん中) から上の、画面の高さの 4 割強に収める。1 字は画面の高さの 16% まで
+        let n = text.chars().filter(|c| !c.is_whitespace()).count().max(1) as f32;
+        let screen_h = w.width * 2.0 / aspect.max(0.1);
+        let ch = (screen_h * 0.42 / n / 1.08).min(screen_h * 0.16);
+        w.width = ch * 1.1;
+        w.height = ch * 1.08 * n;
+        w.vertical = true;
+        // 字の下端を地平線の少し上に (谷間の奥のビルの正面に当たり、地面に埋もれない)
+        let lift = w.height * 0.5 + screen_h * 0.02;
+        let c = add3(c, w.up, lift);
+        w.origin = std::array::from_fn(|a| c[a] - w.right[a] * w.width * 0.5 - w.up[a] * w.height * 0.5);
+        return w;
+    } else {
+        let n = text.chars().map(|c| if c.is_ascii() { 1.0 } else { 1.6 }).sum::<f32>().max(1.0);
+        w.height = (w.width * 1.2 / n).clamp(w.height, w.width * 0.5);
+    }
+    w.origin = std::array::from_fn(|a| c[a] - w.right[a] * w.width * 0.5 - w.up[a] * w.height * 0.5);
     w
 }
 
@@ -811,14 +833,14 @@ impl VisualState {
                         let t1w = (next + 0.25).min(ts + 2.0).min(end);
                         // 道路標示のように、同じ語を RELAY_STEP 秒おきに先の路面・壁へ刻み直す。
                         // 1 つの刻みは歌い出し (または前の刻み) の 0.6 秒前に前方に現れ、カメラが追いつく頃に正しく読め、
-                        // 次の刻みがそろう直前に消える。高速でも 1 語が 1.5 秒ほど読める
+                        // 次の刻みが現れて少ししたら消える (2 つが重なって見える時間を短く)。高速でも 1 語が 1.5 秒ほど読める
                         let mut al = (ts + 0.25).min(end);
                         let mut first = true;
                         loop {
                             let nx = al + RELAY_STEP;
                             let last = nx >= t1w;
                             let t0 = if first { (ts - 0.6).max(start) } else { al - 0.6 };
-                            let t1 = if last { t1w } else { (nx - 0.25).min(t1w) };
+                            let t1 = if last { t1w } else { (nx - 0.45).min(t1w) };
                             let cam = plan.camera_at(geo, al, size, motion);
                             words.push(RelayWord { text: text.clone(), t0: (t0 - start) as f32, t1: (t1 - start) as f32, cam, panel: relay_panel(&cam, aspect, text) });
                             if last {
@@ -1013,6 +1035,7 @@ impl VisualState {
             melody: self.scene.melody,
             hist: self.scene.hist,
             drops: self.scene.drops,
+            calm: [0.0; 4],
         };
     }
 

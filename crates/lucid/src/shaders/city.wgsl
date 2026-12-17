@@ -404,7 +404,28 @@ struct PointOut {
 
 @vertex
 fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @location(1) v: vec4<f32>) -> PointOut {
+    return point_body(vid, p, v, false);
+}
+
+// 歌詞の影: 字の点を大きくした暗い円で、字の後ろの線画を落とす (字が背景に埋もれない)
+@vertex
+fn vs_lyric_shadow(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @location(1) v: vec4<f32>) -> PointOut {
+    return point_body(vid, p, v, true);
+}
+
+@fragment
+fn fs_lyric_shadow(in: PointOut) -> @location(0) vec4<f32> {
+    let r = length(in.local);
+    let a = clamp(1.2 - r, 0.0, 1.0) * in.col.x;
+    if (a < 0.01) {
+        discard;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, a);
+}
+
+fn point_body(vid: u32, p: vec4<f32>, v: vec4<f32>, shadow: bool) -> PointOut {
     var o: PointOut;
+    var shade = 0.0;
     o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     let kind = p.w;
     var world = tiled(p.xyz);
@@ -423,19 +444,24 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
             // 刻み継ぎ: 語ごとに v.x の時刻に白く焼き付き、v.w の時刻に消える
             edge = c.lyric.w - v.x;
             fade = clamp(edge / 0.12, 0.0, 1.0) * clamp((v.w - c.lyric.w) / 0.3, 0.0, 1.0);
-            edge = edge * 0.25;
+            edge = edge * 0.5;
         }
         if (edge < 0.0 || c.lyric.y < 0.01 || fade < 0.01) {
             return o;
         }
         let fresh = exp(-edge * 12.0);
         let tw = 0.75 + 0.25 * sin(t * 6.0 + v.z * 40.0);
-        col = mix(c.col_scan.rgb * 2.0 * tw, vec3<f32>(1.0, 0.97, 0.9) * 2.6, fresh) * c.lyric.y * fade;
+        // 焼き付きの白は控えめに (強いとにじんで字がつぶれる)
+        col = mix(c.col_scan.rgb * 1.6 * tw + vec3<f32>(0.25), vec3<f32>(1.0, 0.97, 0.9) * 1.8, fresh) * c.lyric.y * fade;
+        shade = c.lyric.y * fade;
         // 点の大きさは点の間隔 (ワールド) を画面に映した大きさに合わせる (字がつぶれず、すき間も空かない)
         let cl0 = c.view_proj * vec4<f32>(world, 1.0);
         let cl1 = c.view_proj * vec4<f32>(world + vec3<f32>(0.0, v.y * 3.0 * s, 0.0), 1.0);
         if (cl0.w > 0.3 && cl1.w > 0.3) {
-            size = clamp(length(to_px(cl1) - to_px(cl0)) * 0.45, 0.7, 6.0);
+            size = clamp(length(to_px(cl1) - to_px(cl0)) * 0.45, 0.7, 3.75 * c.res.z);
+        }
+        if (shadow) {
+            size = size * 2.6 + 2.0;
         }
     } else if (kind > 1.5 && kind < 3.5) {
         // 人と車: 道路に沿って行き来する
@@ -496,6 +522,12 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
     // 停電中は粒も消す (歌詞は残す)
     let pm = select(power_mult(world), 1.0, kind > 4.5);
     o.col = mix(col, a.rgb * 1.5 * length(col), a.w * 0.5) * fog(world) * c.look.x * pm;
+    if (shadow) {
+        if (kind < 4.5) {
+            o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        }
+        o.col = vec3<f32>(shade * 0.85);
+    }
     return o;
 }
 

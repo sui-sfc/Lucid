@@ -485,17 +485,121 @@ impl CityGeometry {
         None
     }
 
-    /// 歌詞の点 `p` (カメラ `cam` の前の仮の面の上) を、`cam` から見て最初に当たる壁・路面へ刻んだ位置と、面までの距離の倍率
-    /// (仮の面と同じ見かけの大きさにするための点の間隔の倍率)
-    pub fn project_lyric_point(&self, cam: &ProjCam, p: [f32; 3]) -> Option<([f32; 3], f32)> {
+    /// 光線 `o + d t` が最初に当たる所を細かく求め直した距離と、その面の向き (屋上・路面は上、壁は x か z の向き)
+    fn hit_face(&self, o: [f32; 3], d: [f32; 3], max: f32) -> Option<(f32, [f32; 3])> {
+        let t1 = self.ray_hit(o, d, max)?;
+        let inside = |t: f32| {
+            let p = add(o, scale(d, t));
+            p[1] <= 0.0 || self.roof_at(p[0], p[2]) > p[1]
+        };
+        // 当たる直前の外側から二分して、面の位置を 1 cm ほどまで詰める
+        let (mut a, mut b) = ((t1 - 0.3 - t1 * 0.008).max(0.0), t1);
+        if inside(a) {
+            a = 0.0;
+        }
+        for _ in 0..14 {
+            let m = (a + b) * 0.5;
+            if inside(m) { b = m } else { a = m }
+        }
+        let h = add(o, scale(d, a));
+        if h[1] < 0.05 {
+            return Some((a, [0.0, 1.0, 0.0]));
+        }
+        let q = add(o, scale(d, b + 0.02));
+        // 屋上か: 少し下がっても同じ高さの屋根の中なら、上から当たっている
+        let roof = self.roof_at(q[0], q[2]);
+        if (h[1] - roof).abs() < 0.12 && d[1] < 0.0 {
+            return Some((a, [0.0, 1.0, 0.0]));
+        }
+        // 壁: x と z のどちらの向きに建物から抜けているか
+        let sx = if d[0] > 0.0 { -1.0 } else { 1.0 };
+        let sz = if d[2] > 0.0 { -1.0 } else { 1.0 };
+        let out_x = self.roof_at(q[0] + sx * 0.6, q[2]) <= h[1];
+        let out_z = self.roof_at(q[0], q[2] + sz * 0.6) <= h[1];
+        let n = match (out_x, out_z) {
+            (true, false) => [sx, 0.0, 0.0],
+            (false, true) => [0.0, 0.0, sz],
+            _ if d[0].abs() > d[2].abs() => [sx, 0.0, 0.0],
+            _ => [0.0, 0.0, sz],
+        };
+        Some((a, n))
+    }
+
+    /// 刻み継ぐ 1 語を置く 1 枚の平面 (面の上の点, 法線)。字が複数の壁や段差にまたがって割れないよう、
+    /// 語の真ん中の光が当たる壁・屋上・路面の平面に語全体を刻む (面からはみ出す所はその平面のまま宙に出る)。
+    /// その面が斜めすぎるか、ほかのビルに隠れるときは、壁の手前にカメラへ向けた平面を立てる
+    pub fn relay_plane(&self, cam: &ProjCam, panel: &LyricWall) -> ([f32; 3], [f32; 3]) {
+        let far = if panel.vertical { 90.0 } else { 40.0 };
+        let c = panel.center();
+        let dir_c = norm(sub(c, cam.eye));
+        let probes: Vec<[f32; 3]> = (0..7)
+            .flat_map(|i| (0..3).map(move |j| (0.12 + 0.76 * i as f32 / 6.0, 0.2 + 0.3 * j as f32)))
+            .map(|(u, v)| add(panel.origin, add(scale(panel.right, panel.width * u), scale(panel.up, panel.height * v))))
+            .collect();
+        let seen = |o: [f32; 3], n: [f32; 3]| -> f32 {
+            let mut ok = 0;
+            for &p in &probes {
+                let d = norm(sub(p, cam.eye));
+                let dn = dot(d, n);
+                if dn.abs() < 1e-3 {
+                    continue;
+                }
+                let t = dot(sub(o, cam.eye), n) / dn;
+                if !(0.8..160.0).contains(&t) {
+                    continue;
+                }
+                if self.ray_hit(cam.eye, d, t - 0.35).is_none() {
+                    ok += 1;
+                }
+            }
+            ok as f32 / probes.len() as f32
+        };
+        let hit = self.hit_face(cam.eye, dir_c, 160.0);
+        let dist = hit.map_or(far, |h| h.0).clamp(6.0, far);
+        if let Some((t, n)) = hit {
+            let facing = -dot(dir_c, n);
+            if facing > 0.35 {
+                let o = add(add(cam.eye, scale(dir_c, t)), scale(n, 0.12));
+                if seen(o, n) >= 0.85 {
+                    return (o, n);
+                }
+            }
+        }
+        // 壁の手前にカメラへ向けた平面を立てる。手前のビルに隠れるなら、隠れない所まで手前に寄せる
+        let mut best = (-1.0f32, ([0.0f32; 3], [0.0f32; 3]));
+        for k in [1.0f32, 0.75, 0.55, 0.4, 0.28] {
+            let d = ((dist - 0.6) * k).max(5.0);
+            let plane = (add(cam.eye, scale(dir_c, d)), scale(dir_c, -1.0));
+            let v = seen(plane.0, plane.1);
+            if v >= 0.9 {
+                return plane;
+            }
+            if v > best.0 + 0.05 {
+                best = (v, plane);
+            }
+        }
+        best.1
+    }
+
+    /// 歌詞の点 `p` (カメラ `cam` の前の仮の面の上) を、平面 (o, n) へ `cam` から映した位置と、点の間隔の倍率
+    pub fn project_on_plane(cam: &ProjCam, plane: ([f32; 3], [f32; 3]), p: [f32; 3]) -> Option<([f32; 3], f32)> {
+        let (o, n) = plane;
         let d = sub(p, cam.eye);
         let l = len(d).max(1e-3);
         let dir = scale(d, 1.0 / l);
-        let src = cam.eye;
-        let t = self.ray_hit(src, dir, 160.0)?;
-        // 面の少し手前 (面に埋もれない)。路面は少し浮かせる
-        let mut q = add(src, scale(dir, (t - 0.15).max(0.0)));
-        q[1] = q[1].max(0.05);
+        let dn = dot(dir, n);
+        if dn.abs() < 0.05 {
+            return None;
+        }
+        let t = dot(sub(o, cam.eye), n) / dn;
+        if !(0.5..200.0).contains(&t) {
+            return None;
+        }
+        let q = add(cam.eye, scale(dir, t));
+        // 地面より下に出る点は捨てる (地面に寄せると字が 1 か所に固まって光の塊になる)
+        if q[1] < 0.05 {
+            return None;
+        }
         Some((q, t / l))
     }
 
@@ -1132,6 +1236,16 @@ fn pick_shot(kind: SectionKind, h: f32, prev: [Option<ShotKind>; 2]) -> ShotKind
     table[0].0
 }
 
+/// 2 点の距離
+pub fn dist3(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    len(sub(*a, *b))
+}
+
+/// 点 p と、点 o を通る法線 n の平面との距離
+pub fn plane_gap(o: [f32; 3], n: [f32; 3], p: [f32; 3]) -> f32 {
+    dot(sub(p, o), n).abs()
+}
+
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -1224,6 +1338,8 @@ pub struct LyricWall {
     /// カメラの位置から街へ投影する (ビルの谷間用)。板はカメラの前の仮の面で、
     /// 文字の点はカメラからその面を通る光が最初に当たる壁・路面に映る。投影の元はカメラに付いてくる
     pub project: bool,
+    /// 縦書き (上から下へ字を積む)。谷間の奥の縦長のビルの正面に、縦看板のように刻む
+    pub vertical: bool,
 }
 
 impl LyricWall {
@@ -2484,7 +2600,7 @@ impl ProjCam {
         let width = 0.5 * 2.0 * dd * (fov * 0.5).tan() * aspect;
         let height = width * 0.28;
         let origin = sub(c, add(scale(right, width * 0.5), scale(upv, height * 0.5)));
-        LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: false, project: true }
+        LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: false, project: true, vertical: false }
     }
 }
 
@@ -2650,7 +2766,7 @@ impl CityPlan {
                 let y = top + 0.8;
                 if cam[1] > y + 8.0 {
                     let origin = [hit[0] - side[0] * width * 0.5 - upd[0] * height * 0.5, y, hit[2] - side[2] * width * 0.5 - upd[2] * height * 0.5];
-                    cands.push(LyricWall { origin, right: side, up: upd, width, height, drape: false, on_wall: false, project: false });
+                    cands.push(LyricWall { origin, right: side, up: upd, width, height, drape: false, on_wall: false, project: false, vertical: false });
                 }
             }
             // 行く手の空に、こちらを向いた光の看板 (通りを低く飛ぶときなど、こちらを向いた壁が無いとき用)。
@@ -2670,7 +2786,7 @@ impl CityPlan {
                         }
                     }
                     let origin = [c[0] - right[0] * width * 0.5, top + 1.0, c[2] - right[2] * width * 0.5];
-                    cands.push(LyricWall { origin, right, up: [0.0, 1.0, 0.0], width, height, drape: false, on_wall: false, project: false });
+                    cands.push(LyricWall { origin, right, up: [0.0, 1.0, 0.0], width, height, drape: false, on_wall: false, project: false, vertical: false });
                 }
             }
             // 行く手の空中に、カメラの方を向いた光の幕 (飛んでいる先は空いているので隠れにくい)。
@@ -2705,7 +2821,7 @@ impl CityPlan {
                     let height = width * 0.28;
                     let origin = sub(c, add(scale(right, width * 0.5), scale(upv, height * 0.5)));
                     if c[1] - height * 0.5 > geo.roof_at(c[0], c[2]) * self.suburb_scale(c[0], c[2]) + 0.5 {
-                        cands.push(LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: false, project: false });
+                        cands.push(LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: false, project: false, vertical: false });
                     }
                 }
             }
@@ -2750,7 +2866,7 @@ impl CityPlan {
                     let origin = add([l[0] + ox, y0, l[1] + oz], add(scale(right, fw * 0.06), scale(nn, 0.06)));
                     let width = fw * 0.88;
                     // 幅の広い面は、空中の看板と同じに扱う (いままでどおり)
-                    cands.push(LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: width < 20.0, project: false });
+                    cands.push(LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: width < 20.0, project: false, vertical: false });
                 }
             }
         }

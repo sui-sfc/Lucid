@@ -16,6 +16,8 @@ pub struct CityPass {
     face_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     point_pipeline: wgpu::RenderPipeline,
+    /// 歌詞の後ろを暗く落とす
+    shadow_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bgl: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
@@ -29,6 +31,8 @@ pub struct CityPass {
     sky_pipeline: wgpu::RenderPipeline,
     /// 壁の歌詞の点 (識別子, バッファ, 点の数)
     lyric: Option<(u64, wgpu::Buffer, u32)>,
+    /// 歌詞の語ごとの箱 (色収差をかけない範囲を出すため)
+    lyric_boxes: Vec<LyricBox>,
 }
 
 impl CityPass {
@@ -160,13 +164,15 @@ impl CityPass {
         };
         let face_pipeline = mk("city_face", "vs_face", "fs_face", &[Some(face_layout)], darken, true);
         let line_pipeline = mk("city_line", "vs_line", "fs_line", &[Some(seg_layout)], additive, false);
-        let point_pipeline = mk("city_point", "vs_point", "fs_point", &[Some(point_layout)], additive, false);
+        let point_pipeline = mk("city_point", "vs_point", "fs_point", &[Some(point_layout.clone())], additive, false);
+        let shadow_pipeline = mk("city_lyric_shadow", "vs_lyric_shadow", "fs_lyric_shadow", &[Some(point_layout.clone())], darken, false);
         let sky_pipeline = mk("city_sky", "vs_sky", "fs_sky", &[], additive, false);
         let depth_view = depth_texture(device, w, h);
         Self {
             face_pipeline,
             line_pipeline,
             point_pipeline,
+            shadow_pipeline,
             uniform_buf,
             bgl,
             bind_group,
@@ -178,7 +184,41 @@ impl CityPass {
             geo: None,
             sky_pipeline,
             lyric: None,
+            lyric_boxes: Vec::new(),
         }
+    }
+
+    /// いま見えている歌詞が映る画面の範囲 (0..1 の x0, y0, x1, y1。無ければ全部 0)。
+    /// ポストプロセスはこの範囲に色収差とグリッチ帯をかけない (字がにじまない)
+    pub fn lyric_rect(&self, u: &CityUniform) -> [f32; 4] {
+        if u.lyric[1] < 0.01 {
+            return [0.0; 4];
+        }
+        let relay = u.lyric[2] > 0.5;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for b in &self.lyric_boxes {
+            if relay && !(b.t0 - 0.05..=b.t1).contains(&u.lyric[3]) {
+                continue;
+            }
+            for k in 0..8 {
+                let p = [
+                    if k & 1 == 0 { b.lo[0] } else { b.hi[0] },
+                    if k & 2 == 0 { b.lo[1] } else { b.hi[1] },
+                    if k & 4 == 0 { b.lo[2] } else { b.hi[2] },
+                ];
+                if let Some(q) = crate::city::project(&u.view_proj, p, 1.0, 1.0) {
+                    x0 = x0.min(q[0]);
+                    y0 = y0.min(q[1]);
+                    x1 = x1.max(q[0]);
+                    y1 = y1.max(q[1]);
+                }
+            }
+        }
+        if x0 > x1 {
+            return [0.0; 4];
+        }
+        let m = 0.02;
+        [(x0 - m).max(0.0), (y0 - m).max(0.0), (x1 + m).min(1.0), (y1 + m).min(1.0)]
     }
 
     /// 壁の歌詞の識別子 (同じなら点を作り直さなくてよい)
@@ -188,6 +228,7 @@ impl CityPass {
 
     /// 壁の歌詞の点を載せる (None で消す)。
     pub fn set_lyric(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lyric: Option<(u64, &[CityPoint])>) {
+        self.lyric_boxes = lyric.map(|(_, p)| lyric_boxes(p)).unwrap_or_default();
         self.lyric = lyric.filter(|(_, p)| !p.is_empty()).map(|(key, pts)| {
             let bytes: &[u8] = bytemuck::cast_slice(pts);
             let b = device.create_buffer(&wgpu::BufferDescriptor {
@@ -312,9 +353,38 @@ impl CityPass {
         {
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.set_bind_group(1, &self.tile_bg, &[offset(tiles.len())]);
+            // 先に字の後ろを暗く落としてから、字を光らせる
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.draw(0..6, 0..*n);
+            pass.set_pipeline(&self.point_pipeline);
             pass.draw(0..6, 0..*n);
         }
     }
+}
+
+/// 歌詞の 1 語 (刻み継ぎでは現れる時刻と消える時刻が同じ点の並び) を囲む箱
+struct LyricBox {
+    t0: f32,
+    t1: f32,
+    lo: [f32; 3],
+    hi: [f32; 3],
+}
+
+fn lyric_boxes(pts: &[CityPoint]) -> Vec<LyricBox> {
+    let mut out: Vec<LyricBox> = Vec::new();
+    for p in pts {
+        let q = [p.p[0], p.p[1], p.p[2]];
+        let n = out.len();
+        let join = out.last().is_some_and(|b| b.t0 == p.v[0] && b.t1 == p.v[3]) || n >= 256;
+        if join {
+            let b = &mut out[n - 1];
+            b.lo = std::array::from_fn(|a| b.lo[a].min(q[a]));
+            b.hi = std::array::from_fn(|a| b.hi[a].max(q[a]));
+        } else {
+            out.push(LyricBox { t0: p.v[0], t1: p.v[3], lo: q, hi: q });
+        }
+    }
+    out
 }
 
 fn make_bg(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, buf: &wgpu::Buffer, art: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {

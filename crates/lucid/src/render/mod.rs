@@ -506,7 +506,6 @@ impl CoreRenderer {
 
     fn encode_frame(&mut self, enc: &mut wgpu::CommandEncoder, target_view: &wgpu::TextureView, vs: &VisualState, wire: &[Seg], ui: &[UiRect], frame_text: &TextFrame) {
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&vs.globals));
-        self.queue.write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&vs.scene));
         let scene_on = vs.scene_active();
         if vs.particles.len() > self.inst_cap {
             self.inst_cap = vs.particles.len().next_power_of_two();
@@ -592,6 +591,10 @@ impl CoreRenderer {
             }
             self.city.encode(&self.device, &self.queue, enc, &self.targets.scene_view, geo, &cf.uniform);
         }
+        // 情景の uniform は歌詞の点を載せたあとに書く (歌詞が映る範囲をポストプロセスに渡す)
+        let mut su = vs.scene;
+        su.calm = vs.city.as_ref().map_or([0.0; 4], |cf| self.city.lyric_rect(&cf.uniform));
+        self.queue.write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&su));
 
         // 1c. リング・粒子・ワイヤー・前景
         {
@@ -1032,10 +1035,25 @@ fn pipeline(
 
 /// 歌詞の行を、壁の面に並ぶ光の点にする (左から現れるよう、横の位置 0..1 を持たせる)。
 fn lyric_points(text_layer: &mut TextLayer, text: &str, wall: &crate::city::LyricWall, geo: &crate::city::CityGeometry) -> Vec<crate::city::CityPoint> {
-    let (dots, tw, th) = text_layer.rasterize_dots(text, 64.0, 3);
-    if dots.is_empty() {
-        return Vec::new();
-    }
+    // 日本語などの画数の多い字は細かい格子で (粗いと字がつぶれる)
+    let step = if !text.is_ascii() { 2 } else { 3 };
+    let (dots, tw, th) = if wall.vertical {
+        // 縦書き: 1 字ずつ点にして、上から下へ積む
+        let px = 64.0f32;
+        let adv = px * 1.08;
+        let mut all = Vec::new();
+        let mut n = 0usize;
+        for ch in text.chars().filter(|c| !c.is_whitespace()) {
+            let (d, cw, _) = text_layer.rasterize_dots(&ch.to_string(), px, step);
+            let dx = (px - cw).max(0.0) * 0.5;
+            // 字の上端が 0 付近から始まるよう、行の上の余白 (px * 0.25 ほど) を詰める
+            all.extend(d.iter().map(|q| [q[0] + dx, q[1] - px * 0.12 + adv * n as f32]));
+            n += 1;
+        }
+        (all, px, adv * n.max(1) as f32)
+    } else {
+        text_layer.rasterize_dots(text, 64.0, step)
+    };
     // 壁に収まる大きさ (横幅いっぱいか高さいっぱいの小さいほう)
     let s = (wall.width / tw.max(1.0)).min(wall.height / th.max(1.0));
     let (ox, oy) = ((wall.width - tw * s) * 0.5, (wall.height - th * s) * 0.5);
@@ -1062,17 +1080,36 @@ fn lyric_points(text_layer: &mut TextLayer, text: &str, wall: &crate::city::Lyri
         .collect()
 }
 
-/// 刻み継ぐ歌詞: 語ごとに、そのカメラの前の仮の面に並べた字の点を、カメラから見て最初に当たる壁・路面へ刻む。
-/// 点は v = [現れる時刻, 点の間隔, 乱数, 消える時刻] (時刻は行の頭からの秒)。どこにも当たらない点は捨てる
+/// 平面 (面の上の点, 法線)
+type Plane = ([f32; 3], [f32; 3]);
+
+/// 刻み継ぐ歌詞: 語ごとに、そのカメラの前の仮の面に並べた字の点を、カメラから見て語の真ん中が当たる壁・屋上・路面の
+/// 平面 (斜めすぎるか隠れるときは壁の手前のカメラに向けた平面) へ刻む。
+/// 点は v = [現れる時刻, 点の間隔, 乱数, 消える時刻] (時刻は行の頭からの秒)
 fn relay_points(text_layer: &mut TextLayer, words: &[crate::visual::RelayWord], geo: &crate::city::CityGeometry) -> Vec<crate::city::CityPoint> {
-    let mut out = Vec::new();
+    let mut out: Vec<crate::city::CityPoint> = Vec::new();
+    // 直前に刻んだ語 (同じ字・同じ遠くの平面なら刻み直さず、前の刻みを長く残す)
+    let mut last: Option<(String, Plane, std::ops::Range<usize>)> = None;
     for w in words {
-        let flat = lyric_points(text_layer, &w.text, &w.panel, geo);
-        for b in flat {
-            if let Some((q, k)) = geo.project_lyric_point(&w.cam, [b.p[0], b.p[1], b.p[2]]) {
+        let plane = geo.relay_plane(&w.cam, &w.panel);
+        if let Some((text, (o, n), range)) = &last {
+            let far = crate::city::dist3(o, &w.cam.eye) > 25.0;
+            let same = *text == w.text && n.iter().zip(plane.1.iter()).all(|(a, b)| (a - b).abs() < 1e-3) && crate::city::plane_gap(*o, *n, plane.0) < 0.5;
+            if far && same {
+                for p in &mut out[range.clone()] {
+                    p.v[3] = w.t1;
+                }
+                continue;
+            }
+        }
+        let start = out.len();
+        // 1 語は 1 枚の平面に刻む (壁や段差にまたがって字が割れない)
+        for b in lyric_points(text_layer, &w.text, &w.panel, geo) {
+            if let Some((q, k)) = crate::city::CityGeometry::project_on_plane(&w.cam, plane, [b.p[0], b.p[1], b.p[2]]) {
                 out.push(crate::city::CityPoint { p: [q[0], q[1], q[2], b.p[3]], v: [w.t0, b.v[1] * k, b.v[2], w.t1] });
             }
         }
+        last = Some((w.text.clone(), plane, start..out.len()));
     }
     out
 }
@@ -2150,7 +2187,10 @@ mod scene_preview_tests {
             meta: TrackMeta { title: Some("Night Survey".into()), artist: None, album: None, track: None, disc: None },
         };
         let features = analysis::analyze(&audio, |_| {});
-        let lrc_text = "[00:02.00]RUN UNTIL DAWN\n[00:09.00]OVER THE CITY OF LIGHT\n[00:16.00]I CAN HEAR YOUR VOICE\n[00:23.00]INTO THE NEON SEA\n[00:30.00]HIGHER AND HIGHER\n[00:37.00]LIGHT UP THIS NIGHT\n[00:44.00]";
+        let lrc_default = "[00:02.00]RUN UNTIL DAWN\n[00:09.00]OVER THE CITY OF LIGHT\n[00:16.00]I CAN HEAR YOUR VOICE\n[00:23.00]INTO THE NEON SEA\n[00:30.00]HIGHER AND HIGHER\n[00:37.00]LIGHT UP THIS NIGHT\n[00:44.00]";
+        // LUCID_PREVIEW_LRC に LRC のファイルを渡すと、その歌詞で描く (日本語の歌詞の見え方の確認など)
+        let lrc_file = std::env::var("LUCID_PREVIEW_LRC").ok().and_then(|p| std::fs::read_to_string(p).ok());
+        let lrc_text = lrc_file.as_deref().unwrap_or(lrc_default);
         let lyr = lyrics::analyze(LyricsSource::Synced { lines: lrc::parse(lrc_text).unwrap(), origin: "demo.lrc".into() }, audio.duration());
         let score = director::direct(&audio.meta, features, Some(lyr));
         eprintln!("sections: {:?}", score.music.sections.iter().map(|s| (s.start, s.kind)).collect::<Vec<_>>());
