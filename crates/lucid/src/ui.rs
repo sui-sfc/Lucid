@@ -176,6 +176,8 @@ pub enum UiAction {
     WindowMenu([f32; 2]),
     /// ウィンドウの枠: "custom" (Lucid の枠) | "system" (OS 標準)
     SetWindowFrame(String),
+    /// 全画面にするディスプレイ (空 = ウィンドウがあるディスプレイ)
+    SetMonitor(String),
     ToggleOffline,
     Reanalyze,
 }

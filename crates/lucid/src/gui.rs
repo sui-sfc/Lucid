@@ -67,6 +67,8 @@ pub struct GuiInput<'a> {
     /// 出力デバイスの一覧 (ID, 表示名) と選んでいるもの (None は既定)
     pub output_devices: &'a [(String, String)],
     pub output_device: Option<&'a str>,
+    /// 接続されているディスプレイの名前
+    pub monitors: &'a [String],
     /// Visual Score 画面に出す曲 (再生中の曲、または開いた曲)
     pub score_view: Option<ScoreView<'a>>,
     pub scan_error: Option<&'a str>,
@@ -971,14 +973,6 @@ impl Gui {
                 }
             }
         });
-        setting_row(ui, pal, tr("文字の大きさ"), |ui| {
-            for (k, l) in [("small", tr("小")), ("medium", tr("中")), ("large", tr("大"))] {
-                if ui.selectable_label(input.general.ui_size == k, l).clicked() {
-                    out.push(UiAction::SetUiSize(k.into()));
-                }
-            }
-        });
-        toggle_row(ui, pal, tr("文字の大きさをウィンドウの大きさに合わせる (4K などで小さくなりすぎない)"), input.general.ui_follow_window, UiAction::ToggleUiFollowWindow, out);
         setting_row(ui, pal, tr("UI テーマ"), |ui| {
             for t in [UiTheme::Standard, UiTheme::Cyberpunk] {
                 if ui.selectable_label(input.ui_theme == t, t.label()).clicked() {
@@ -993,12 +987,29 @@ impl Gui {
                 }
             }
         });
+        toggle_row(ui, pal, tr("起動時に前回の曲を続きから開く (一時停止で)"), input.general.resume_last, UiAction::ToggleResumeLast, out);
+
+        section(ui, pal, tr("ディスプレイ"));
         setting_row(ui, pal, tr("起動時のウィンドウ"), |ui| {
             for (k, l) in [("remember", tr("前回の大きさ")), ("maximized", tr("最大化")), ("fullscreen", tr("全画面"))] {
                 if ui.selectable_label(input.general.window_mode == k, l).clicked() {
                     out.push(UiAction::SetWindowMode(k.into()));
                 }
             }
+        });
+        setting_row(ui, pal, tr("全画面にするディスプレイ"), |ui| {
+            let auto = tr("自動 (ウィンドウがあるディスプレイ)");
+            let cur = if input.general.monitor.is_empty() { auto } else { input.general.monitor.as_str() };
+            egui::ComboBox::from_id_salt("monitor").width(320.0).selected_text(cur).show_ui(ui, |ui| {
+                if ui.selectable_label(input.general.monitor.is_empty(), auto).clicked() {
+                    out.push(UiAction::SetMonitor(String::new()));
+                }
+                for m in input.monitors {
+                    if ui.selectable_label(input.general.monitor == *m, m).clicked() {
+                        out.push(UiAction::SetMonitor(m.clone()));
+                    }
+                }
+            });
         });
         setting_row(ui, pal, tr("ウィンドウの枠"), |ui| {
             for (k, l) in [("custom", tr("Lucid のデザイン")), ("system", tr("Windows 標準"))] {
@@ -1007,7 +1018,30 @@ impl Gui {
                 }
             }
         });
-        toggle_row(ui, pal, tr("起動時に前回の曲を続きから開く (一時停止で)"), input.general.resume_last, UiAction::ToggleResumeLast, out);
+        setting_row(ui, pal, tr("ステージの表示モード"), |ui| {
+            for (k, l) in STAGE_DISPLAYS {
+                if ui.selectable_label(input.stage.display == k, tr(l)).on_hover_text(stage_display_help(k)).clicked() {
+                    out.push(UiAction::SetStageDisplay(k.into()));
+                }
+            }
+        });
+        setting_row(ui, pal, tr("文字の大きさ"), |ui| {
+            for (k, l) in [("small", tr("小")), ("medium", tr("中")), ("large", tr("大"))] {
+                if ui.selectable_label(input.general.ui_size == k, l).clicked() {
+                    out.push(UiAction::SetUiSize(k.into()));
+                }
+            }
+        });
+        toggle_row(ui, pal, tr("文字の大きさをウィンドウの大きさに合わせる (4K などで小さくなりすぎない)"), input.general.ui_follow_window, UiAction::ToggleUiFollowWindow, out);
+        setting_row(ui, pal, tr("FPS の上限"), |ui| {
+            for (n, l) in [(0, tr("なし")), (30, "30"), (60, "60"), (120, "120"), (144, "144")] {
+                if ui.selectable_label(input.perf.fps_limit == n, l).clicked() {
+                    out.push(UiAction::SetFpsLimit(n));
+                }
+            }
+        });
+        toggle_row(ui, pal, tr("垂直同期 (画面のリフレッシュレートに合わせる。オフだとより多く描くがティアリングが出ることがある)"), input.perf.vsync, UiAction::ToggleVsync, out);
+        toggle_row(ui, pal, tr("FPS を表示 (F3)"), input.perf.show_fps, UiAction::ToggleShowFps, out);
 
         section(ui, pal, tr("再生"));
         setting_row(ui, pal, tr("音量"), |ui| {
@@ -1141,13 +1175,6 @@ impl Gui {
                 }
             }
         });
-        setting_row(ui, pal, tr("ステージの表示"), |ui| {
-            for (k, l) in STAGE_DISPLAYS {
-                if ui.selectable_label(input.stage.display == k, l).on_hover_text(stage_display_help(k)).clicked() {
-                    out.push(UiAction::SetStageDisplay(k.into()));
-                }
-            }
-        });
 
         section(ui, pal, tr("描画と性能"));
         setting_row(ui, pal, tr("情景の解像度"), |ui| {
@@ -1159,15 +1186,6 @@ impl Gui {
                 out.push(UiAction::SetSceneParam(SceneParam::ResolutionScale, x));
             }
         });
-        setting_row(ui, pal, tr("FPS の上限"), |ui| {
-            for (n, l) in [(0, tr("なし")), (30, "30"), (60, "60"), (120, "120"), (144, "144")] {
-                if ui.selectable_label(input.perf.fps_limit == n, l).clicked() {
-                    out.push(UiAction::SetFpsLimit(n));
-                }
-            }
-        });
-        toggle_row(ui, pal, tr("垂直同期 (画面のリフレッシュレートに合わせる。オフだとより多く描くがティアリングが出ることがある)"), input.perf.vsync, UiAction::ToggleVsync, out);
-        toggle_row(ui, pal, tr("FPS を表示 (F3)"), input.perf.show_fps, UiAction::ToggleShowFps, out);
         setting_row(ui, pal, tr("ブルーム (発光)"), |ui| {
             let mut b = input.perf.bloom;
             if ui.add(egui::Slider::new(&mut b, 0.0..=2.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0))).changed() {
@@ -1721,10 +1739,10 @@ fn stage_quick_panel(ui: &mut egui::Ui, input: &GuiInput, pal: &Pal, alpha: f32,
                                 }
                             }
                         });
-                        let cur = STAGE_DISPLAYS.iter().find(|(k, _)| *k == input.stage.display).map_or("Standard", |d| d.1);
+                        let cur = STAGE_DISPLAYS.iter().find(|(k, _)| *k == input.stage.display).map_or(tr("標準"), |d| tr(d.1));
                         ui.menu_button(trf!("表示: {}", cur), |ui| {
                             for (k, l) in STAGE_DISPLAYS {
-                                if ui.selectable_label(input.stage.display == k, l).on_hover_text(stage_display_help(k)).clicked() {
+                                if ui.selectable_label(input.stage.display == k, tr(l)).on_hover_text(stage_display_help(k)).clicked() {
                                     out.push(UiAction::SetStageDisplay(k.into()));
                                 }
                             }
