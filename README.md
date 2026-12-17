@@ -4,7 +4,13 @@
 
 ![SCAN CITY: サビで走査の光が満ちた街の上を飛び、歌詞「遠くまで」を縦書きで刻む](docs/images/scan_hero.jpg)
 
-**[⬇ Windows 版をダウンロード (最新リリース)](https://github.com/sui-sfc/Lucid/releases/latest/download/lucid-windows-x64.zip)** ・ [リリース一覧](https://github.com/sui-sfc/Lucid/releases) ・ ▶ [デモ動画 (YouTube)](https://youtu.be/WdiJ_4d7Z2I)
+**[⬇ Windows 版をダウンロード (最新リリース)](https://github.com/sui-sfc/Lucid/releases/latest/download/lucid-windows-x64.zip)** ・ [リリース一覧](https://github.com/sui-sfc/Lucid/releases) ・ ▶ [デモ動画 (YouTube)](https://youtu.be/DRD5BuF_3Vg)
+
+### デモ動画 (SCAN CITY・4K)
+
+[![Lucid SCAN CITY デモ動画 (YouTube)](https://img.youtube.com/vi/DRD5BuF_3Vg/maxresdefault.jpg)](https://youtu.be/DRD5BuF_3Vg)
+
+▶ [YouTube で見る](https://youtu.be/DRD5BuF_3Vg)
 
 ## SCAN CITY
 
