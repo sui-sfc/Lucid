@@ -35,3 +35,7 @@ naga = { version = "30", features = ["wgsl-in"] }
 [target.'cfg(windows)'.dependencies]
 keyring-core = "1.1"
 windows-native-keyring-store = { version = "1.1", default-features = false }
+
+# exe にアイコンとバージョン情報を埋め込む (Windows でビルドするときだけ)
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
