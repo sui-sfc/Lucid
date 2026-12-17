@@ -529,7 +529,16 @@ pub struct RelayWord {
 fn relay_chunks(ln: &lucid_core::lyrics::LyricLine, start: f64, end: f64) -> Vec<(String, f64)> {
     let words: Vec<(String, f64)> = ln.words.iter().filter(|w| !w.text.trim().is_empty()).map(|w| (w.text.trim().to_string(), w.t)).collect();
     if words.len() > 1 {
-        return words;
+        let mut out: Vec<(String, f64)> = Vec::new();
+        for (w, t) in words {
+            match out.last_mut() {
+                Some(l) if l.0.chars().count() < 3 || w.chars().count() < 3 => {
+                    join_word(&mut l.0, &w);
+                }
+                _ => out.push((w, t)),
+            }
+        }
+        return out;
     }
     let mut parts: Vec<String> = ln.text.split_whitespace().map(str::to_string).collect();
     if parts.len() == 1 {
@@ -540,6 +549,17 @@ fn relay_chunks(ln: &lucid_core::lyrics::LyricLine, start: f64, end: f64) -> Vec
             parts = cs.chunks(per).map(|c| c.iter().collect()).collect();
         }
     }
+    // 2 文字以下の語 ("UP" など) は隣の語とまとめる (短い語だけが奥で小さく見えないように)
+    let mut merged: Vec<String> = Vec::new();
+    for p in parts {
+        match merged.last_mut() {
+            Some(l) if l.chars().count() < 3 || p.chars().count() < 3 => {
+                join_word(l, &p);
+            }
+            _ => merged.push(p),
+        }
+    }
+    let parts = merged;
     let total: usize = parts.iter().map(|p| p.chars().count().max(1)).sum::<usize>().max(1);
     let span = (end - start) * 0.9;
     let mut acc = 0usize;
@@ -551,6 +571,28 @@ fn relay_chunks(ln: &lucid_core::lyrics::LyricLine, start: f64, end: f64) -> Vec
             (p, t)
         })
         .collect()
+}
+
+/// 短い語を隣の語につなぐ。英字どうしは空白をはさみ、日本語などはそのままつなぐ
+fn join_word(a: &mut String, b: &str) {
+    if a.chars().last().is_some_and(|c| c.is_ascii_alphanumeric()) && b.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        a.push(' ');
+    }
+    a.push_str(b);
+}
+
+/// 同じ語を刻み直す間隔 (秒)。測定 (谷間の高速ルート 7 語) で 1 語の読める時間が平均 1.6 秒・最短 0.7 秒
+const RELAY_STEP: f64 = 0.35;
+
+/// 刻み継ぐ語の仮の面。短い語は面を縦に広げ、文字が面の横幅を使い切れるようにする (奥で小さくならない)
+fn relay_panel(cam: &ProjCam, aspect: f32, text: &str) -> LyricWall {
+    let mut w = cam.panel(aspect);
+    let n = text.chars().map(|c| if c.is_ascii() { 1.0 } else { 1.6 }).sum::<f32>().max(1.0);
+    let h = (w.width * 1.2 / n).clamp(w.height, w.width * 0.5);
+    let c = w.center();
+    w.origin = std::array::from_fn(|a| c[a] - w.right[a] * w.width * 0.5 - w.up[a] * h * 0.5);
+    w.height = h;
+    w
 }
 
 impl VisualState {
@@ -762,17 +804,31 @@ impl VisualState {
                 let relay = if wall.project {
                     let chunks = relay_chunks(ln, start, end);
                     let aspect = size.0.max(1.0) / size.1.max(1.0);
-                    (0..chunks.len())
-                        .map(|k| {
-                            let (text, ts) = (chunks[k].0.clone(), chunks[k].1);
-                            let next = chunks.get(k + 1).map_or(end, |c| c.1);
-                            // 歌い出しの 0.6 秒前に前方の路面・壁に現れ (道路標示のように遠くからも読める)、
-                            // 0.25 秒後にカメラから正しくそろって読め、次の語の 0.25 秒後 (最長 2 秒) に消える
-                            let cam = plan.camera_at(geo, (ts + 0.25).min(end), size, motion);
-                            let t1 = (next + 0.25).min(ts + 2.0).min(end);
-                            RelayWord { text, t0: (ts - 0.6 - start).max(0.0) as f32, t1: (t1 - start) as f32, cam, panel: cam.panel(aspect) }
-                        })
-                        .collect()
+                    let mut words = Vec::new();
+                    for k in 0..chunks.len() {
+                        let (text, ts) = (&chunks[k].0, chunks[k].1);
+                        let next = chunks.get(k + 1).map_or(end, |c| c.1);
+                        let t1w = (next + 0.25).min(ts + 2.0).min(end);
+                        // 道路標示のように、同じ語を RELAY_STEP 秒おきに先の路面・壁へ刻み直す。
+                        // 1 つの刻みは歌い出し (または前の刻み) の 0.6 秒前に前方に現れ、カメラが追いつく頃に正しく読め、
+                        // 次の刻みがそろう直前に消える。高速でも 1 語が 1.5 秒ほど読める
+                        let mut al = (ts + 0.25).min(end);
+                        let mut first = true;
+                        loop {
+                            let nx = al + RELAY_STEP;
+                            let last = nx >= t1w;
+                            let t0 = if first { (ts - 0.6).max(start) } else { al - 0.6 };
+                            let t1 = if last { t1w } else { (nx - 0.25).min(t1w) };
+                            let cam = plan.camera_at(geo, al, size, motion);
+                            words.push(RelayWord { text: text.clone(), t0: (t0 - start) as f32, t1: (t1 - start) as f32, cam, panel: relay_panel(&cam, aspect, text) });
+                            if last {
+                                break;
+                            }
+                            al = nx;
+                            first = false;
+                        }
+                    }
+                    words
                 } else {
                     Vec::new()
                 };
