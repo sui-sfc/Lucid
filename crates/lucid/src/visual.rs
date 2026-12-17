@@ -503,12 +503,8 @@ pub struct CityLyric {
     pub key: u64,
     pub text: String,
     pub wall: LyricWall,
-    /// この壁に刻み始めた時刻 (左から現れる起点)
+    /// この壁に刻んだ時刻 (置き場所が遅れて見つかったときは、ここから浮かび上がる)
     pub shown_at: f64,
-    /// 隠れ始めた時刻 (しばらく見えなければ別の場所へ刻み直す)
-    pub lost_at: Option<f64>,
-    /// 最後に見えるかを調べた時刻
-    pub checked_at: f64,
 }
 
 impl VisualState {
@@ -695,7 +691,8 @@ impl VisualState {
     }
 
     /// 今の歌詞の行を、行の間ずっとカメラから見える壁か地面に刻む。
-    /// カットが変わったとき、または途中で隠れてしばらく見えないときは、見える所へ刻み直す
+    /// 置き場所は行の頭で 1 度だけ決め、行の途中では動かさない (カメラが通り過ぎても刻み直さない)。
+    /// 刻み直すのはカットが変わったときだけ
     fn update_city_lyric(&mut self, score: &VisualScore, t: f64, size: (f32, f32), geo: &CityGeometry, f: &mut CityFrame) {
         let line = score.lyrics.as_ref().filter(|_| self.scan_lyrics).and_then(|l| {
             let i = l.lines.partition_point(|x| x.start <= t).checked_sub(1)?;
@@ -710,37 +707,20 @@ impl VisualState {
         let Some(plan) = self.city_plan.as_ref() else { return };
         let motion = self.scene_settings.camera_movement;
         let key = (i as u64) << 32 ^ f.shot_start.to_bits().rotate_left(7);
-        let same = self.city_lyric.as_ref().is_some_and(|c| c.key >> 1 == key >> 1);
+        let same = self.city_lyric.as_ref().is_some_and(|c| c.key == key);
         let retry = self.city_lyric_miss.is_none_or(|(k, tm)| k != key || t - tm > 0.5 || t < tm);
         if !same && retry {
-            self.city_lyric = plan.lyric_place(geo, t, end, size, motion).map(|wall| CityLyric { key, text: text.clone(), wall, shown_at: t, lost_at: None, checked_at: t });
+            self.city_lyric = plan.lyric_place(geo, t, end, size, motion).map(|wall| CityLyric { key, text: text.clone(), wall, shown_at: t });
             self.city_lyric_miss = if self.city_lyric.is_none() { Some((key, t)) } else { None };
-        } else if let Some(c) = self.city_lyric.as_mut()
-            && t - c.checked_at > 0.2
-        {
-            // 見えているかを 0.2 秒ごとに調べる。0.4 秒見えず、行がまだ 1.2 秒以上残っていれば刻み直す
-            c.checked_at = t;
-            if plan.lyric_visible(geo, &c.wall, t, size, motion) {
-                c.lost_at = None;
-            } else {
-                let lost = *c.lost_at.get_or_insert(t);
-                if t - lost > 0.4 && end - t > 1.2 {
-                    let flip = c.key ^ 1;
-                    match plan.lyric_place(geo, t, end, size, motion) {
-                        Some(wall) => *c = CityLyric { key: flip, text: text.clone(), wall, shown_at: t, lost_at: None, checked_at: t },
-                        None => c.lost_at = Some(t),
-                    }
-                }
-            }
         }
-        let Some(c) = self.city_lyric.as_ref().filter(|c| c.key >> 1 == key >> 1) else {
+        let Some(c) = self.city_lyric.as_ref().filter(|c| c.key == key) else {
             self.city_lyric = None;
             return;
         };
-        // 左から現れ (行の頭の 4 割か 1.2 秒)、行の終わりに消える
-        let t0 = c.shown_at.max(start);
-        let reveal = ((t - t0) / ((end - start) * 0.4).clamp(0.2, 1.2)).clamp(0.0, 1.0) as f32;
-        let alpha = (((t - t0) / 0.15).min((end - t) / 0.35)).clamp(0.0, 1.0) as f32;
+        // 歌詞の時刻どおりに左から現れ (行の頭の 4 割か 1.2 秒)、行の終わりに消える。
+        // 置き場所が遅れて見つかったときも、現れ方は行の頭から数える (歌より遅れて文字が出てこない)
+        let reveal = ((t - start) / ((end - start) * 0.4).clamp(0.2, 1.2)).clamp(0.0, 1.0) as f32;
+        let alpha = (((t - c.shown_at.max(start)) / 0.15).min((end - t) / 0.35)).clamp(0.0, 1.0) as f32;
         f.uniform.lyric = [reveal, alpha, 0.0, 0.0];
     }
 
