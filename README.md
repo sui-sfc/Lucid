@@ -211,3 +211,15 @@ docs/
 作者 (sui-sfc) の著作権表示とライセンス文を残せば、商用・非商用を問わず自由に使用・改変・再配布できます。
 
 使用しているライブラリ・フォント・サービス・素材は [CREDITS.md](CREDITS.md)、依存クレートのライセンス全文は [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) にあります。
+
+### 動画・配信での利用 / Using Lucid in videos and streams
+
+Lucid で作った映像は、YouTube などの動画や配信で自由に使えます (収益化も可)。そのときは概要欄などに、このソフトへのリンクを載せていただけると嬉しいです (お願いであって義務ではありません)。
+
+```
+Visuals: Lucid https://github.com/sui-sfc/Lucid
+```
+
+映像に使う曲の権利 (配信・収益化の可否など) は、曲の権利者の規約を各自で確認してください。
+
+You are free to use visuals made with Lucid in YouTube videos, streams and other content, including monetized ones. If you do, we'd appreciate a link to this project in the description (a request, not a requirement), for example the line above. Please check the music's own license yourself before publishing.
