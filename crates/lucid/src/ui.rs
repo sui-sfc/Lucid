@@ -164,6 +164,11 @@ pub enum UiAction {
     SetLyricsPosition(String),
     /// 曲の読み込み・解析をやめる
     CancelLoad,
+    /// その曲の「動画を書き出す」ダイアログを開く (読み込んでいなければ一時停止で開く)
+    OpenExport(PathBuf),
+    /// 動画の書き出しを始める (保存先を選んでから)
+    StartExport(PathBuf, crate::config::ExportConfig),
+    CancelExport,
     /// 枠のないウィンドウをドラッグで動かす
     DragWindow,
     /// 独自のタイトルバーのボタン

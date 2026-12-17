@@ -18,10 +18,13 @@ Lucid は sui-sfc が開発しています。ここでは開発・動作に使�
 | 画像 (アルバムアート) | [image](https://github.com/image-rs/image) | MIT OR Apache-2.0 |
 | HTTP (歌詞取得・LLM) | [ureq](https://github.com/algesten/ureq) | MIT OR Apache-2.0 |
 | ファイル選択ダイアログ | [rfd](https://github.com/PolyMeilex/rfd) | MIT |
+| 動画の書き出し (Windows) | [windows](https://github.com/microsoft/windows-rs) (Media Foundation の呼び出し) | MIT OR Apache-2.0 |
 | 資格情報の保存 (Windows) | [keyring-core](https://github.com/open-source-cooperative/keyring-core) / windows-native-keyring-store | MIT OR Apache-2.0 |
 | その他 | serde / serde_json / anyhow / bytemuck / pollster / encoding_rs / dirs / sys-locale ほか | 各ライセンス (全文は THIRD_PARTY_LICENSES.md) |
 
 Symphonia は MPL-2.0 です。Lucid は Symphonia を改変せずに使っており、そのソースコードは上記リンクから入手できます。
+
+動画の書き出しは Windows 標準の Media Foundation と、GPU ドライバーが入れるハードウェアエンコーダー (H.264 / HEVC / AAC) を使います。エンコーダー (ffmpeg など) は Lucid に同梱していません。
 
 ## フォント
 

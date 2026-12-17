@@ -35,6 +35,8 @@ naga = { version = "30", features = ["wgsl-in"] }
 [target.'cfg(windows)'.dependencies]
 keyring-core = "1.1"
 windows-native-keyring-store = { version = "1.1", default-features = false }
+# 動画の書き出し (Media Foundation: H.264 / HEVC + AAC の MP4。GPU のハードウェアエンコーダーを使う)。cpal と同じ版
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }
 
 # exe にアイコンとバージョン情報を埋め込む (Windows でビルドするときだけ)
 [target.'cfg(windows)'.build-dependencies]

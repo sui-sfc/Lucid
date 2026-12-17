@@ -1977,6 +1977,7 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "wgpu",
+ "windows",
  "windows-native-keyring-store",
  "winit",
 ]

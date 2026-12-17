@@ -13,6 +13,7 @@ mod city;
 mod audio_source;
 mod batch;
 mod config;
+mod export;
 mod gui;
 mod library;
 mod library_db;
@@ -60,6 +61,10 @@ enum AppEvent {
 
 struct Song {
     source: Box<dyn AudioSource>,
+    /// 曲全体の PCM (動画の書き出しに使う)
+    samples: Arc<Vec<f32>>,
+    channels: usize,
+    sample_rate: u32,
     score: VisualScore,
     spectrum: RealtimeSpectrum,
     path: PathBuf,
@@ -164,6 +169,10 @@ struct App {
     /// GPU を作り直すときに使う
     display: Option<winit::event_loop::OwnedDisplayHandle>,
     gpu_retry_at: Option<Instant>,
+    /// 動いている動画の書き出し
+    export_job: Option<export::Job>,
+    /// 読み込み終わったら書き出しダイアログを開く曲
+    pending_export: Option<PathBuf>,
 }
 
 /// Desktop モード (小型の常時最前面ウィンドウ) から戻すための、元のウィンドウの状態。
@@ -550,7 +559,11 @@ impl App {
             self.city_art = None;
             self.city_art_sent = false;
         }
+        let open_export = self.pending_export.take_if(|p| *p == l.path).is_some();
         self.song = Some(Song {
+            samples: l.samples,
+            channels: l.channels,
+            sample_rate: l.sample_rate,
             spectrum: RealtimeSpectrum::new(l.sample_rate as f32),
             source,
             score: l.score,
@@ -562,6 +575,104 @@ impl App {
         if let Some(w) = &self.window {
             w.set_title(&self.title());
         }
+        if open_export {
+            self.open_export_dialog();
+        }
+    }
+
+    // ───────────── 動画の書き出し ─────────────
+
+    fn song_title(&self, s: &Song) -> String {
+        let t = self.tracks.iter().find(|t| t.path == s.path).map(|t| t.title.clone()).filter(|t| !t.is_empty());
+        t.or_else(|| s.score.meta.title.clone()).unwrap_or_else(|| file_stem(&s.path).to_string())
+    }
+
+    /// 読み込んである曲の書き出しダイアログを開く。
+    fn open_export_dialog(&mut self) {
+        let Some(s) = &self.song else { return };
+        let (path, title) = (s.path.clone(), self.song_title(s));
+        if let Some(g) = self.gui.as_mut() {
+            g.open_export(path, title, self.cfg.export.clone());
+        }
+    }
+
+    fn request_export(&mut self, path: PathBuf) {
+        if self.export_job.is_some() {
+            self.ui.notify(tr("ほかの曲を書き出し中です"));
+            return;
+        }
+        if self.song.as_ref().is_some_and(|s| s.path == path) {
+            self.open_export_dialog();
+        } else {
+            // 曲を (一時停止で) 読み込んでから開く
+            self.pending_export = Some(path.clone());
+            self.start_paused = true;
+            self.open(path, false);
+        }
+    }
+
+    fn start_export(&mut self, path: PathBuf, settings: config::ExportConfig) {
+        self.cfg.export = settings.clone();
+        config::save_export(&self.cfg.export);
+        let (Some(s), Some(r)) = (self.song.as_ref().filter(|s| s.path == path), self.renderer.as_ref()) else {
+            self.ui.notify(tr("曲が読み込まれていないので書き出せません"));
+            return;
+        };
+        let title = self.song_title(s);
+        let safe: String = title.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+        let dir = settings.dir.clone().filter(|d| d.is_dir()).or_else(dirs::video_dir).or_else(|| path.parent().map(Path::to_path_buf));
+        let mut dlg = rfd::FileDialog::new().set_title(tr("動画の保存先")).add_filter("MP4", &["mp4"]).set_file_name(format!("{safe}.mp4"));
+        if let Some(d) = dir {
+            dlg = dlg.set_directory(d);
+        }
+        let Some(mut out) = dlg.save_file() else { return };
+        if out.extension().is_none() {
+            out.set_extension("mp4");
+        }
+        self.cfg.export.dir = out.parent().map(Path::to_path_buf);
+        config::save_export(&self.cfg.export);
+        let look = export::Look {
+            mode: self.mode,
+            theme: self.theme,
+            fx: self.fx_level,
+            scene_settings: self.visual.scene_settings,
+            wire_user: self.visual.wire_user,
+            bloom: self.visual.bloom_scale,
+            scene_scale: self.cfg.visual.scene_scale(),
+            motion_scale: self.motion.scale(),
+            scan_lyrics: self.cfg.visual.scan_lyrics,
+            scan_route: self.cfg.visual.scan_route,
+            scan_hud: self.cfg.visual.scan_hud,
+            show_next_lyric: self.cfg.visual.show_next_lyric,
+            lyrics_center: self.cfg.stage.lyrics_position == "center",
+            lyric_kinetic: self.lyric_kinetic,
+        };
+        let req = export::Request {
+            samples: s.samples.clone(),
+            channels: s.channels,
+            sample_rate: s.sample_rate,
+            score: s.score.clone(),
+            title,
+            art: self.city_art.clone(),
+            look,
+            settings: self.cfg.export.clone(),
+            out,
+        };
+        let (device, queue) = r.gpu();
+        self.export_job = Some(export::start(device, queue, req));
+    }
+
+    /// 書き出しが終わったら知らせる。
+    fn poll_export(&mut self) {
+        let Some(job) = &self.export_job else { return };
+        let msg = match job.poll() {
+            export::JobState::Running => return,
+            export::JobState::Done => trf!("動画を書き出しました: {}", job.out.display()),
+            export::JobState::Cancelled => tr("動画の書き出しを中止しました").into(),
+            export::JobState::Failed(e) => trf!("動画を書き出せませんでした: {}", e),
+        };
+        self.ui.notify(msg);
+        self.export_job = None;
     }
 
     /// キャッシュが消えた曲の解析状態を「未解析」に戻し、裏の解析に回す。
@@ -581,6 +692,9 @@ impl App {
     /// 終了時に、ウィンドウの大きさと再生中の曲を覚えておく。
     /// 設定と再生位置を保存して終わる。
     fn quit(&mut self, el: &ActiveEventLoop) {
+        if let Some(j) = &self.export_job {
+            j.cancel();
+        }
         if self.volume_dirty {
             self.flush_audio_prefs();
         }
@@ -1148,6 +1262,13 @@ impl App {
                 self.cfg.stage.lyrics_position = k;
                 config::save_stage(&self.cfg.stage);
             }
+            UiAction::OpenExport(p) => self.request_export(p),
+            UiAction::StartExport(p, settings) => self.start_export(p, settings),
+            UiAction::CancelExport => {
+                if let Some(j) = &self.export_job {
+                    j.cancel();
+                }
+            }
             UiAction::CancelLoad => {
                 self.cancel_load();
                 self.ui.notify(tr("読み込みをやめました"));
@@ -1399,6 +1520,7 @@ impl App {
 
     fn frame(&mut self) {
         self.recover_gpu();
+        self.poll_export();
         let now = Instant::now();
         let raw_dt = (now - self.last_frame).as_secs_f32();
         let dt = raw_dt.min(0.1);
@@ -1618,6 +1740,7 @@ impl App {
                     default_view: self.default_view,
                     toast: self.ui.toast(),
                     fps: self.cfg.performance.show_fps.then(|| (1000.0 / self.frame_ms.max(0.01), self.frame_ms)),
+                    export: self.export_job.as_ref().map(|j| gui::ExportStatus { title: &j.title, progress: j.progress(), eta: j.eta() }),
                     chrome: WindowChrome {
                         custom: !window.is_decorated(),
                         maximized: window.is_maximized(),
@@ -2167,6 +2290,8 @@ fn main() -> anyhow::Result<()> {
         play_context: Vec::new(),
         pending_path: None,
         song: None,
+        export_job: None,
+        pending_export: None,
         status: None,
         loading: false,
         last_input: Instant::now(),
