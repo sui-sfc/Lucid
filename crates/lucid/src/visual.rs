@@ -12,7 +12,7 @@ use lucid_core::semantics::{self, ForegroundStyle, RingStyle, SceneEnv, SceneId}
 use lucid_core::spectrum::BANDS;
 use std::sync::Arc;
 
-use crate::city::{CityFrame, CityGeometry, CityPalette, CityPlan, CityProfile, LyricWall};
+use crate::city::{CityFrame, CityGeometry, CityPalette, CityPlan, CityProfile, LyricWall, ProjCam};
 
 /// 描画モード (V キーで切替)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -507,6 +507,9 @@ pub struct CityLyric {
     pub shown_at: f64,
     /// 刻んだときのカメラの位置 (ここからの動きに合わせて、歌詞を少し動かす)
     pub eye0: [f32; 3],
+    /// 投影するとき: 刻んだときのカメラと今のカメラ (投影はカメラと一緒に動き、一緒に向きを変える)
+    pub cam0: ProjCam,
+    pub cam: ProjCam,
 }
 
 impl VisualState {
@@ -712,8 +715,9 @@ impl VisualState {
         let same = self.city_lyric.as_ref().is_some_and(|c| c.key == key);
         let retry = self.city_lyric_miss.is_none_or(|(k, tm)| k != key || t - tm > 0.5 || t < tm);
         if !same && retry {
-            let eye0 = plan.eye_at(geo, t, size, motion);
-            self.city_lyric = plan.lyric_place(geo, t, end, size, motion).map(|wall| CityLyric { key, text: text.clone(), wall, shown_at: t, eye0 });
+            let cam0 = plan.camera_at(geo, t, size, motion);
+            let eye0 = cam0.eye;
+            self.city_lyric = plan.lyric_place(geo, t, end, size, motion).map(|wall| CityLyric { key, text: text.clone(), wall, shown_at: t, eye0, cam0, cam: cam0 });
             self.city_lyric_miss = if self.city_lyric.is_none() { Some((key, t)) } else { None };
         }
         let Some(c) = self.city_lyric.as_ref().filter(|c| c.key == key) else {
@@ -727,8 +731,16 @@ impl VisualState {
         f.uniform.lyric = [reveal, alpha, 0.0, 0.0];
         let (dm, s) = CityPlan::lyric_motion(&c.wall, c.eye0, plan.eye_at(geo, t, size, motion), t - c.shown_at);
         let pv = c.wall.center();
-        f.uniform.lyric_move = [dm[0], dm[1], dm[2], s];
-        f.uniform.lyric_pivot = [pv[0], pv[1], pv[2], 0.0];
+        if c.wall.project {
+            // 投影: 点は描く側で毎フレーム面へ映し直す (ここでは動かさない)
+            let cam = plan.camera_at(geo, t, size, motion);
+            if let Some(cm) = self.city_lyric.as_mut() {
+                cm.cam = cam;
+            }
+        } else {
+            f.uniform.lyric_move = [dm[0], dm[1], dm[2], s];
+            f.uniform.lyric_pivot = [pv[0], pv[1], pv[2], 0.0];
+        }
     }
 
     #[cfg(test)]

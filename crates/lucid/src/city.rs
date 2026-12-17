@@ -468,6 +468,37 @@ fn build_roofs(boxes: &[[f32; 5]]) -> Vec<f32> {
 
 impl CityGeometry {
     /// (x, z) の真下の屋上 (建物が無ければ地面 0)
+    /// `o` から向き `d` (長さ 1) へ進んで、最初に建物か地面に当たるまでの距離 (`max` までに当たらなければ None)
+    pub fn ray_hit(&self, o: [f32; 3], d: [f32; 3], max: f32) -> Option<f32> {
+        let mut t = 0.3f32;
+        while t < max {
+            let p = add(o, scale(d, t));
+            if p[1] <= 0.0 {
+                return Some(if d[1] < -1e-4 { (-o[1] / d[1]).clamp(0.0, t) } else { t });
+            }
+            if self.roof_at(p[0], p[2]) > p[1] {
+                return Some(t);
+            }
+            // 近くは細かく、遠くは粗く (屋上の地図は 0.5 単位)
+            t += 0.25 + t * 0.008;
+        }
+        None
+    }
+
+    /// 投影する歌詞の点 `p` (刻んだときのカメラ `cam0` の前の仮の面の上) を、今のカメラ `now` から投げて最初に当たる面へ移した位置と、面までの距離の倍率
+    pub fn project_lyric_point(&self, cam0: &ProjCam, now: &ProjCam, p: [f32; 3]) -> Option<([f32; 3], f32)> {
+        let d = cam0.carry(now, p);
+        let dir = scale(d, 1.0 / len(d).max(1e-3));
+        // 仮の面 (目から 10) と同じ見かけの大きさにするための、点の間隔の倍率
+        let l = 10.0 / now.fov_scale(cam0);
+        let src = now.eye;
+        let t = self.ray_hit(src, dir, 160.0)?;
+        // 面の少し手前 (面に埋もれない)。路面は少し浮かせる
+        let mut q = add(src, scale(dir, (t - 0.15).max(0.0)));
+        q[1] = q[1].max(0.05);
+        Some((q, t / l))
+    }
+
     pub fn roof_at(&self, x: f32, z: f32) -> f32 {
         if self.roofs.is_empty() {
             return 0.0;
@@ -1190,6 +1221,9 @@ pub struct LyricWall {
     pub drape: bool,
     /// ビルの壁に刻むものか (空中の幕・看板でなく)。壁の文字は動かさず、大きさも変えない
     pub on_wall: bool,
+    /// カメラの位置から街へ投影する (ビルの谷間用)。板はカメラの前の仮の面で、
+    /// 文字の点はカメラからその面を通る光が最初に当たる壁・路面に映る。投影の元はカメラに付いてくる
+    pub project: bool,
 }
 
 impl LyricWall {
@@ -2000,8 +2034,6 @@ impl CityPlan {
 
 /// 経路の点の間隔 (ワールド単位)
 const FDS: f32 = 0.25;
-/// 飛行ルートで歌詞の行がある間の、山場の最低の高さ (屋上の少し上。歌詞を刻む壁と空が見える)
-const LYRIC_ALT: f32 = 18.0;
 /// 飛行ルートの終わりに、上昇しながら停電していく秒数
 const FINALE_SECS: f64 = 6.0;
 /// 時刻の表の間隔 (秒)
@@ -2018,8 +2050,6 @@ struct Flight {
     dist: Vec<f32>,
     /// 時刻 (FDT ごと) → [望む高さ, 見上げる角度 (+ で上), 画角, 横揺れの幅]
     pose: Vec<[f32; 4]>,
-    /// 時刻 (FDT ごと) → 歌詞の行があるので周りの屋上より上へ出る量 (0..1。山場だけ)
-    lyric_lift: Vec<f32>,
     /// 最後に進む向き (夜明けの方角)
     end_dir: [f32; 2],
 }
@@ -2093,7 +2123,6 @@ impl Flight {
         let mut pitch = vec![0.0f32; n_t];
         let mut fov = vec![0.0f32; n_t];
         let mut sway = vec![0.0f32; n_t];
-        let mut lift = vec![0.0f32; n_t];
         for i in 0..n_t {
             let t = i as f64 * FDT;
             let si = sections.partition_point(|s| s.0 <= t).saturating_sub(1);
@@ -2105,12 +2134,6 @@ impl Flight {
                 p[1] = 24.0;
                 p[2] = -0.38;
                 p[4] = 0.2;
-            }
-            // 歌詞の行の間は、山場でも通りの谷間へ潜らず周りの屋上より上を飛ぶ
-            // (谷間の底からは空も正面を向いた壁も見えず、歌詞を刻める所が無い)。行の無い小節だけ通りを駆け抜ける
-            if kind.is_peak() && lyric_spans.iter().any(|l| l.0 - 0.6 < t && t < l.1 + 0.3) {
-                lift[i] = 1.0;
-                p[2] = p[2].min(-0.2);
             }
             // 最後の 6 秒: ゆっくりになりながら街の上へ昇り、停電していく街を見下ろす
             if t >= finale {
@@ -2270,7 +2293,7 @@ impl Flight {
         box_blur(&mut xs, rad);
         box_blur(&mut zs, rad);
         let path: Vec<[f32; 2]> = xs.into_iter().zip(zs).collect::<Vec<_>>().into_iter().map(|(x, z)| [x, z]).collect();
-        let mut fl = Self { path, floor: Vec::new(), dist, pose: Vec::new(), lyric_lift: lift, end_dir };
+        let mut fl = Self { path, floor: Vec::new(), dist, pose: Vec::new(), end_dir };
         fl.pose = (0..n_t).map(|i| [alt[i], pitch[i], fov[i], sway[i]]).collect();
         fl
     }
@@ -2307,33 +2330,8 @@ impl Flight {
         // 時刻ごとの高さ = 望む高さと建物を越える高さの大きいほう。速く飛ぶと距離での傾きが時間では急になり、
         // ビルを越えるたびに跳ね上がって落ちるので、時間で丸める。
         // 先に幅 2r で最大値を取ってから半径 r の平均を 2 回かけるので、丸めたあとも建物より下へは行かない
-        // 歌詞の行の間: 経路の左右 (±7) と少し先 (25 まで) のいちばん高い屋上より 4 上。
-        // 谷間から屋上の上へは 1 秒ほどかけて上がる (これも先に最大値を取ってから平均するので、行の頭には上がりきっている)
-        let rl = (0.8 / FDT).round() as usize;
-        let mut over: Vec<f32> = (0..self.pose.len())
-            .map(|i| {
-                if self.lyric_lift.get(i).is_none_or(|&l| l <= 0.0) {
-                    return 0.0;
-                }
-                let s = self.dist[i];
-                let tg = self.tangent(s);
-                let side = [-tg[1], tg[0]];
-                let mut m = 0.0f32;
-                for a in [0.0f32, 6.0, 12.0, 18.0, 25.0] {
-                    let c = self.pos(s + a);
-                    for b in [-7.0f32, -3.5, 0.0, 3.5, 7.0] {
-                        let q = [c[0] + side[0] * b, c[1] + side[1] * b];
-                        m = m.max(geo.roof_at(q[0], q[1]) * suburb(q[0], q[1]));
-                    }
-                }
-                (m + 4.0).max(LYRIC_ALT)
-            })
-            .collect();
-        over = (0..over.len()).map(|i| over[i.saturating_sub(2 * rl)..(i + 2 * rl + 1).min(over.len())].iter().fold(0.0f32, |m, &v| m.max(v))).collect();
-        box_blur(&mut over, rl);
-        box_blur(&mut over, rl);
         let r = (0.35 / FDT).round() as usize;
-        let want: Vec<f32> = (0..self.pose.len()).map(|i| self.pose[i][0].max(self.floor_at(self.dist[i])).max(over[i])).collect();
+        let want: Vec<f32> = (0..self.pose.len()).map(|i| self.pose[i][0].max(self.floor_at(self.dist[i]))).collect();
         let mut y: Vec<f32> = (0..want.len())
             .map(|i| want[i.saturating_sub(2 * r)..(i + 2 * r + 1).min(want.len())].iter().fold(f32::MIN, |m, &v| m.max(v)))
             .collect();
@@ -2443,6 +2441,54 @@ impl Flight {
 
 // ───────────────────────── 歌詞の置き場所 ─────────────────────────
 
+/// 歌詞を投影するカメラ (位置・前・上)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjCam {
+    pub eye: [f32; 3],
+    pub fwd: [f32; 3],
+    pub up: [f32; 3],
+    /// 縦の画角 (rad)
+    pub fov: f32,
+}
+
+impl ProjCam {
+    /// 画角が変わったぶんの、画面の上の大きさの倍率の逆数
+    fn fov_scale(&self, cam0: &ProjCam) -> f32 {
+        (self.fov * 0.5).tan() / (cam0.fov * 0.5).tan()
+    }
+
+    /// 投影の向き (画面の中ほどより少し下) と、仮の面の右・上
+    fn axes(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let dir = norm(sub(self.fwd, scale(self.up, 0.1)));
+        let right = norm(cross(dir, self.up));
+        (dir, right, cross(right, dir))
+    }
+
+    /// カメラの前の仮の面 (画面の幅の半分。ここを通る光が壁と路面に当たった所に文字が映る)
+    fn panel(&self, aspect: f32) -> LyricWall {
+        let fov = self.fov;
+        let (dir, right, upv) = self.axes();
+        let dd = 10.0f32;
+        let c = add(self.eye, scale(dir, dd));
+        let width = 0.5 * 2.0 * dd * (fov * 0.5).tan() * aspect;
+        let height = width * 0.28;
+        let origin = sub(c, add(scale(right, width * 0.5), scale(upv, height * 0.5)));
+        LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: false, project: true }
+    }
+
+    /// 刻んだときのカメラ `self` の前の仮の面の点 `p` を、今のカメラ `now` から投げた光の向きへ。
+    /// カメラと一緒に動き、一緒に向きを変え、画角が変わっても画面の上の同じ所・同じ大きさに映る
+    pub fn carry(&self, now: &ProjCam, p: [f32; 3]) -> [f32; 3] {
+        let (d0, r0, u0) = self.axes();
+        let (d1, r1, u1) = now.axes();
+        let q = sub(p, self.eye);
+        let z = dot(q, d0).max(1e-3);
+        let k = (now.fov * 0.5).tan() / (self.fov * 0.5).tan();
+        let (x, y) = (dot(q, r0) / z * k, dot(q, u0) / z * k);
+        add(add(scale(r1, x), scale(u1, y)), d1)
+    }
+}
+
 /// 歌詞の板の上の、見えるかを調べる点 (板の中の割合。横 12 × 縦 3。細いビルが文字の前に立っていても見逃さない間隔)
 const PROBE_COLS: usize = 12;
 const LYRIC_PROBES: [[f32; 2]; PROBE_COLS * 3] = {
@@ -2522,7 +2568,7 @@ impl CityPlan {
     fn lyric_score(&self, geo: &CityGeometry, wall: &LyricWall, probes: &[[f32; 3]; PROBE_COLS * 3], v: &ViewCheck) -> f32 {
         // 空中の幕は、ビルの中に食い込んでいたら使わない (食い込んだ所の文字はビルの面に隠れる)
         let on_wall = wall.is_wall();
-        if !on_wall && probes.iter().any(|p| geo.roof_at(p[0], p[2]) * self.suburb_scale(p[0], p[2]) > p[1] - 0.3) {
+        if !wall.project && !on_wall && probes.iter().any(|p| geo.roof_at(p[0], p[2]) * self.suburb_scale(p[0], p[2]) > p[1] - 0.3) {
             return 0.0;
         }
         let skip = if on_wall { 1.2 } else { 0.3 };
@@ -2532,7 +2578,14 @@ impl CityPlan {
             if s[0] < v.w * 0.04 || s[0] > v.w * 0.96 || s[1] < v.h * 0.06 || s[1] > v.h * 0.94 {
                 continue;
             }
-            if self.unblocked(geo, v.eye, *p, skip) {
+            // 投影: 文字は目から見えている面に映るので隠れない。光が空へ抜けて (どこにも当たらず) 消えないこと
+            let ok = if wall.project {
+                let d = sub(*p, v.eye);
+                geo.ray_hit(v.eye, scale(d, 1.0 / len(d).max(1e-3)), 160.0).is_some()
+            } else {
+                self.unblocked(geo, v.eye, *p, skip)
+            };
+            if ok {
                 seen += 1;
             }
         }
@@ -2598,7 +2651,7 @@ impl CityPlan {
                 let y = top + 0.8;
                 if cam[1] > y + 8.0 {
                     let origin = [hit[0] - side[0] * width * 0.5 - upd[0] * height * 0.5, y, hit[2] - side[2] * width * 0.5 - upd[2] * height * 0.5];
-                    cands.push(LyricWall { origin, right: side, up: upd, width, height, drape: false, on_wall: false });
+                    cands.push(LyricWall { origin, right: side, up: upd, width, height, drape: false, on_wall: false, project: false });
                 }
             }
             // 行く手の空に、こちらを向いた光の看板 (通りを低く飛ぶときなど、こちらを向いた壁が無いとき用)。
@@ -2618,11 +2671,16 @@ impl CityPlan {
                         }
                     }
                     let origin = [c[0] - right[0] * width * 0.5, top + 1.0, c[2] - right[2] * width * 0.5];
-                    cands.push(LyricWall { origin, right, up: [0.0, 1.0, 0.0], width, height, drape: false, on_wall: false });
+                    cands.push(LyricWall { origin, right, up: [0.0, 1.0, 0.0], width, height, drape: false, on_wall: false, project: false });
                 }
             }
             // 行く手の空中に、カメラの方を向いた光の幕 (飛んでいる先は空いているので隠れにくい)。
             // 見下ろしていても、幕は進む向きの少し下に置く
+            // ビルの谷間など、どこにも置けないとき用: カメラの前の仮の面から、壁と路面へ投影する。
+            // 画面の中ほどより少し下 (路面と左右の壁に当たる所)、画面の幅の半分の大きさ
+            if vi == 0 {
+                cands.push(ProjCam { eye: cam, fwd: *fwd, up: *up, fov: *fov }.panel(w / h));
+            }
             if vi == 0 {
                 let fh = norm([fwd[0], 0.0, fwd[2]]);
                 let mut spots: Vec<[f32; 3]> = [16.0f32, 22.0, 30.0].iter().map(|&dd| add(cam, add(scale(fh, dd), [0.0, (fwd[1] * dd).max(-dd * 0.2), 0.0]))).collect();
@@ -2648,7 +2706,7 @@ impl CityPlan {
                     let height = width * 0.28;
                     let origin = sub(c, add(scale(right, width * 0.5), scale(upv, height * 0.5)));
                     if c[1] - height * 0.5 > geo.roof_at(c[0], c[2]) * self.suburb_scale(c[0], c[2]) + 0.5 {
-                        cands.push(LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: false });
+                        cands.push(LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: false, project: false });
                     }
                 }
             }
@@ -2693,11 +2751,12 @@ impl CityPlan {
                     let origin = add([l[0] + ox, y0, l[1] + oz], add(scale(right, fw * 0.06), scale(nn, 0.06)));
                     let width = fw * 0.88;
                     // 幅の広い面は、空中の看板と同じに扱う (いままでどおり)
-                    cands.push(LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: width < 20.0 });
+                    cands.push(LyricWall { origin, right, up: upv, width, height, drape: false, on_wall: width < 20.0, project: false });
                 }
             }
         }
         let mut best: Option<(f32, LyricWall)> = None;
+        let mut proj: Option<LyricWall> = None;
         let eye0 = views[0].0.eye;
         for c in cands {
             let probes = self.lyric_probes(geo, &c);
@@ -2710,7 +2769,12 @@ impl CityPlan {
             let mut sum = first;
             let mut run = 1;
             for (vi, v) in views.iter().enumerate().skip(1) {
-                let moved = c.moved(eye0, v.0.eye, (t1 - t0) * vi as f64 / (n - 1) as f64);
+                // 投影はカメラと一緒に動き向きを変えるので、そのときのカメラの前の面で調べる
+                let moved = if c.project {
+                    ProjCam { eye: v.0.eye, fwd: v.1, up: v.2, fov: v.3 }.panel(w / h)
+                } else {
+                    c.moved(eye0, v.0.eye, (t1 - t0) * vi as f64 / (n - 1) as f64)
+                };
                 let s = self.lyric_score(geo, &moved, &self.lyric_probes(geo, &moved), &v.0);
                 if s <= 0.0 {
                     break;
@@ -2728,11 +2792,14 @@ impl CityPlan {
             // 行の途中では刻み直さないので、行の終わりまで見え続ける場所をより強く優先する
             let on_wall = c.is_wall();
             let score = sum / n as f32 * cover * cover * if on_wall { 1.0 } else { 0.8 };
-            if best.as_ref().is_none_or(|b| score > b.0) {
+            if c.project {
+                proj = Some(c);
+            } else if cover >= 0.6 && best.as_ref().is_none_or(|b| score > b.0) {
                 best = Some((score, c));
             }
         }
-        best.map(|b| b.1)
+        // 投影は、壁や空中に行の 6 割以上見え続ける所が無いときの控え (ビルの谷間など)
+        best.map(|b| b.1).or(proj)
     }
 
     /// カメラ (揺れを入れない) の位置
@@ -2740,11 +2807,17 @@ impl CityPlan {
         self.view_check(geo, t, size, motion).0.eye
     }
 
+    /// カメラ (揺れを入れない) の位置・前・上
+    pub fn camera_at(&self, geo: &CityGeometry, t: f64, size: (f32, f32), motion: f32) -> ProjCam {
+        let (v, fwd, up, fov) = self.view_check(geo, t, size, motion);
+        ProjCam { eye: v.eye, fwd, up, fov }
+    }
+
     /// 刻んだ歌詞の動き: (動かす量, 大きさの倍率)。動かす量は `lyric_offset` の説明のとおり。
     /// 空中の幕は、刻んだときより近づいたぶんだけ縮める (画面の上の大きさをほぼ保ち、画面からはみ出さない。最小 0.35 倍)
     pub fn lyric_motion(wall: &LyricWall, eye0: [f32; 3], eye: [f32; 3], dt: f64) -> ([f32; 3], f32) {
         let m = Self::lyric_offset(wall, eye0, eye, dt);
-        if wall.drape || wall.is_wall() {
+        if wall.drape || wall.is_wall() || wall.project {
             return (m, 1.0);
         }
         let c = wall.center();
@@ -2761,6 +2834,10 @@ impl CityPlan {
             return [0.0; 3];
         }
         let d = sub(eye, eye0);
+        // 投影: 投影の元はカメラと一緒に動く (文字は画面の同じ所に映ったまま、流れていく壁と路面の上を滑る)
+        if wall.project {
+            return d;
+        }
         if wall.is_wall() {
             let along = (dot(d, wall.right) * 0.2).clamp(-wall.width * 0.06, wall.width * 0.06);
             let lift = (d[1] * 0.2).clamp(-wall.height * 0.1, wall.height * 0.1);

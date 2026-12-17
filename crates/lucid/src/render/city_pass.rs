@@ -29,6 +29,8 @@ pub struct CityPass {
     sky_pipeline: wgpu::RenderPipeline,
     /// 壁の歌詞の点 (識別子, バッファ, 点の数)
     lyric: Option<(u64, wgpu::Buffer, u32)>,
+    /// 歌詞の点の元の位置 (投影するときは、ここから毎フレーム面へ映し直す)
+    lyric_base: Vec<CityPoint>,
 }
 
 impl CityPass {
@@ -178,6 +180,7 @@ impl CityPass {
             geo: None,
             sky_pipeline,
             lyric: None,
+            lyric_base: Vec::new(),
         }
     }
 
@@ -188,6 +191,7 @@ impl CityPass {
 
     /// 壁の歌詞の点を載せる (None で消す)。
     pub fn set_lyric(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lyric: Option<(u64, &[CityPoint])>) {
+        self.lyric_base = lyric.map_or_else(Vec::new, |(_, p)| p.to_vec());
         self.lyric = lyric.filter(|(_, p)| !p.is_empty()).map(|(key, pts)| {
             let bytes: &[u8] = bytemuck::cast_slice(pts);
             let b = device.create_buffer(&wgpu::BufferDescriptor {
@@ -199,6 +203,20 @@ impl CityPass {
             queue.write_buffer(&b, 0, bytes);
             (key, b, pts.len() as u32)
         });
+    }
+
+    /// 歌詞の点の元の位置
+    pub fn lyric_base(&self) -> &[CityPoint] {
+        &self.lyric_base
+    }
+
+    /// 歌詞の点を置き換える (数は set_lyric と同じ)
+    pub fn write_lyric(&self, queue: &wgpu::Queue, pts: &[CityPoint]) {
+        if let Some((_, buf, n)) = &self.lyric
+            && pts.len() == *n as usize
+        {
+            queue.write_buffer(buf, 0, bytemuck::cast_slice(pts));
+        }
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {

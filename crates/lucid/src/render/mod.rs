@@ -584,10 +584,24 @@ impl CoreRenderer {
         // 1b. スキャン都市 (3D 線画。深度を使うので別パス)
         if let (Some(cf), Some(geo)) = (&vs.city, &vs.city_geo) {
             // 壁の歌詞: 行かカットが変わったら、字の形を点にして壁に並べ直す
-            let want = vs.city_lyric.as_ref().map(|l| l.key);
+            // 同じ行でも刻み直した (シークなど) ときは並べ直す
+            let want = vs.city_lyric.as_ref().map(|l| l.key ^ l.shown_at.to_bits().rotate_left(17));
             if want != self.city.lyric_key() {
-                let pts = vs.city_lyric.as_ref().map(|l| (l.key, lyric_points(&mut self.text, &l.text, &l.wall, geo)));
+                let pts = vs.city_lyric.as_ref().map(|l| (l.key ^ l.shown_at.to_bits().rotate_left(17), lyric_points(&mut self.text, &l.text, &l.wall, geo)));
                 self.city.set_lyric(&self.device, &self.queue, pts.as_ref().map(|(k, p)| (*k, p.as_slice())));
+            }
+            // 投影する歌詞: カメラと一緒に動き向きを変えるので、毎フレーム壁と路面へ映し直す (当たらない点は隠す)
+            if let Some(l) = vs.city_lyric.as_ref().filter(|l| l.wall.project) {
+                let pts: Vec<crate::city::CityPoint> = self
+                    .city
+                    .lyric_base()
+                    .iter()
+                    .map(|b| match geo.project_lyric_point(&l.cam0, &l.cam, [b.p[0], b.p[1], b.p[2]]) {
+                        Some((q, k)) => crate::city::CityPoint { p: [q[0], q[1], q[2], b.p[3]], v: [b.v[0], b.v[1] * k, b.v[2], b.v[3]] },
+                        None => crate::city::CityPoint { p: b.p, v: [2.0, b.v[1], b.v[2], b.v[3]] },
+                    })
+                    .collect();
+                self.city.write_lyric(&self.queue, &pts);
             }
             self.city.encode(&self.device, &self.queue, enc, &self.targets.scene_view, geo, &cf.uniform);
         }
