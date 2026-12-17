@@ -492,6 +492,8 @@ pub struct VisualState {
     pub scan_route: bool,
     /// スキャン都市: 壁に刻む歌詞 (描画側は key が変わったら点を作り直す)
     pub city_lyric: Option<CityLyric>,
+    /// 歌詞の置き場所が見つからなかった行と時刻 (毎フレーム探し直さない)
+    city_lyric_miss: Option<(u64, f64)>,
 }
 
 /// スキャン都市の壁に刻む歌詞の行。
@@ -501,6 +503,12 @@ pub struct CityLyric {
     pub key: u64,
     pub text: String,
     pub wall: LyricWall,
+    /// この壁に刻み始めた時刻 (左から現れる起点)
+    pub shown_at: f64,
+    /// 隠れ始めた時刻 (しばらく見えなければ別の場所へ刻み直す)
+    pub lost_at: Option<f64>,
+    /// 最後に見えるかを調べた時刻
+    pub checked_at: f64,
 }
 
 impl VisualState {
@@ -546,6 +554,7 @@ impl VisualState {
             scan_lyrics: true,
             scan_route: true,
             city_lyric: None,
+            city_lyric_miss: None,
         }
     }
 
@@ -685,7 +694,8 @@ impl VisualState {
         self.city = Some(f);
     }
 
-    /// 今の歌詞の行を、カメラから見えている壁に刻む (行かカットが変わったら壁を選び直す)。
+    /// 今の歌詞の行を、行の間ずっとカメラから見える壁か地面に刻む。
+    /// カットが変わったとき、または途中で隠れてしばらく見えないときは、見える所へ刻み直す
     fn update_city_lyric(&mut self, score: &VisualScore, t: f64, size: (f32, f32), geo: &CityGeometry, f: &mut CityFrame) {
         let line = score.lyrics.as_ref().filter(|_| self.scan_lyrics).and_then(|l| {
             let i = l.lines.partition_point(|x| x.start <= t).checked_sub(1)?;
@@ -697,17 +707,56 @@ impl VisualState {
             self.city_lyric = None;
             return;
         };
+        let Some(plan) = self.city_plan.as_ref() else { return };
+        let motion = self.scene_settings.camera_movement;
         let key = (i as u64) << 32 ^ f.shot_start.to_bits().rotate_left(7);
-        if self.city_lyric.as_ref().is_none_or(|c| c.key != key) {
-            self.city_lyric = crate::city::lyric_wall(geo, f, size).map(|wall| CityLyric { key, text, wall });
+        let same = self.city_lyric.as_ref().is_some_and(|c| c.key >> 1 == key >> 1);
+        let retry = self.city_lyric_miss.is_none_or(|(k, tm)| k != key || t - tm > 0.5 || t < tm);
+        if !same && retry {
+            self.city_lyric = plan.lyric_place(geo, t, end, size, motion).map(|wall| CityLyric { key, text: text.clone(), wall, shown_at: t, lost_at: None, checked_at: t });
+            self.city_lyric_miss = if self.city_lyric.is_none() { Some((key, t)) } else { None };
+        } else if let Some(c) = self.city_lyric.as_mut()
+            && t - c.checked_at > 0.2
+        {
+            // 見えているかを 0.2 秒ごとに調べる。0.4 秒見えず、行がまだ 1.2 秒以上残っていれば刻み直す
+            c.checked_at = t;
+            if plan.lyric_visible(geo, &c.wall, t, size, motion) {
+                c.lost_at = None;
+            } else {
+                let lost = *c.lost_at.get_or_insert(t);
+                if t - lost > 0.4 && end - t > 1.2 {
+                    let flip = c.key ^ 1;
+                    match plan.lyric_place(geo, t, end, size, motion) {
+                        Some(wall) => *c = CityLyric { key: flip, text: text.clone(), wall, shown_at: t, lost_at: None, checked_at: t },
+                        None => c.lost_at = Some(t),
+                    }
+                }
+            }
         }
-        if self.city_lyric.is_none() {
+        let Some(c) = self.city_lyric.as_ref().filter(|c| c.key >> 1 == key >> 1) else {
+            self.city_lyric = None;
             return;
-        }
+        };
         // 左から現れ (行の頭の 4 割か 1.2 秒)、行の終わりに消える
-        let reveal = ((t - start) / ((end - start) * 0.4).clamp(0.2, 1.2)).clamp(0.0, 1.0) as f32;
-        let alpha = (((t - start) / 0.15).min((end - t) / 0.35)).clamp(0.0, 1.0) as f32;
+        let t0 = c.shown_at.max(start);
+        let reveal = ((t - t0) / ((end - start) * 0.4).clamp(0.2, 1.2)).clamp(0.0, 1.0) as f32;
+        let alpha = (((t - t0) / 0.15).min((end - t) / 0.35)).clamp(0.0, 1.0) as f32;
         f.uniform.lyric = [reveal, alpha, 0.0, 0.0];
+    }
+
+    #[cfg(test)]
+    pub fn city_plan_ref(&self) -> Option<&CityPlan> {
+        self.city_plan.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn city_geo_ref(&self) -> Option<&CityGeometry> {
+        self.city_geo.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn camera_movement(&self) -> f32 {
+        self.scene_settings.camera_movement
     }
 
     /// 年輪・波紋・墨流しに渡す、音量の履歴と直近の強拍 (Visual Score から引くのでシークしても崩れない)。

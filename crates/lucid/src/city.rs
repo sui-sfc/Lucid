@@ -32,6 +32,65 @@ pub struct CitySeg {
 
 /// スペアナに見立てるときの帯域の数
 pub const SPEC_BANDS: usize = 16;
+/// 一度に描く区画の最大数
+pub const MAX_TILES: usize = 64;
+/// 遠くの切り取り面 (霞で消えきる距離より遠く)
+const FAR: f32 = 1000.0;
+
+/// カメラに映る区画 (区画の番号 x, z) を近い順に。霞で消えきる距離より遠い区画と、視野の外の区画は描かない。
+/// 街の端が画面に出ないよう、見えている範囲は全部敷き詰める
+pub fn visible_tiles(u: &CityUniform, max_height: f32) -> Vec<(i32, i32)> {
+    let span = 2.0 * WORLD;
+    let eye = [u.cam[0], u.cam[1], u.cam[2]];
+    // fog(): exp(-k²·1.6), k = (距離 - 40) / look.w。k = 2 で 0.2% (見えない)
+    let reach = (40.0 + 2.0 * u.look[3].max(1.0)).min(FAR);
+    let (cx, cz) = ((eye[0] / span).round() as i32, (eye[2] / span).round() as i32);
+    let r = (reach / span).ceil() as i32 + 1;
+    let m = &u.view_proj;
+    let clip = |p: [f32; 3]| -> [f32; 4] {
+        let v = [p[0], p[1], p[2], 1.0];
+        let mut c = [0.0f32; 4];
+        for (i, ci) in c.iter_mut().enumerate() {
+            *ci = (0..4).map(|k| m[k][i] * v[k]).sum();
+        }
+        c
+    };
+    let top = max_height.max(1.0) * 1.2 + 5.0;
+    let mut out: Vec<(f32, (i32, i32))> = Vec::new();
+    for dx in -r..=r {
+        for dz in -r..=r {
+            let (tx, tz) = (cx + dx, cz + dz);
+            let (x0, x1) = (tx as f32 * span - WORLD, tx as f32 * span + WORLD);
+            let (z0, z1) = (tz as f32 * span - WORLD, tz as f32 * span + WORLD);
+            // カメラから区画までのいちばん近い水平距離
+            let nx = eye[0].clamp(x0, x1) - eye[0];
+            let nz = eye[2].clamp(z0, z1) - eye[2];
+            let near = (nx * nx + nz * nz).sqrt();
+            if near > reach {
+                continue;
+            }
+            // 視錐台: 8 隅がすべて同じ面の外側なら映らない
+            let mut cs = Vec::with_capacity(8);
+            for x in [x0, x1] {
+                for z in [z0, z1] {
+                    for y in [0.0, top] {
+                        cs.push(clip([x, y, z]));
+                    }
+                }
+            }
+            let out_of = |f: &dyn Fn(&[f32; 4]) -> bool| cs.iter().all(f);
+            if near > 1.0
+                && (out_of(&|c| c[0] < -c[3]) || out_of(&|c| c[0] > c[3]) || out_of(&|c| c[1] < -c[3]) || out_of(&|c| c[1] > c[3]) || out_of(&|c| c[2] < 0.0))
+            {
+                continue;
+            }
+            out.push((near, (tx, tz)));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.truncate(MAX_TILES);
+    out.into_iter().map(|t| t.1).collect()
+}
 
 /// 点 1 つ (インスタンス)。p.w = 種類 (0 壁面 / 1 屋上 / 2 人 / 3 車 / 4 路面)。
 /// 壁面・屋上・路面: v = [法線 x, 法線 z, 乱数, 層]。人と車: v = [終点 x, 終点 z, 速さ, 位相]
@@ -859,8 +918,8 @@ pub enum ShotKind {
     Fisheye,
     /// 仰ぎ見: 高層ビルの谷間の地面から、ほぼ真上を見上げてゆっくり回る
     LookUp,
-    /// 旅立ち: 飛行ルートの最後。街の端から夜明けの郊外へ低く抜けていく
-    Departure,
+    /// 飛行ルート: 一曲をカットなしの一本の飛行で (最後は夜明けの郊外へ)
+    Route,
 }
 
 impl ShotKind {
@@ -880,7 +939,7 @@ impl ShotKind {
             ShotKind::Tracking => "TRACKING / PROFILE",
             ShotKind::Fisheye => "WIDE / FISHEYE",
             ShotKind::LookUp => "GROUND / LOOK UP",
-            ShotKind::Departure => "ROUTE / DAYBREAK",
+            ShotKind::Route => "ROUTE / FLIGHT",
         }
     }
 }
@@ -902,7 +961,7 @@ struct Shot {
 impl ShotKind {
     /// 通りの上を飛ぶ撮り方 (通りに沿うので、高さ地図では持ち上げない)
     fn on_street(self) -> bool {
-        matches!(self, ShotKind::StreetRush | ShotKind::DiveBomb | ShotKind::DroneLow | ShotKind::LowAngle | ShotKind::LookUp)
+        matches!(self, ShotKind::StreetRush | ShotKind::DiveBomb | ShotKind::DroneLow | ShotKind::LowAngle | ShotKind::LookUp | ShotKind::Route)
     }
 }
 
@@ -944,8 +1003,10 @@ pub struct CityPlan {
     pub route_on: bool,
     /// 飛行ルート: 進む向き (x, z) と、郊外が始まる位置 (向きに沿った距離)。ルートなしなら None
     route: Option<([f32; 2], f32)>,
-    /// 夜明けの郊外へ抜ける最後のショットの開始時刻
+    /// 夜明けの郊外へ抜け始める時刻
     depart: f64,
+    /// 飛行ルート (カットなしの一本の飛行)
+    flight: Option<Flight>,
     shots: Vec<Shot>,
     scans: Vec<Scan>,
     downbeats: Vec<(f64, f32)>,
@@ -972,10 +1033,6 @@ pub struct CityFrame {
     pub fov: f32,
     /// 今のショットの開始時刻 (カットが変わったかを見る)
     pub shot_start: f64,
-    /// カメラの向き (単位ベクトル)
-    pub cam_fwd: [f32; 3],
-    /// 画面の上に当たる向き
-    pub cam_up: [f32; 3],
 }
 
 fn shot_bars(kind: SectionKind, energy: f32) -> f64 {
@@ -1124,86 +1181,11 @@ pub struct LyricWall {
     pub drape: bool,
 }
 
-/// カメラから見えていて、こちらを向いた大きめの壁を選ぶ (歌詞を刻む場所)。
-pub fn lyric_wall(geo: &CityGeometry, f: &CityFrame, size: (f32, f32)) -> Option<LyricWall> {
-    let (w, h) = (size.0.max(1.0), size.1.max(1.0));
-    let cam = f.cam_pos;
-    let fwd = f.cam_fwd;
-    // 見下ろしているとき: 画面の中ほどの街に、上から光の文字を投影する (ビルの屋上と通りにまたがって刻まれる)
-    if fwd[1] < -0.3 {
-        let k = -cam[1] / fwd[1];
-        let hit = add(cam, scale(fwd, k * 0.92));
-        // 文字の右 = 画面の右、文字の上 = 画面の上を、地面に落とした向き
-        let side = norm(cross(fwd, f.cam_up));
-        let su = cross(side, fwd);
-        let side = norm([side[0], 0.0, side[2]]);
-        let upd = norm([su[0], 0.0, su[2]]);
-        let width = (0.6 * 2.0 * k * (f.fov * 0.5).tan() * (w / h)).clamp(12.0, 160.0);
-        let height = width * 0.5;
-        let origin = [hit[0] - side[0] * width * 0.5 - upd[0] * height * 0.5, 0.0, hit[2] - side[2] * width * 0.5 - upd[2] * height * 0.5];
-        return Some(LyricWall { origin, right: side, up: upd, width, height, drape: true });
+impl LyricWall {
+    /// ビルの壁に刻むものか (空中の幕でなく)
+    pub fn is_wall(&self) -> bool {
+        self.up[1] > 0.999 && (self.right[0].abs() > 0.999 || self.right[2].abs() > 0.999) && self.width < 20.0
     }
-    let span = 2.0 * WORLD;
-    let vp = &f.uniform.view_proj;
-    let mut best: Option<(f32, LyricWall)> = None;
-    for b in &geo.walls {
-        let (cx, cz) = ((b[0] + b[1]) * 0.5, (b[2] + b[3]) * 0.5);
-        // カメラに近い区画の複製を使う
-        let (ox, oz) = (((cam[0] - cx) / span).round() * span, ((cam[2] - cz) / span).round() * span);
-        let top = b[4];
-        if top < 3.0 {
-            continue;
-        }
-        let faces = [
-            ([b[0], b[2]], [b[1], b[2]], [0.0, -1.0]),
-            ([b[1], b[2]], [b[1], b[3]], [1.0, 0.0]),
-            ([b[1], b[3]], [b[0], b[3]], [0.0, 1.0]),
-            ([b[0], b[3]], [b[0], b[2]], [-1.0, 0.0]),
-        ];
-        for (a, c, n) in faces {
-            let fw = ((c[0] - a[0]).powi(2) + (c[1] - a[1]).powi(2)).sqrt();
-            if fw < 3.0 {
-                continue;
-            }
-            let mid = [(a[0] + c[0]) * 0.5 + ox, top * 0.45, (a[1] + c[1]) * 0.5 + oz];
-            let v = sub(cam, mid);
-            let dist = len(v);
-            if !(8.0..=85.0).contains(&dist) {
-                continue;
-            }
-            let facing = (n[0] * v[0] + n[1] * v[2]) / dist;
-            if facing < 0.45 {
-                continue;
-            }
-            let Some(p) = project(vp, mid, w, h) else { continue };
-            if p[0] < w * 0.15 || p[0] > w * 0.85 || p[1] < h * 0.12 || p[1] > h * 0.8 {
-                continue;
-            }
-            // 画面に大きく映る壁ほど読みやすい (面の両端を画面に映した幅で比べる。画面の 2 割に満たない壁は使わない)
-            let pa = project(vp, [a[0] + ox, top * 0.45, a[1] + oz], w, h);
-            let pc = project(vp, [c[0] + ox, top * 0.45, c[1] + oz], w, h);
-            let (Some(pa), Some(pc)) = (pa, pc) else { continue };
-            let px_w = (pa[0] - pc[0]).abs();
-            if px_w < w * 0.2 {
-                continue;
-            }
-            let score = px_w * facing;
-            if best.as_ref().is_some_and(|(s, _)| *s >= score) {
-                continue;
-            }
-            let nn = [n[0], 0.0, n[1]];
-            let up = [0.0, 1.0, 0.0];
-            let right = cross(scale(nn, -1.0), up);
-            // 右向きに読めるよう、面の端のうち右向きの反対側を左端にする
-            let (l, r) = if dot(sub([c[0], 0.0, c[1]], [a[0], 0.0, a[1]]), right) > 0.0 { (a, c) } else { (c, a) };
-            let _ = r;
-            let height = (top * 0.45).min(fw * 0.45).max(1.0);
-            let y0 = (top * 0.5 - height * 0.5).clamp(0.5, (top - height - 0.3).max(0.5));
-            let origin = add([l[0] + ox, y0, l[1] + oz], add(scale(right, fw * 0.06), scale(nn, 0.06)));
-            best = Some((score, LyricWall { origin, right, up, width: fw * 0.88, height, drape: false }));
-        }
-    }
-    best.map(|b| b.1)
 }
 
 /// ワールド座標を画面 (px) へ。カメラの後ろなら None
@@ -1259,21 +1241,47 @@ impl CityPlan {
         }
         let n_lm = geo.landmarks.len();
         let mut scans: Vec<Scan> = Vec::new();
-        // 飛行ルート: 種で決めた向きへ、一曲かけて区画 3 つぶん進む。区間ごとの起点は同じ目印の、先の区画の複製
         let span = 2.0 * WORLD;
-        let ang = hash01(seed ^ 0x0A7E, 1) * std::f32::consts::TAU;
-        let dir = [ang.cos(), ang.sin()];
-        let route_len = 3.0 * span;
-        let shift_at = |q: f32| -> [f32; 2] {
-            if !route_on {
-                return [0.0, 0.0];
+        // カット・急降下は小節頭にそろえる
+        let snap = |t: f64| -> f64 {
+            if downbeats.is_empty() {
+                return t;
             }
-            [(dir[0] * route_len * q / span).round() * span, (dir[1] * route_len * q / span).round() * span]
+            let i = downbeats.partition_point(|d| d.0 < t);
+            let cand = [i.checked_sub(1).map(|k| downbeats[k].0), downbeats.get(i).map(|d| d.0)];
+            cand.into_iter().flatten().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).unwrap_or(t)
         };
+        // 飛行ルート: 一曲を一本の飛行で。最後の 1 割強で夜明けの郊外へ抜ける
+        let depart = if route_on {
+            let ds = snap(dur * 0.86).max(bar_len * 4.0);
+            if dur - ds > 4.0 { ds } else { f64::INFINITY }
+        } else {
+            f64::INFINITY
+        };
+        let flight = route_on.then(|| Flight::build(geo, seed, &sections, dur, bar_len, m.bpm, depart, &snap));
         let n_sec = sections.len();
         for (i, (start, end, kind, label, energy)) in sections.iter().enumerate() {
             let li = if kind.is_peak() { (hash_u32(seed ^ i as u32) as usize) % n_lm.min(3) } else { (i * 5 + (seed as usize % 7)) % n_lm };
-            let lm = geo.landmarks[li];
+            // 飛行ルートでは、そのとき飛んでいる所の少し先にある目印 (の複製) から光を出す
+            let (lm, shift) = match &flight {
+                Some(fl) => {
+                    let (d, _) = fl.sample(start + 0.5 * bar_len);
+                    let c = fl.pos(d);
+                    let tg = fl.tangent(d);
+                    let p = [c[0] + tg[0] * 35.0, c[1] + tg[1] * 35.0];
+                    let cands = if kind.is_peak() { &geo.landmarks[..n_lm.min(3)] } else { &geo.landmarks[..] };
+                    let mut best = (f32::INFINITY, geo.landmarks[li], [0.0f32; 2]);
+                    for (k, l) in cands.iter().enumerate() {
+                        let off = [((p[0] - l.pos[0]) / span).round() * span, ((p[1] - l.pos[2]) / span).round() * span];
+                        let d = ((l.pos[0] + off[0] - p[0]).powi(2) + (l.pos[2] + off[1] - p[1]).powi(2)).sqrt() + 12.0 * hash01(seed ^ i as u32, k as u32);
+                        if d < best.0 {
+                            best = (d, *l, off);
+                        }
+                    }
+                    (best.1, best.2)
+                }
+                None => (geo.landmarks[li], [0.0, 0.0]),
+            };
             // 静かな区間はゆっくり、山場は 2 小節で街を渡る
             let bars = match kind {
                 SectionKind::Intro | SectionKind::Outro | SectionKind::Break => 8.0,
@@ -1293,7 +1301,6 @@ impl CityPlan {
                 render = RenderStyle::Spectrum;
             }
             let heading = hash01(seed ^ 0x4EAD, i as u32) * std::f32::consts::TAU;
-            let shift = shift_at(if i + 1 == n_sec { 1.0 } else { (*start / dur) as f32 });
             // 停電: 間奏・ブレイク、または山場の直前の静かな区間 (最初と最後の区間は除く)
             let next_peak = sections.get(i + 1).is_some_and(|n| n.2.is_peak());
             let blackout = i > 0 && i + 1 < n_sec && (*kind == SectionKind::Break || (*energy < 0.4 && next_peak)) && end - start > bar_len * 2.0;
@@ -1315,17 +1322,13 @@ impl CityPlan {
         }
 
         // カット: 小節頭にそろえる。セクションの頭では必ず切り替える
-        let snap = |t: f64| -> f64 {
-            if downbeats.is_empty() {
-                return t;
-            }
-            let i = downbeats.partition_point(|d| d.0 < t);
-            let cand = [i.checked_sub(1).map(|k| downbeats[k].0), downbeats.get(i).map(|d| d.0)];
-            cand.into_iter().flatten().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).unwrap_or(t)
-        };
         let mut shots: Vec<Shot> = Vec::new();
         let mut prev: [Option<ShotKind>; 2] = [None, None];
-        for (si, sc) in scans.iter().enumerate() {
+        // 飛行ルート: カットなし。一曲まるごと一本のショット
+        if flight.is_some() {
+            shots.push(Shot { start: 0.0, end: dur.max(1.0) + 1.0, kind: ShotKind::Route, seed: hash_u32(seed ^ 0xDA77), scan: 0, pivot: 0.0, lift: 0.0 });
+        }
+        for (si, sc) in scans.iter().enumerate().filter(|_| flight.is_none()) {
             let mut t = if si == 0 { 0.0 } else { sc.start };
             // 山場の頭: 1 小節前から急降下し、頭の拍で地面すれすれに引き起こす
             if si > 0 && sc.kind.is_peak() && sc.end - sc.start > bar_len * 2.0 {
@@ -1372,26 +1375,23 @@ impl CityPlan {
                 k += 1;
             }
         }
-        // 飛行ルートの最後: 曲の終わりの少し前から、夜明けの郊外へ向かって一本のショットで抜ける
-        let mut depart = f64::INFINITY;
-        let mut route = None;
-        if route_on && let Some(last) = scans.last() {
-            let li = scans.len() - 1;
-            // 曲の最後の 1 割強 (区間の切れ目とは関係なく、小節頭から)
-            let ds = snap(dur * 0.86).max(bar_len * 4.0);
-            if dur - ds > 4.0 {
-                shots.retain(|s| s.start < ds - 0.05);
-                if let Some(l) = shots.last_mut() {
-                    l.end = ds;
-                }
-                shots.push(Shot { start: ds, end: dur + 1.0, kind: ShotKind::Departure, seed: hash_u32(seed ^ 0xDA77), scan: li, pivot: ds, lift: 0.0 });
-                depart = ds;
-            }
-            // 郊外は最後の起点の少し先から (それより先は建物が低くなる)
-            let s0 = last.origin[0] * dir[0] + last.origin[2] * dir[1] + 10.0;
-            route = Some((dir, s0));
+        // 夜明けの方角と、郊外が始まる位置 (旅立ちの地点の少し先)
+        let route = flight.as_ref().map(|fl| {
+            let d = fl.end_dir;
+            let s0 = if depart.is_finite() {
+                let (dd, _) = fl.sample(depart);
+                let p = fl.pos(dd);
+                p[0] * d[0] + p[1] * d[1] + 15.0
+            } else {
+                1e9
+            };
+            (d, s0)
+        });
+        let mut plan = Self { seed, route_on, route, depart, flight: None, shots, scans, downbeats, bar_len, beats_per_bar: bpb, beat_times };
+        if let Some(mut fl) = flight {
+            fl.build_floor(geo, &|x, z| plan.suburb_scale(x, z));
+            plan.flight = Some(fl);
         }
-        let mut plan = Self { seed, route_on, route, depart, shots, scans, downbeats, bar_len, beats_per_bar: bpb, beat_times };
         // ショットの通り道でいちばん高い建物より上を飛ぶよう、ショットごとに持ち上げる量を決める
         // (動きの大きさの設定で経路の長さが変わるので、最小と最大の両方で調べる)
         let lifts: Vec<f32> = plan
@@ -1708,16 +1708,10 @@ impl CityPlan {
                 let roll = (r(7) - 0.5) * 0.35;
                 (eye, look, norm(add(up, scale(side, roll))), 1.25)
             }
-            ShotKind::Departure => {
-                // 街の端から飛行ルートの向きへ。だんだん低く、地平線の夜明けを見ながら
-                let d = self.route.map_or([a0.cos(), a0.sin()], |r| r.0);
-                let dir = [d[0], 0.0, d[1]];
-                let speed = 7.0 * (0.6 + 0.6 * motion);
-                let alt = 22.0 - 12.0 * smooth(ts / 20.0);
-                let eye = add(add(sub(target, scale(dir, 25.0)), scale(dir, speed * ts)), [0.0, alt - target[1], 0.0]);
-                let look = add(add(eye, scale(dir, 60.0)), [0.0, -alt * 0.5, 0.0]);
-                (eye, look, up, 1.0)
-            }
+            ShotKind::Route => match &self.flight {
+                Some(fl) => return fl.camera(t, motion),
+                None => ([target[0] + 60.0, 50.0, target[2]], target, up, 0.9),
+            },
             ShotKind::LookUp => {
                 // 高い建物の足元の通りに立ち、ほぼ真上を見上げる。画面の上下の向きがゆっくり回る
                 let (center, dir, width) = street_near(geo, target, shot.seed, r(6) < 0.5);
@@ -1784,9 +1778,8 @@ impl CityPlan {
         let (w, h) = (size.0.max(1.0), size.1.max(1.0));
         let si = self.scan_at(t);
         let sc = &self.scans[si];
-        let shot_i = self.shots.partition_point(|s| s.start <= t).saturating_sub(1);
-        let shot = self.shots.get(shot_i).cloned().unwrap_or(Shot { start: 0.0, end: 8.0, kind: ShotKind::Establish, seed: self.seed, scan: si, pivot: 0.0, lift: 0.0 });
-        let (mut eye, look, mut up, mut fov) = self.camera(geo, &shot, t, motion);
+        let shot = self.shot_at(t);
+        let (mut eye, look, up, mut fov) = self.base_view(geo, &shot, t, motion);
         // 山場 (サビ・盛り上がり) の度合い。静かな区間は 0 で、今までどおりの落ち着いた見せ方
         let ts = (t - sc.start).max(0.0);
         let edge = (smooth((ts / 0.6) as f32) * smooth(((sc.end - t) / 0.6) as f32)).clamp(0.0, 1.0);
@@ -1799,16 +1792,7 @@ impl CityPlan {
             eye = add(eye, [(hash01(f, 1) - 0.5) * amp, (hash01(f, 2) - 0.5) * amp, (hash01(f, 3) - 0.5) * amp]);
             fov *= 1.0 - 0.07 * kick * hot;
         }
-        // 同じ撮り方でも毎回少し違う画角・傾き (ダッチアングル) に
-        if matches!(shot.kind, ShotKind::Orbit | ShotKind::DroneFlyover | ShotKind::Establish | ShotKind::DroneRise) {
-            fov *= 0.75 + 0.55 * hash01(shot.seed, 31);
-            if hash01(shot.seed, 32) < 0.35 {
-                let fwd = norm(sub(look, eye));
-                let side = norm(cross(fwd, up));
-                up = norm(add(up, scale(side, (hash01(shot.seed, 33) - 0.5) * 0.6)));
-            }
-        }
-        let proj = perspective(fov, w / h, 0.25, 600.0);
+        let proj = perspective(fov, w / h, 0.25, FAR);
         let view = look_at(eye, look, up);
         let vp = mat_mul(&proj, &view);
 
@@ -1934,8 +1918,6 @@ impl CityPlan {
             palette: sc.palette,
             fov,
             shot_start: shot.start,
-            cam_fwd: norm(sub(look, eye)),
-            cam_up: up,
         }
     }
 
@@ -1948,6 +1930,684 @@ impl CityPlan {
     #[cfg(test)]
     pub fn shot_kinds(&self) -> Vec<ShotKind> {
         self.shots.iter().map(|s| s.kind).collect()
+    }
+}
+
+// ───────────────────────── 飛行ルート ─────────────────────────
+
+/// 経路の点の間隔 (ワールド単位)
+const FDS: f32 = 0.25;
+/// 時刻の表の間隔 (秒)
+const FDT: f64 = 0.05;
+
+/// 飛行ルート: 一曲を、カットなしの一本の飛行で撮る。
+/// 大通りに沿って街を進み、セクションの切れ目の交差点で曲がる。高さ・速さ・見る角度はセクションでなめらかに変わる
+struct Flight {
+    /// 経路 (FDS ごとの xz。曲がり角は丸めてある)
+    path: Vec<[f32; 2]>,
+    /// 経路の各点で必要な最低の高さ (ビルの手前から上がり始め、越えたらゆっくり下りる)
+    floor: Vec<f32>,
+    /// 時刻 (FDT ごと) → 経路の上の距離
+    dist: Vec<f32>,
+    /// 時刻 (FDT ごと) → [望む高さ, 見上げる角度 (+ で上), 画角, 横揺れの幅]
+    pose: Vec<[f32; 4]>,
+    /// 最後に進む向き (夜明けの方角)
+    end_dir: [f32; 2],
+}
+
+/// セクションごとの飛び方: (速さ, 高さ, 見上げる角度, 画角, 横揺れ)
+fn flight_pose(kind: SectionKind, energy: f32, progress: f32) -> [f32; 5] {
+    let e = energy.clamp(0.0, 1.0);
+    match kind {
+        SectionKind::Intro => [6.0, 58.0 - 18.0 * progress, -0.5, 0.8, 0.0],
+        SectionKind::Verse => [9.0 + 7.0 * e, 14.0 + 4.0 * (1.0 - e), -0.16, 1.0, 0.25],
+        SectionKind::Bridge => [8.0 + 4.0 * e, 24.0, -0.28, 0.9, 0.1],
+        SectionKind::Build => [12.0 + 10.0 * e * progress, 12.0 + 30.0 * progress, -0.22, 1.0 + 0.1 * progress, 0.1],
+        SectionKind::Chorus | SectionKind::Climax => [22.0 + 16.0 * e, 1.8, -0.04, 1.3, 0.7],
+        // ブレイク: 谷間の通りをゆっくり、ビルを見上げながら
+        SectionKind::Break => [3.5, 1.4, 0.3, 1.2, 0.0],
+        SectionKind::Outro => [7.0, 30.0, -0.25, 0.9, 0.0],
+    }
+}
+
+fn box_blur(v: &mut [f32], r: usize) {
+    if r == 0 || v.len() < 2 {
+        return;
+    }
+    let n = v.len();
+    let mut pre = vec![0.0f64; n + 1];
+    for i in 0..n {
+        pre[i + 1] = pre[i] + v[i] as f64;
+    }
+    for (i, x) in v.iter_mut().enumerate() {
+        let (a, b) = (i.saturating_sub(r), (i + r + 1).min(n));
+        *x = ((pre[b] - pre[a]) / (b - a) as f64) as f32;
+    }
+}
+
+/// 周期 span で繰り返す値の集合 set の中で、target にいちばん近いもの
+fn snap_periodic(target: f32, set: &[f32], span: f32) -> f32 {
+    let mut best = target;
+    let mut bd = f32::INFINITY;
+    for &a in set {
+        let k = ((target - a) / span).round();
+        for kk in [k - 1.0, k, k + 1.0] {
+            let v = a + kk * span;
+            if (v - target).abs() < bd {
+                bd = (v - target).abs();
+                best = v;
+            }
+        }
+    }
+    best
+}
+
+impl Flight {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        geo: &CityGeometry,
+        seed: u32,
+        sections: &[(f64, f64, SectionKind, String, f32)],
+        dur: f64,
+        bar_len: f64,
+        bpm: f32,
+        depart: f64,
+        downbeat_snap: &dyn Fn(f64) -> f64,
+    ) -> Self {
+        let span = 2.0 * WORLD;
+        let n_t = ((dur + 4.0) / FDT).ceil() as usize + 1;
+        let bpm_k = (bpm.max(40.0) / 120.0).clamp(0.7, 1.5).sqrt();
+        // ── 時刻ごとの飛び方 ──
+        let mut speed = vec![0.0f32; n_t];
+        let mut alt = vec![0.0f32; n_t];
+        let mut pitch = vec![0.0f32; n_t];
+        let mut fov = vec![0.0f32; n_t];
+        let mut sway = vec![0.0f32; n_t];
+        for i in 0..n_t {
+            let t = i as f64 * FDT;
+            let si = sections.partition_point(|s| s.0 <= t).saturating_sub(1);
+            let (s0, s1, kind, _, energy) = &sections[si.min(sections.len() - 1)];
+            let prog = ((t - s0) / (s1 - s0).max(0.1)).clamp(0.0, 1.0) as f32;
+            let mut p = flight_pose(*kind, *energy, prog);
+            // 山場は 4 小節ごとに、通りすれすれ ↔ 屋上の上を交互に (急降下で通りへ入り、次の 4 小節で街の上へ抜ける)
+            if kind.is_peak() && (((t - s0) / bar_len / 4.0).floor() as i64) % 2 == 1 {
+                p[1] = 24.0;
+                p[2] = -0.38;
+                p[4] = 0.2;
+            }
+            // 最後: 夜明けの郊外へ。低く、地平線を見ながら
+            if t >= depart {
+                let k = smooth(((t - depart) / (bar_len * 4.0).max(2.0)) as f32);
+                let d = [9.0, 9.0, -0.07, 1.0, 0.0];
+                for (a, b) in p.iter_mut().zip(d) {
+                    *a += (b - *a) * k;
+                }
+            }
+            speed[i] = p[0] * bpm_k;
+            alt[i] = p[1];
+            pitch[i] = p[2];
+            fov[i] = p[3];
+            sway[i] = p[4];
+        }
+        // セクションの切れ目は 1 小節かけてなめらかに
+        let r = ((bar_len * 0.5 / FDT).round() as usize).max(2);
+        for v in [&mut speed, &mut alt, &mut pitch, &mut fov, &mut sway] {
+            box_blur(v, r);
+            box_blur(v, r);
+        }
+        // 山場の頭: 2 小節前から上昇し、1 小節前から急降下、頭の拍で通りすれすれに引き起こす
+        for (i, (s0, s1, kind, _, _)) in sections.iter().enumerate() {
+            if i == 0 || !kind.is_peak() || s1 - s0 < bar_len * 2.0 {
+                continue;
+            }
+            let db = if bar_len < 1.6 { 2.0 } else { 1.0 } * bar_len;
+            let (c0, c1) = (downbeat_snap(s0 - 2.0 * db), downbeat_snap(s0 - db));
+            let i0 = (c0 / FDT).max(0.0) as usize;
+            let base = alt.get(i0).copied().unwrap_or(20.0);
+            let top = base.max(55.0 + 15.0 * hash01(seed ^ 0xD1FE, i as u32));
+            let floor = 1.8;
+            for (j, a) in alt.iter_mut().enumerate() {
+                let t = j as f64 * FDT;
+                if t >= c0 && t < c1 {
+                    let u = smooth(((t - c0) / (c1 - c0).max(0.1)) as f32);
+                    *a += (top - *a) * u;
+                } else if t >= c1 && t < *s0 {
+                    let u = ((t - c1) / (s0 - c1).max(0.1)) as f32;
+                    *a = floor + (top - floor) * (1.0 - u).powi(2);
+                } else if t >= *s0 && t < s0 + bar_len {
+                    let u = smooth(((t - s0) / bar_len) as f32);
+                    *a = floor + (*a - floor) * u;
+                }
+            }
+        }
+        // 進んだ距離
+        let mut dist = vec![0.0f32; n_t];
+        for i in 1..n_t {
+            dist[i] = dist[i - 1] + speed[i] * FDT as f32;
+        }
+        let total = dist[n_t - 1] + 200.0;
+
+        // ── 経路: 大通りを進み、交差点で曲がる (x と z を交互に。全体として一方向へ進む階段状) ──
+        let vert = |s: &&Street| (s.a[0] - s.b[0]).abs() < 1e-3;
+        let pick = |v: bool, min_w: f32| -> Vec<f32> {
+            geo.streets.iter().filter(|s| vert(s) == v && s.width >= min_w).map(|s| if v { s.a[0] } else { s.a[1] }).collect()
+        };
+        let mut ax = pick(true, 2.5);
+        let mut az = pick(false, 2.5);
+        if ax.is_empty() {
+            ax = pick(true, 0.0);
+        }
+        if az.is_empty() {
+            az = pick(false, 0.0);
+        }
+        if ax.is_empty() {
+            ax.push(0.0);
+        }
+        if az.is_empty() {
+            az.push(0.0);
+        }
+        let sx = if hash01(seed ^ 0x51A7, 1) < 0.5 { 1.0 } else { -1.0 };
+        let sz = if hash01(seed ^ 0x51A7, 2) < 0.5 { 1.0 } else { -1.0 };
+        let mut along_x = hash01(seed ^ 0x51A7, 3) < 0.5;
+        let lm = geo.landmarks.first().map_or([0.0, 0.0, 0.0], |l| l.pos);
+        // 曲がる時刻: セクションの切れ目 (山場の頭は急降下でまっすぐ入るので除く)、長い山場の途中。旅立ちのあとは曲がらない
+        let mut turns: Vec<f32> = Vec::new();
+        for (i, (s0, s1, kind, _, _)) in sections.iter().enumerate() {
+            if i > 0 && !kind.is_peak() && *s0 < depart - bar_len * 4.0 {
+                turns.push(dist[((s0 / FDT) as usize).min(n_t - 1)]);
+            }
+            if kind.is_peak() && s1 - s0 > bar_len * 8.0 {
+                let m = downbeat_snap((s0 + s1) * 0.5);
+                if m < depart - bar_len * 4.0 {
+                    turns.push(dist[((m / FDT) as usize).min(n_t - 1)]);
+                }
+            }
+        }
+        turns.sort_by(|a, b| a.total_cmp(b));
+        let mut cur = if along_x {
+            [lm[0] - sx * 40.0, snap_periodic(lm[2], &az, span)]
+        } else {
+            [snap_periodic(lm[0], &ax, span), lm[2] - sz * 40.0]
+        };
+        let mut way = vec![cur];
+        let mut walked = 0.0f32;
+        for ts in turns {
+            let want = ts - walked;
+            if want < 25.0 {
+                continue;
+            }
+            // 曲がる交差点: 進む向きで want 先にいちばん近い大通り (近すぎれば次の大通り)
+            let (c, set, sg) = if along_x { (cur[0], &ax, sx) } else { (cur[1], &az, sz) };
+            let mut v = snap_periodic(c + sg * want, set, span);
+            if (v - c) * sg < 20.0 {
+                v = snap_periodic(c + sg * (want + 30.0), set, span);
+            }
+            if (v - c) * sg < 20.0 {
+                continue;
+            }
+            walked += (v - c).abs();
+            if along_x {
+                cur[0] = v;
+            } else {
+                cur[1] = v;
+            }
+            way.push(cur);
+            along_x = !along_x;
+        }
+        // 最後の道を曲の終わりまで伸ばす
+        let rest = (total - walked).max(50.0);
+        if along_x {
+            cur[0] += sx * rest;
+        } else {
+            cur[1] += sz * rest;
+        }
+        way.push(cur);
+        let end_dir = if along_x { [sx, 0.0] } else { [0.0, sz] };
+        // 点に並べてから、曲がり角を丸める
+        let mut path: Vec<[f32; 2]> = Vec::new();
+        for w in way.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let l = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+            let n = (l / FDS).round().max(1.0) as usize;
+            for k in 0..n {
+                let q = k as f32 / n as f32;
+                path.push([a[0] + (b[0] - a[0]) * q, a[1] + (b[1] - a[1]) * q]);
+            }
+        }
+        path.push(cur);
+        // 曲がり角は交差点の中で曲がりきる程度に丸める (大通りの幅は 3)
+        let rad = (1.5 / FDS) as usize;
+        let mut xs: Vec<f32> = path.iter().map(|p| p[0]).collect();
+        let mut zs: Vec<f32> = path.iter().map(|p| p[1]).collect();
+        box_blur(&mut xs, rad);
+        box_blur(&mut zs, rad);
+        let path: Vec<[f32; 2]> = xs.into_iter().zip(zs).collect::<Vec<_>>().into_iter().map(|(x, z)| [x, z]).collect();
+        let mut fl = Self { path, floor: Vec::new(), dist, pose: Vec::new(), end_dir };
+        fl.pose = (0..n_t).map(|i| [alt[i], pitch[i], fov[i], sway[i]]).collect();
+        fl
+    }
+
+    /// 経路の各点で必要な最低の高さを決める (郊外で低くなるぶんは plan 側の倍率で)
+    fn build_floor(&mut self, geo: &CityGeometry, suburb: &dyn Fn(f32, f32) -> f32) {
+        let n = self.path.len();
+        let mut need = vec![0.0f32; n];
+        for (i, nd) in need.iter_mut().enumerate() {
+            let p = self.path[i];
+            let tg = self.tangent(i as f32 * FDS);
+            let side = [-tg[1], tg[0]];
+            let mut m = 0.0f32;
+            for b in [0.0, 0.9, -0.9] {
+                let q = [p[0] + side[0] * b, p[1] + side[1] * b];
+                m = m.max(geo.roof_at(q[0], q[1]) * suburb(q[0], q[1]));
+            }
+            // 少し先 (経路に沿って。曲がり角の先も)
+            for a in [2.5f32, 5.0, 8.0] {
+                let q = self.pos(i as f32 * FDS + a);
+                m = m.max(geo.roof_at(q[0], q[1]) * suburb(q[0], q[1]));
+            }
+            // 屋上の上を飛ぶときは屋上が画面をふさがないよう高めに
+            *nd = if m > 0.05 { m + 4.5 } else { 0.0 };
+        }
+        // 手前から上がり始め (傾き 0.6)、越えたらゆっくり下りる (傾き 0.35)
+        for i in (0..n.saturating_sub(1)).rev() {
+            need[i] = need[i].max(need[i + 1] - 0.6 * FDS);
+        }
+        for i in 1..n {
+            need[i] = need[i].max(need[i - 1] - 0.35 * FDS);
+        }
+        self.floor = need;
+    }
+
+    fn at_s(&self, v: &[[f32; 2]], s: f32) -> [f32; 2] {
+        let f = (s / FDS).clamp(0.0, (v.len() - 1) as f32);
+        let i = (f.floor() as usize).min(v.len().saturating_sub(2));
+        let k = f - i as f32;
+        let (a, b) = (v[i], v[(i + 1).min(v.len() - 1)]);
+        [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]
+    }
+
+    fn floor_at(&self, s: f32) -> f32 {
+        if self.floor.is_empty() {
+            return 0.0;
+        }
+        let f = (s / FDS).clamp(0.0, (self.floor.len() - 1) as f32);
+        let i = (f.floor() as usize).min(self.floor.len().saturating_sub(2));
+        let k = f - i as f32;
+        self.floor[i] + (self.floor[(i + 1).min(self.floor.len() - 1)] - self.floor[i]) * k
+    }
+
+    fn pos(&self, s: f32) -> [f32; 2] {
+        self.at_s(&self.path, s)
+    }
+
+    fn tangent(&self, s: f32) -> [f32; 2] {
+        let (a, b) = (self.pos(s - 1.5), self.pos(s + 1.5));
+        let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+        let l = (dx * dx + dz * dz).sqrt().max(1e-4);
+        [dx / l, dz / l]
+    }
+
+    fn sample(&self, t: f64) -> (f32, [f32; 4]) {
+        let f = (t.max(0.0) / FDT).min((self.dist.len() - 1) as f64);
+        let i = (f.floor() as usize).min(self.dist.len().saturating_sub(2));
+        let k = (f - i as f64) as f32;
+        let j = (i + 1).min(self.dist.len() - 1);
+        let d = self.dist[i] + (self.dist[j] - self.dist[i]) * k;
+        let mut p = [0.0f32; 4];
+        for (n, v) in p.iter_mut().enumerate() {
+            *v = self.pose[i][n] + (self.pose[j][n] - self.pose[i][n]) * k;
+        }
+        (d, p)
+    }
+
+    /// 目の位置 (高さは建物を避けたあと)
+    fn eye(&self, t: f64, motion: f32) -> [f32; 3] {
+        let (s, p) = self.sample(t);
+        let c = self.pos(s);
+        let tg = self.tangent(s);
+        let side = [-tg[1], tg[0]];
+        // 山場は車線を縫うように左右へ
+        let sw = p[3].min(0.7) * (0.5 + 0.5 * motion) * (s * 0.11).sin();
+        let bob = 0.15 * (t as f32 * 0.9).sin() * (0.5 + motion);
+        let y = p[0].max(self.floor_at(s)) + bob;
+        [c[0] + side[0] * sw, y, c[1] + side[1] * sw]
+    }
+
+    /// 進む向き (時刻のまわりで平均する。曲がり角では少し先取りして、なめらかに向きを変える)
+    fn heading(&self, t: f64) -> [f32; 2] {
+        let mut h = [0.0f32; 2];
+        for k in -3..=6 {
+            let (s, _) = self.sample(t + k as f64 * 0.1);
+            let tg = self.tangent(s);
+            h[0] += tg[0];
+            h[1] += tg[1];
+        }
+        let l = (h[0] * h[0] + h[1] * h[1]).sqrt();
+        if l < 1e-3 {
+            let (s, _) = self.sample(t);
+            return self.tangent(s);
+        }
+        [h[0] / l, h[1] / l]
+    }
+
+    /// カメラ: 位置・注視点・上方向・画角
+    fn camera(&self, t: f64, motion: f32) -> ([f32; 3], [f32; 3], [f32; 3], f32) {
+        let (s, p) = self.sample(t);
+        let eye = self.eye(t, motion);
+        let tg = self.heading(t);
+        // 上下の動き (急降下では前へ落ちていくように見下ろす)
+        let e2 = self.eye(t + 0.25, motion);
+        let (s2, _) = self.sample(t + 0.25);
+        let vh = (s2 - s).max(0.05);
+        let climb = ((e2[1] - eye[1]) / vh).clamp(-3.0, 3.0);
+        // 上がるときは見上げない (空しか映らなくなる)。下りるときだけ前へ落ちるように見下ろす
+        let pitch = (p[1] + 0.8 * climb.min(0.0).atan()).clamp(-1.35, 1.2);
+        let fwd = norm([tg[0] * pitch.cos(), pitch.sin(), tg[1] * pitch.cos()]);
+        let look = add(eye, scale(fwd, 20.0));
+        // 曲がるときは内側へ傾く (バンク)
+        let (ta, tb) = (self.heading(t - 0.3), self.heading(t + 0.3));
+        let turn = (ta[0] * tb[1] - ta[1] * tb[0]).clamp(-1.0, 1.0);
+        let side = [-tg[1], 0.0, tg[0]];
+        let roll = (turn * 0.35).clamp(-0.25, 0.25) + 0.06 * p[3] * (s * 0.11).cos();
+        let up = if fwd[1].abs() > 0.97 { [tg[0], 0.0, tg[1]] } else { norm(add([0.0, 1.0, 0.0], scale(side, roll))) };
+        (eye, look, up, p[2])
+    }
+}
+
+// ───────────────────────── 歌詞の置き場所 ─────────────────────────
+
+/// 歌詞の板の上の、見えるかを調べる点 (板の中の割合。横 12 × 縦 3。細いビルが文字の前に立っていても見逃さない間隔)
+const PROBE_COLS: usize = 12;
+const LYRIC_PROBES: [[f32; 2]; PROBE_COLS * 3] = {
+    let mut v = [[0.0f32; 2]; PROBE_COLS * 3];
+    let mut i = 0;
+    while i < PROBE_COLS * 3 {
+        let (c, r) = (i % PROBE_COLS, i / PROBE_COLS);
+        v[i] = [0.06 + 0.88 * c as f32 / (PROBE_COLS - 1) as f32, 0.2 + 0.3 * r as f32];
+        i += 1;
+    }
+    v
+};
+
+/// あるカメラから見た 1 枚の板の見え方
+struct ViewCheck {
+    eye: [f32; 3],
+    vp: [[f32; 4]; 4],
+    w: f32,
+    h: f32,
+}
+
+impl CityPlan {
+    /// 撮り方 (ショット) とカメラ。画角や傾きのショットごとのばらつきまで入れる (キックの揺れは入れない)
+    fn base_view(&self, geo: &CityGeometry, shot: &Shot, t: f64, motion: f32) -> ([f32; 3], [f32; 3], [f32; 3], f32) {
+        let (eye, look, mut up, mut fov) = self.camera(geo, shot, t, motion);
+        if matches!(shot.kind, ShotKind::Orbit | ShotKind::DroneFlyover | ShotKind::Establish | ShotKind::DroneRise) {
+            fov *= 0.75 + 0.55 * hash01(shot.seed, 31);
+            if hash01(shot.seed, 32) < 0.35 {
+                let fwd = norm(sub(look, eye));
+                let side = norm(cross(fwd, up));
+                up = norm(add(up, scale(side, (hash01(shot.seed, 33) - 0.5) * 0.6)));
+            }
+        }
+        (eye, look, up, fov)
+    }
+
+    fn shot_at(&self, t: f64) -> Shot {
+        let i = self.shots.partition_point(|s| s.start <= t).saturating_sub(1);
+        self.shots.get(i).cloned().unwrap_or(Shot { start: 0.0, end: 8.0, kind: ShotKind::Establish, seed: self.seed, scan: 0, pivot: 0.0, lift: 0.0 })
+    }
+
+    /// 板の上の調べる点 (投影の板は真下の屋上の高さ)
+    fn lyric_probes(&self, geo: &CityGeometry, wall: &LyricWall) -> [[f32; 3]; PROBE_COLS * 3] {
+        LYRIC_PROBES.map(|q| {
+            let mut p = add(wall.origin, add(scale(wall.right, wall.width * q[0]), scale(wall.up, wall.height * q[1])));
+            if wall.drape {
+                p[1] = geo.roof_at(p[0], p[2]) * self.suburb_scale(p[0], p[2]) + 0.12;
+            }
+            p
+        })
+    }
+
+    /// 目から点まで、手前の建物にさえぎられていないか (`skip`: 点の手前のこの長さは調べない。壁に刻むときの自分の壁)
+    fn unblocked(&self, geo: &CityGeometry, eye: [f32; 3], p: [f32; 3], skip: f32) -> bool {
+        let d = sub(p, eye);
+        let l = len(d);
+        if l < 1.5 {
+            return true;
+        }
+        // 細いビルを飛ばさない細かさで (屋上の地図は 0.5 単位)
+        let n = (l / 0.4).clamp(8.0, 256.0) as usize;
+        for k in 1..n {
+            let u = k as f32 / n as f32;
+            // 板のすぐ手前 (自分の壁や屋上) は調べない
+            if l * (1.0 - u) < skip {
+                break;
+            }
+            let q = add(eye, scale(d, u));
+            if geo.roof_at(q[0], q[2]) * self.suburb_scale(q[0], q[2]) > q[1] + 0.1 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 1 つのカメラから見た読みやすさ (0..1)。文字の板がほぼ全部、画面の中に隠れずに見えていなければ 0
+    fn lyric_score(&self, geo: &CityGeometry, wall: &LyricWall, probes: &[[f32; 3]; PROBE_COLS * 3], v: &ViewCheck) -> f32 {
+        // 空中の幕は、ビルの中に食い込んでいたら使わない (食い込んだ所の文字はビルの面に隠れる)
+        let on_wall = wall.is_wall();
+        if !on_wall && probes.iter().any(|p| geo.roof_at(p[0], p[2]) * self.suburb_scale(p[0], p[2]) > p[1] - 0.3) {
+            return 0.0;
+        }
+        let skip = if on_wall { 1.2 } else { 0.3 };
+        let mut seen = 0;
+        for p in probes {
+            let Some(s) = project(&v.vp, *p, v.w, v.h) else { continue };
+            if s[0] < v.w * 0.04 || s[0] > v.w * 0.96 || s[1] < v.h * 0.06 || s[1] > v.h * 0.94 {
+                continue;
+            }
+            if self.unblocked(geo, v.eye, *p, skip) {
+                seen += 1;
+            }
+        }
+        // ほぼ全部 (1 つ欠けるまで) 見えていること
+        if seen + 1 < LYRIC_PROBES.len() {
+            return 0.0;
+        }
+        let at = |x: f32, y: f32| add(wall.origin, add(scale(wall.right, wall.width * x), scale(wall.up, wall.height * y)));
+        let (Some(l), Some(r), Some(b), Some(t)) =
+            (project(&v.vp, at(0.1, 0.5), v.w, v.h), project(&v.vp, at(0.9, 0.5), v.w, v.h), project(&v.vp, at(0.5, 0.2), v.w, v.h), project(&v.vp, at(0.5, 0.8), v.w, v.h))
+        else {
+            return 0.0;
+        };
+        let pw = ((r[0] - l[0]).powi(2) + (r[1] - l[1]).powi(2)).sqrt();
+        let ph = ((t[0] - b[0]).powi(2) + (t[1] - b[1]).powi(2)).sqrt();
+        // 文字が左右反転して見えないよう、右へ読める向きか
+        // 小さすぎて読めない (画面の幅の 18% 未満) ものも使わない
+        if r[0] < l[0] || pw < v.w * 0.18 || ph < v.h * 0.03 {
+            return 0.0;
+        }
+        (pw / (v.w * 0.35)).min(1.0) * (ph / (v.h * 0.06)).min(1.0) * if seen == LYRIC_PROBES.len() { 1.0 } else { 0.85 }
+    }
+
+    fn view_check(&self, geo: &CityGeometry, t: f64, size: (f32, f32), motion: f32) -> (ViewCheck, [f32; 3], [f32; 3], f32) {
+        let (w, h) = (size.0.max(1.0), size.1.max(1.0));
+        let shot = self.shot_at(t);
+        let (eye, look, up, fov) = self.base_view(geo, &shot, t, motion);
+        let vp = mat_mul(&perspective(fov, w / h, 0.25, FAR), &look_at(eye, look, up));
+        (ViewCheck { eye, vp, w, h }, norm(sub(look, eye)), up, fov)
+    }
+
+    /// 歌詞の行を刻む場所: 行の頭から (同じショットの間) カメラから見えていて、手前のビルに隠れず、読める大きさに映る壁か空中の幕。
+    /// 長く見え続ける場所ほど優先し、1 秒も見えない場所は選ばない。どこも見えなければ None (見えない所には刻まない)
+    pub fn lyric_place(&self, geo: &CityGeometry, t0: f64, t1: f64, size: (f32, f32), motion: f32) -> Option<LyricWall> {
+        let shot = self.shot_at(t0);
+        let t1 = t1.min(shot.end - 0.05).max(t0 + 0.05);
+        // 0.5 秒ごと (4〜12 回) に、その時刻のカメラから見えるかを調べる
+        let n = (((t1 - t0) / 0.5).ceil() as usize + 1).clamp(4, 12);
+        let views: Vec<(ViewCheck, [f32; 3], [f32; 3], f32)> = (0..n).map(|k| self.view_check(geo, t0 + (t1 - t0) * k as f64 / (n - 1) as f64, size, motion)).collect();
+        let (w, h) = (size.0.max(1.0), size.1.max(1.0));
+        let span = 2.0 * WORLD;
+        let mut cands: Vec<LyricWall> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (vi, (v, fwd, up, fov)) in views.iter().enumerate() {
+            let cam = v.eye;
+            // 見下ろしているとき: 画面の中ほどの街の上に、光の文字を水平に浮かべる (屋上より少し上なので手前のビルに隠れない)
+            if fwd[1] < -0.25 && vi % 2 == 0 {
+                let k = -cam[1] / fwd[1];
+                let hit = add(cam, scale(*fwd, k * 0.92));
+                let side = norm(cross(*fwd, *up));
+                let su = cross(side, *fwd);
+                let side = norm([side[0], 0.0, side[2]]);
+                let upd = norm([su[0], 0.0, su[2]]);
+                let width = (0.6 * 2.0 * k * (fov * 0.5).tan() * (w / h)).clamp(12.0, 160.0);
+                let height = width * 0.5;
+                let mut top = 0.0f32;
+                for i in 0..7 {
+                    for j in 0..4 {
+                        let p = add(hit, add(scale(side, width * (i as f32 / 6.0 - 0.5)), scale(upd, height * (j as f32 / 3.0 - 0.5))));
+                        top = top.max(geo.roof_at(p[0], p[2]) * self.suburb_scale(p[0], p[2]));
+                    }
+                }
+                let y = top + 0.8;
+                if cam[1] > y + 8.0 {
+                    let origin = [hit[0] - side[0] * width * 0.5 - upd[0] * height * 0.5, y, hit[2] - side[2] * width * 0.5 - upd[2] * height * 0.5];
+                    cands.push(LyricWall { origin, right: side, up: upd, width, height, drape: false });
+                }
+            }
+            // 行く手の空に、こちらを向いた光の看板 (通りを低く飛ぶときなど、こちらを向いた壁が無いとき用)。
+            // 足元は周りの屋上より上なので、近づくにつれて大きくなる
+            if vi == 0 || vi == n / 2 {
+                let fh = norm([fwd[0], 0.0, fwd[2]]);
+                let right = [-fh[2], 0.0, fh[0]];
+                for dd in [45.0f32, 70.0] {
+                    let c = add(cam, scale(fh, dd));
+                    let width = (0.5 * 2.0 * dd * (fov * 0.5).tan() * (w / h)).clamp(20.0, 80.0);
+                    let height = width * 0.3;
+                    let mut top = 0.0f32;
+                    for i in 0..9 {
+                        for back in [-4.0f32, 0.0, 4.0] {
+                            let p = add(add(c, scale(right, width * (i as f32 / 8.0 - 0.5))), scale(fh, back));
+                            top = top.max(geo.roof_at(p[0], p[2]) * self.suburb_scale(p[0], p[2]));
+                        }
+                    }
+                    let origin = [c[0] - right[0] * width * 0.5, top + 1.0, c[2] - right[2] * width * 0.5];
+                    cands.push(LyricWall { origin, right, up: [0.0, 1.0, 0.0], width, height, drape: false });
+                }
+            }
+            // 行く手の空中に、カメラの方を向いた光の幕 (飛んでいる先は空いているので隠れにくい)。
+            // 見下ろしていても、幕は進む向きの少し下に置く
+            if vi == 0 {
+                let fh = norm([fwd[0], 0.0, fwd[2]]);
+                let mut spots: Vec<[f32; 3]> = [16.0f32, 22.0, 30.0].iter().map(|&dd| add(cam, add(scale(fh, dd), [0.0, (fwd[1] * dd).max(-dd * 0.2), 0.0]))).collect();
+                // 視線の上、または画面の上寄り (前へ進むと画面の下へ流れていくので、上寄りに置くと長く見える)
+                for lift in [0.0f32, 0.18, 0.32] {
+                    let dir = norm(add(*fwd, scale(*up, lift)));
+                    for dd in [16.0f32, 24.0, 34.0, 48.0, 66.0, 90.0] {
+                        spots.push(add(cam, scale(dir, dd)));
+                    }
+                }
+                let mut spots: Vec<([f32; 3], f32)> = spots.into_iter().map(|c| (c, 0.38)).collect();
+                // 速く飛ぶとき用: 進む向きの遠くに小さめに (近づきながら大きくなり、くぐり抜ける)
+                for dd in [50.0f32, 70.0, 95.0] {
+                    spots.push((add(cam, add(scale(fh, dd), [0.0, (fwd[1] * dd).max(-dd * 0.12), 0.0])), 0.2));
+                }
+                for (c, k) in spots {
+                    let nrm = norm(sub(cam, c));
+                    let right = norm(cross(scale(nrm, -1.0), *up));
+                    let upv = cross(right, scale(nrm, -1.0));
+                    let dist = len(sub(cam, c));
+                    // 近づくと大きくなるので、はじめは画面の 4 割弱
+                    let width = k * 2.0 * dist * (fov * 0.5).tan() * (w / h);
+                    let height = width * 0.28;
+                    let origin = sub(c, add(scale(right, width * 0.5), scale(upv, height * 0.5)));
+                    if c[1] - height * 0.5 > geo.roof_at(c[0], c[2]) * self.suburb_scale(c[0], c[2]) + 0.5 {
+                        cands.push(LyricWall { origin, right, up: upv, width, height, drape: false });
+                    }
+                }
+            }
+            for (bi, b) in geo.walls.iter().enumerate() {
+                let (cx, cz) = ((b[0] + b[1]) * 0.5, (b[2] + b[3]) * 0.5);
+                let (ox, oz) = (((cam[0] - cx) / span).round() * span, ((cam[2] - cz) / span).round() * span);
+                // 郊外で低くなるぶんも入れた高さ
+                let top = b[4] * self.suburb_scale(cx + ox, cz + oz);
+                if top < 3.0 {
+                    continue;
+                }
+                let faces = [
+                    ([b[0], b[2]], [b[1], b[2]], [0.0, -1.0]),
+                    ([b[1], b[2]], [b[1], b[3]], [1.0, 0.0]),
+                    ([b[1], b[3]], [b[0], b[3]], [0.0, 1.0]),
+                    ([b[0], b[3]], [b[0], b[2]], [-1.0, 0.0]),
+                ];
+                for (fi, (a, c, nrm)) in faces.into_iter().enumerate() {
+                    let fw = ((c[0] - a[0]).powi(2) + (c[1] - a[1]).powi(2)).sqrt();
+                    if fw < 3.0 {
+                        continue;
+                    }
+                    let mid = [(a[0] + c[0]) * 0.5 + ox, top * 0.45, (a[1] + c[1]) * 0.5 + oz];
+                    let d = sub(cam, mid);
+                    let dist = len(d);
+                    if !(6.0..=110.0).contains(&dist) || (nrm[0] * d[0] + nrm[1] * d[2]) / dist < 0.35 {
+                        continue;
+                    }
+                    let Some(p) = project(&v.vp, mid, w, h) else { continue };
+                    if p[0] < 0.0 || p[0] > w || p[1] < 0.0 || p[1] > h {
+                        continue;
+                    }
+                    if !seen.insert((bi, fi, ox as i32, oz as i32)) {
+                        continue;
+                    }
+                    let nn = [nrm[0], 0.0, nrm[1]];
+                    let upv = [0.0, 1.0, 0.0];
+                    let right = cross(scale(nn, -1.0), upv);
+                    let l = if dot(sub([c[0], 0.0, c[1]], [a[0], 0.0, a[1]]), right) > 0.0 { a } else { c };
+                    let height = (top * 0.45).min(fw * 0.45).max(1.0);
+                    let y0 = (top * 0.5 - height * 0.5).clamp(0.5, (top - height - 0.3).max(0.5));
+                    let origin = add([l[0] + ox, y0, l[1] + oz], add(scale(right, fw * 0.06), scale(nn, 0.06)));
+                    cands.push(LyricWall { origin, right, up: upv, width: fw * 0.88, height, drape: false });
+                }
+            }
+        }
+        let mut best: Option<(f32, LyricWall)> = None;
+        for c in cands {
+            let probes = self.lyric_probes(geo, &c);
+            // 行の頭で見えていなければ使わない
+            let first = self.lyric_score(geo, &c, &probes, &views[0].0);
+            if first <= 0.0 {
+                continue;
+            }
+            // 行の頭から続けて見えている長さ (途中で隠れたら、そこで別の場所へ刻み直す)
+            let mut sum = first;
+            let mut run = 1;
+            for v in &views[1..] {
+                let s = self.lyric_score(geo, &c, &probes, &v.0);
+                if s <= 0.0 {
+                    break;
+                }
+                sum += s;
+                run += 1;
+            }
+            let step = (t1 - t0) / (n - 1) as f64;
+            // 1 秒 (行が短ければ行の終わりまで) は見えていること
+            if (run - 1) as f64 * step < 1.0f64.min(t1 - t0) - 1e-3 {
+                continue;
+            }
+            let cover = run as f32 / n as f32;
+            // 空中の幕より、ビルの壁に刻むほうを少し優先する
+            let on_wall = c.is_wall();
+            let score = sum / n as f32 * cover * if on_wall { 1.0 } else { 0.8 };
+            if best.as_ref().is_none_or(|b| score > b.0) {
+                best = Some((score, c));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// 今のカメラから、刻んだ歌詞が読めるか
+    pub fn lyric_visible(&self, geo: &CityGeometry, wall: &LyricWall, t: f64, size: (f32, f32), motion: f32) -> bool {
+        let (v, ..) = self.view_check(geo, t, size, motion);
+        let probes = self.lyric_probes(geo, wall);
+        self.lyric_score(geo, wall, &probes, &v) > 0.0
     }
 }
 
@@ -2093,6 +2753,19 @@ mod tests {
             assert!(!g.landmarks.is_empty());
             assert!(g.faces.len().is_multiple_of(3));
         }
+    }
+
+    #[test]
+    fn visible_tiles_cover_view_to_the_fog() {
+        // 高い所から +x の遠くを見る: 霞が遠いので 2 区画より先まで敷き、背後 (-x) の区画は描かない
+        let eye = [0.0f32, 60.0, 0.0];
+        let vp = mat_mul(&perspective(0.9, 16.0 / 9.0, 0.25, FAR), &look_at(eye, [100.0, 20.0, 0.0], [0.0, 1.0, 0.0]));
+        let u = CityUniform { view_proj: vp, cam: [eye[0], eye[1], eye[2], 1.0], look: [1.0, 0.0, 0.0, 300.0], ..Default::default() };
+        let tiles = visible_tiles(&u, 40.0);
+        assert!(tiles.iter().any(|t| t.0 >= 4), "{tiles:?}");
+        assert!(!tiles.iter().any(|t| t.0 <= -2), "{tiles:?}");
+        assert!(tiles.contains(&(0, 0)));
+        assert!(tiles.len() <= MAX_TILES);
     }
 
     #[test]
