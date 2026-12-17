@@ -1744,6 +1744,38 @@ fn file_stem(p: &Path) -> &str {
     p.file_stem().and_then(|s| s.to_str()).unwrap_or("")
 }
 
+/// タイトルバー・タスクバー・Alt+Tab に出るアイコンを付ける。
+/// Windows では exe に埋め込んだアイコン (build.rs) を画面の拡大率に合った大きさで読む。
+fn set_window_icon(w: &Window) {
+    #[cfg(windows)]
+    {
+        use winit::dpi::PhysicalSize;
+        use winit::platform::windows::{IconExtWindows, WindowExtWindows};
+        use winit::window::Icon;
+        let px = |base: f64| {
+            let n = (base * w.scale_factor()).round() as u32;
+            Some(PhysicalSize::new(n, n))
+        };
+        if let Ok(small) = Icon::from_resource(1, px(16.0)) {
+            w.set_window_icon(Some(small));
+        }
+        if let Ok(big) = Icon::from_resource(1, px(32.0)) {
+            w.set_taskbar_icon(Some(big));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        static PNG: &[u8] = include_bytes!("../assets/icon/lucid-64.png");
+        if let Ok(img) = image::load_from_memory_with_format(PNG, image::ImageFormat::Png) {
+            let img = img.into_rgba8();
+            let (iw, ih) = img.dimensions();
+            if let Ok(icon) = winit::window::Icon::from_rgba(img.into_raw(), iw, ih) {
+                w.set_window_icon(Some(icon));
+            }
+        }
+    }
+}
+
 impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -1761,6 +1793,7 @@ impl ApplicationHandler<AppEvent> for App {
             _ => {}
         }
         let window = Arc::new(el.create_window(attrs).expect("ウィンドウを作れません"));
+        set_window_icon(&window);
         self.display = Some(el.owned_display_handle());
         let perf = &self.cfg.performance;
         match pollster::block_on(Renderer::new(window.clone(), el.owned_display_handle(), &perf.gpu, perf.vsync)) {
