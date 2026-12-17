@@ -1495,6 +1495,7 @@ mod preview_tests {
                     default_view: ViewMode::Home,
                     toast: None,
                     fps: None,
+                    chrome: crate::gui::WindowChrome { custom: true, maximized: false, focused: true, fullscreen: false },
                 };
                 for _ in 0..3 {
                     let raw = egui::RawInput {

@@ -166,6 +166,16 @@ pub enum UiAction {
     CancelLoad,
     /// 枠のないウィンドウをドラッグで動かす
     DragWindow,
+    /// 独自のタイトルバーのボタン
+    MinimizeWindow,
+    ToggleMaximize,
+    CloseWindow,
+    /// ウィンドウの端をドラッグして大きさを変える
+    ResizeWindow(winit::window::ResizeDirection),
+    /// タイトルバーの右クリックで Windows のウィンドウメニューを出す (位置は egui の座標)
+    WindowMenu([f32; 2]),
+    /// ウィンドウの枠: "custom" (Lucid の枠) | "system" (OS 標準)
+    SetWindowFrame(String),
     ToggleOffline,
     Reanalyze,
 }
