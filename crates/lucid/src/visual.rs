@@ -505,6 +505,8 @@ pub struct CityLyric {
     pub wall: LyricWall,
     /// この壁に刻んだ時刻 (置き場所が遅れて見つかったときは、ここから浮かび上がる)
     pub shown_at: f64,
+    /// 刻んだときのカメラの位置 (ここからの動きに合わせて、歌詞を少し動かす)
+    pub eye0: [f32; 3],
 }
 
 impl VisualState {
@@ -710,7 +712,8 @@ impl VisualState {
         let same = self.city_lyric.as_ref().is_some_and(|c| c.key == key);
         let retry = self.city_lyric_miss.is_none_or(|(k, tm)| k != key || t - tm > 0.5 || t < tm);
         if !same && retry {
-            self.city_lyric = plan.lyric_place(geo, t, end, size, motion).map(|wall| CityLyric { key, text: text.clone(), wall, shown_at: t });
+            let eye0 = plan.eye_at(geo, t, size, motion);
+            self.city_lyric = plan.lyric_place(geo, t, end, size, motion).map(|wall| CityLyric { key, text: text.clone(), wall, shown_at: t, eye0 });
             self.city_lyric_miss = if self.city_lyric.is_none() { Some((key, t)) } else { None };
         }
         let Some(c) = self.city_lyric.as_ref().filter(|c| c.key == key) else {
@@ -722,6 +725,10 @@ impl VisualState {
         let reveal = ((t - start) / ((end - start) * 0.4).clamp(0.2, 1.2)).clamp(0.0, 1.0) as f32;
         let alpha = (((t - c.shown_at.max(start)) / 0.15).min((end - t) / 0.35)).clamp(0.0, 1.0) as f32;
         f.uniform.lyric = [reveal, alpha, 0.0, 0.0];
+        let (dm, s) = CityPlan::lyric_motion(&c.wall, c.eye0, plan.eye_at(geo, t, size, motion), t - c.shown_at);
+        let pv = c.wall.center();
+        f.uniform.lyric_move = [dm[0], dm[1], dm[2], s];
+        f.uniform.lyric_pivot = [pv[0], pv[1], pv[2], 0.0];
     }
 
     #[cfg(test)]

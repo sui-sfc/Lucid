@@ -40,8 +40,12 @@ struct CityU {
     // 飛行ルート: 向き x, z, 郊外の始まり, 夜明け
     route: vec4<f32>,
     inv_view_proj: mat4x4<f32>,
-    // 区画を敷く中心 (CPU だけが使う)
+    // 区画を敷く中心 (xy は CPU だけが使う), z = 今の光の強さ
     focus: vec4<f32>,
+    // 歌詞をカメラに合わせて動かす量 (ワールド xyz), 大きさの倍率
+    lyric_move: vec4<f32>,
+    // 歌詞の大きさを変えるときの中心 (ワールド xyz)
+    lyric_pivot: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> c: CityU;
@@ -410,6 +414,9 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
     if (kind > 4.5) {
         // 壁の歌詞: 左から現れ、現れた直後は白く、そのあと走査光の色で静かに瞬く
         let u = v.x;
+        // カメラに合わせて動き、近づいても大きくなりすぎないよう縮む
+        let s = max(c.lyric_move.w, 0.05);
+        world = tiled(c.lyric_pivot.xyz + (p.xyz - c.lyric_pivot.xyz) * s + c.lyric_move.xyz);
         let edge = c.lyric.x - u;
         if (edge < 0.0 || c.lyric.y < 0.01) {
             return o;
@@ -419,7 +426,7 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
         col = mix(c.col_scan.rgb * 2.0 * tw, vec3<f32>(1.0, 0.97, 0.9) * 2.6, fresh) * c.lyric.y;
         // 点の大きさは点の間隔 (ワールド) を画面に映した大きさに合わせる (字がつぶれず、すき間も空かない)
         let cl0 = c.view_proj * vec4<f32>(world, 1.0);
-        let cl1 = c.view_proj * vec4<f32>(world + vec3<f32>(0.0, v.y * 3.0, 0.0), 1.0);
+        let cl1 = c.view_proj * vec4<f32>(world + vec3<f32>(0.0, v.y * 3.0 * s, 0.0), 1.0);
         if (cl0.w > 0.3 && cl1.w > 0.3) {
             size = clamp(length(to_px(cl1) - to_px(cl0)) * 0.45, 0.7, 6.0);
         }
