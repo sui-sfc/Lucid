@@ -1,0 +1,26 @@
+# Third-party licenses
+
+Lucid の実行ファイルに組み込まれている Rust クレートとそのライセンス全文です。
+このファイルは [cargo-about](https://github.com/EmbarkStudios/cargo-about) で自動生成しています (`cargo about generate about.hbs -o THIRD_PARTY_LICENSES.md`)。手で編集しないでください。
+
+## 概要
+
+{{#each overview}}
+- {{{name}}} ({{count}})
+{{/each}}
+
+## ライセンス全文
+
+{{#each licenses}}
+### {{{name}}}
+
+使用しているクレート:
+{{#each used_by}}
+- [{{crate.name}} {{crate.version}}]({{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}})
+{{/each}}
+
+```
+{{{text}}}
+```
+
+{{/each}}

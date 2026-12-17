@@ -6,6 +6,7 @@ members = ["crates/lucid-core", "crates/lucid"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+authors = ["sui-sfc"]
 
 [workspace.dependencies]
 anyhow = "1"
