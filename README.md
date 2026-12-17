@@ -50,17 +50,19 @@ SCAN CITY のほかに、歌詞の言葉から選んだ形を 3D の線で描く
 
 ## プレイヤーとしての画面
 
-ライブラリや設定は使いやすさを優先し、映像を見る **Visual Stage** は UI を極力消しています。Stage の UI はマウスを止めると消え、表示モードは Standard / Immersive (端にカーソルを寄せたときだけ UI を出す) / Fullscreen / Desktop (枠のない小さな常時最前面ウィンドウ) から選べます。
+ライブラリや設定は使いやすさを優先し、映像を見る **Visual Stage** は UI を極力消しています。Stage の UI はマウスを止めると消え、表示モードは 標準 / 没入 (端にカーソルを寄せたときだけ UI を出す) / 全画面 / 小窓 (枠のない小さな常時最前面ウィンドウ) から選べます (Settings › ディスプレイ)。
 
 | Home (映像を背景に、再生中の曲と最近の曲) | Visual Stage (操作 UI を表示中) |
 |---|---|
 | ![home](docs/images/home.jpg) | ![stage](docs/images/stage.jpg) |
 | Library (Cyberpunk テーマ) | Visual Score (曲の構造・コード・歌詞・演出のタイムライン) |
 | ![library](docs/images/library_grid_cyberpunk.jpg) | ![visual score](docs/images/score.jpg) |
+| Settings (ディスプレイ設定) | |
+| ![settings](docs/images/settings.jpg) | |
 
 - **Library**: SQLite に保存。複数フォルダ・解析状態 (未解析 / 解析中 / 解析済み / 歌詞なし / 解析失敗)・検索・並べ替え・絞り込み・リスト / グリッド / アルバム表示・再生キュー。アルバムアートは埋め込み画像か `cover.jpg` などから表示し、未解析の曲は裏で順に解析しておきます。「歌詞ファイルがある曲だけを取り込む」設定もあります
 - **Visual Score**: 曲のエネルギー・曲構造・コード・歌詞・感情・配色・演出をタイムラインで見られ、クリックでその位置へ移動できます
-- **Settings**: FPS の上限・垂直同期・ブルーム・使う GPU・音声バッファ・出力デバイス・解析キャッシュ、歌詞フォルダと言語、AI のプロバイダと LLM に送るデータ (歌詞は必須、曲の解析結果は選択可。曲名・ファイル・音声は送らない)、UI のテーマ (Standard / Cyberpunk) と表示言語 (日本語 / English)
+- **Settings**: ディスプレイ (起動時のウィンドウ・全画面にするモニター・ウィンドウの枠・ステージの表示モード・文字の大きさ・FPS の上限・垂直同期)、ブルーム・使う GPU・音声バッファ・出力デバイス・解析キャッシュ、歌詞フォルダと言語、AI のプロバイダと LLM に送るデータ (歌詞は必須、曲の解析結果は選択可。曲名・ファイル・音声は送らない)、UI のテーマ (Standard / Cyberpunk) と表示言語 (日本語 / English)
 
 ## ダウンロード
 
