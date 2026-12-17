@@ -221,3 +221,11 @@ docs/
 - [x] 表示言語の切り替え (自動 / 日本語 / English)
 - 外部プレイヤー連携は当面行いません
 - 詳細は [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) の 14 章
+
+## ライセンス
+
+[MIT License](LICENSE) © 2026 sui-sfc
+
+作者 (sui-sfc) の著作権表示とライセンス文を残せば、商用・非商用を問わず自由に使用・改変・再配布できます。
+
+使用しているライブラリ・フォント・サービス・素材は [CREDITS.md](CREDITS.md)、依存クレートのライセンス全文は [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) にあります。
