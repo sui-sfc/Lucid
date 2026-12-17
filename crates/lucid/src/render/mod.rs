@@ -799,10 +799,23 @@ impl Renderer {
         if let Some(g) = gui {
             self.core.upload_gui_textures(g);
         }
+        // Resized が届く前にウィンドウの大きさが変わっていたら (最大化の直後など) 先に合わせる。
+        // egui はウィンドウの今の大きさで切り抜き範囲を作るので、描画面が古い大きさのままだと食い違う
+        let ws = self.window.inner_size();
+        if (ws.width, ws.height) != (self.config.width, self.config.height) {
+            self.resize(ws.width, ws.height);
+        }
         let acquired = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => Some(f),
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                // 受け取った画像を手放してから作り直す。持ったまま configure すると wgpu が止まる
+                // (最大化で落ちていた原因)
+                drop(f);
+                self.surface.configure(&self.core.device, &self.config);
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.core.device, &self.config);
                 None
             }
@@ -1495,6 +1508,7 @@ mod preview_tests {
                     default_view: ViewMode::Home,
                     toast: None,
                     fps: None,
+                    chrome: crate::gui::WindowChrome { custom: true, maximized: false, focused: true, fullscreen: false },
                 };
                 for _ in 0..3 {
                     let raw = egui::RawInput {

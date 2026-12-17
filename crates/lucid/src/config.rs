@@ -335,9 +335,16 @@ pub struct GeneralConfig {
     pub ui_size: String,
     /// 文字の大きさをウィンドウの大きさに合わせる (既定オン。4K などで小さくなりすぎないように)
     pub ui_follow_window: bool,
+    /// ウィンドウの枠: "custom" (Lucid のタイトルバー) | "system" (OS 標準の枠)
+    pub window_frame: String,
 }
 
 impl GeneralConfig {
+    /// OS の枠を消して Lucid のタイトルバーを使うか
+    pub fn custom_frame(&self) -> bool {
+        self.window_frame != "system"
+    }
+
     /// 操作画面の拡大率。`logical` はウィンドウの大きさ (Windows の拡大率を除いた論理ピクセル)。
     /// ウィンドウに合わせるときは 1280×760 を等倍とし、大きくなるほど控えめに (0.75 乗で) 拡大する。
     pub fn ui_zoom(&self, logical: (f32, f32)) -> f32 {
@@ -358,7 +365,7 @@ impl GeneralConfig {
 
 impl Default for GeneralConfig {
     fn default() -> Self {
-        Self { default_view: "home".into(), window_mode: "remember".into(), window_size: None, resume_last: false, last_track: None, last_position: 0.0, language: "auto".into(), ui_size: "medium".into(), ui_follow_window: true }
+        Self { default_view: "home".into(), window_mode: "remember".into(), window_size: None, resume_last: false, last_track: None, last_position: 0.0, language: "auto".into(), ui_size: "medium".into(), ui_follow_window: true, window_frame: "custom".into() }
     }
 }
 

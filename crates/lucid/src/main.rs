@@ -28,7 +28,7 @@ mod wire_shapes;
 use audio_source::{AudioSource, LocalAudioSource};
 use i18n::tr;
 use config::{Config, MotionLevel, RepeatMode, UiTheme};
-use gui::{Gui, GuiInput, NowPlaying};
+use gui::{Gui, GuiInput, NowPlaying, WindowChrome};
 use library::{AUDIO_EXTS, AnalysisState, LibraryTrack, ScanResult};
 use library_db::{Folder, LibraryDb};
 use loader::{LoadEvent, LoadOptions, Loaded};
@@ -149,6 +149,10 @@ struct App {
     status: Option<String>,
     loading: bool,
     last_input: Instant,
+    /// ウィンドウが前面にあるか (独自のタイトルバーの文字色に使う)
+    focused: bool,
+    /// タイトルバーの閉じるボタンが押された (次の待ちで終了する)
+    quit_requested: bool,
     last_frame: Instant,
     /// ならした 1 フレームの時間 (ms、FPS 表示用)
     frame_ms: f32,
@@ -308,7 +312,7 @@ impl App {
             self.cfg.stage.desktop_size = [s.width, s.height];
             config::save_stage(&self.cfg.stage);
             w.set_window_level(WindowLevel::Normal);
-            w.set_decorations(true);
+            w.set_decorations(!self.cfg.general.custom_frame());
             w.set_min_inner_size(Some(LogicalSize::new(720.0, 480.0)));
             let _ = w.request_inner_size(r.size);
             if let Some(p) = r.pos {
@@ -566,6 +570,15 @@ impl App {
     }
 
     /// 終了時に、ウィンドウの大きさと再生中の曲を覚えておく。
+    /// 設定と再生位置を保存して終わる。
+    fn quit(&mut self, el: &ActiveEventLoop) {
+        if self.volume_dirty {
+            self.flush_audio_prefs();
+        }
+        self.save_session();
+        el.exit();
+    }
+
     fn save_session(&mut self) {
         if self.desktop_restore.is_some() {
             // Desktop の小窓のまま閉じたときは、小窓の位置を覚えて元の大きさは変えない
@@ -1135,6 +1148,39 @@ impl App {
                     let _ = w.drag_window();
                 }
             }
+            UiAction::MinimizeWindow => {
+                if let Some(w) = &self.window {
+                    w.set_minimized(true);
+                }
+            }
+            UiAction::ToggleMaximize => {
+                if let Some(w) = &self.window {
+                    w.set_maximized(!w.is_maximized());
+                }
+            }
+            UiAction::CloseWindow => self.quit_requested = true,
+            UiAction::ResizeWindow(d) => {
+                if let Some(w) = &self.window {
+                    let _ = w.drag_resize_window(d);
+                }
+            }
+            UiAction::WindowMenu([x, y]) => {
+                if let (Some(w), Some(g)) = (&self.window, &self.gui) {
+                    // egui の座標 → ウィンドウの物理ピクセル
+                    let k = g.zoom() as f64 * w.scale_factor();
+                    w.show_window_menu(winit::dpi::PhysicalPosition::new(x as f64 * k, y as f64 * k));
+                }
+            }
+            UiAction::SetWindowFrame(k) => {
+                self.cfg.general.window_frame = k;
+                config::save_general(&self.cfg.general);
+                // 小窓 (Desktop) の間は枠なしのまま。戻ったときに反映する
+                if self.desktop_restore.is_none()
+                    && let Some(w) = &self.window
+                {
+                    w.set_decorations(!self.cfg.general.custom_frame());
+                }
+            }
             UiAction::ToggleSendMusic => {
                 self.cfg.ai.send_music = !self.cfg.ai.send_music;
                 config::save_ai(&self.cfg.ai);
@@ -1552,6 +1598,12 @@ impl App {
                     default_view: self.default_view,
                     toast: self.ui.toast(),
                     fps: self.cfg.performance.show_fps.then(|| (1000.0 / self.frame_ms.max(0.01), self.frame_ms)),
+                    chrome: WindowChrome {
+                        custom: !window.is_decorated(),
+                        maximized: window.is_maximized(),
+                        focused: self.focused,
+                        fullscreen: window.fullscreen().is_some(),
+                    },
                 };
                 let out = g.run(&window, &input);
                 if let Some(r) = out.visual_rect {
@@ -1785,12 +1837,20 @@ impl ApplicationHandler<AppEvent> for App {
         let [w, h] = g.window_size.filter(|_| g.window_mode == "remember").unwrap_or([1280.0, 760.0]);
         let mut attrs = Window::default_attributes()
             .with_title("Lucid")
+            // 既定は OS の枠を消して Lucid のタイトルバーを描く (設定で Windows 標準に戻せる)
+            .with_decorations(!g.custom_frame())
             .with_inner_size(winit::dpi::LogicalSize::new(w.max(720.0), h.max(480.0)))
             .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 480.0));
         match g.window_mode.as_str() {
             "maximized" => attrs = attrs.with_maximized(true),
             "fullscreen" => attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None))),
             _ => {}
+        }
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            // 枠を消しても影と角丸 (Windows 11) は残す
+            attrs = attrs.with_undecorated_shadow(true).with_corner_preference(CornerPreference::Round);
         }
         let window = Arc::new(el.create_window(attrs).expect("ウィンドウを作れません"));
         set_window_icon(&window);
@@ -1876,13 +1936,8 @@ impl ApplicationHandler<AppEvent> for App {
             _ => false,
         };
         match event {
-            WindowEvent::CloseRequested => {
-                if self.volume_dirty {
-                    self.flush_audio_prefs();
-                }
-                self.save_session();
-                el.exit();
-            }
+            WindowEvent::CloseRequested => self.quit(el),
+            WindowEvent::Focused(f) => self.focused = f,
             WindowEvent::Resized(s) => {
                 if let Some(r) = self.renderer.as_mut() {
                     r.resize(s.width, s.height);
@@ -1924,6 +1979,11 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.quit_requested {
+            self.quit_requested = false;
+            self.quit(el);
+            return;
+        }
         let Some(w) = &self.window else { return };
         let limit = self.cfg.performance.fps_limit;
         if limit == 0 {
@@ -2086,6 +2146,8 @@ fn main() -> anyhow::Result<()> {
         status: None,
         loading: false,
         last_input: Instant::now(),
+        focused: true,
+        quit_requested: false,
         last_frame: Instant::now(),
         frame_ms: 16.7,
         rng_state: seed,

@@ -390,6 +390,13 @@ pub static EN: &[(&str, &str)] = &[
     ("波紋", "Ripples"),
     ("光跡", "Light trails"),
     ("年輪", "Tree rings"),
+    ("ウィンドウの枠", "Window frame"),
+    ("Lucid のデザイン", "Lucid style"),
+    ("Windows 標準", "Windows default"),
+    ("最小化", "Minimize"),
+    ("最大化する", "Maximize"),
+    ("元に戻す", "Restore"),
+    ("閉じる", "Close"),
 ];
 
 /// ソースに `tr("…")` の形で書かれていない (列挙型や解析の段階名から来る) キー
