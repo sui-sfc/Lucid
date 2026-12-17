@@ -543,14 +543,8 @@ fn relay_chunks(ln: &lucid_core::lyrics::LyricLine, start: f64, end: f64) -> Vec
         return out;
     }
     let mut parts: Vec<String> = ln.text.split_whitespace().map(str::to_string).collect();
-    if parts.len() == 1 {
-        let cs: Vec<char> = parts[0].chars().collect();
-        if cs.len() > 6 {
-            let n = cs.len().div_ceil(5);
-            let per = cs.len().div_ceil(n);
-            parts = cs.chunks(per).map(|c| c.iter().collect()).collect();
-        }
-    }
+    // 空白の無い長い語 (日本語など) は、意味の切れ目らしい所で 3〜7 文字ずつに分ける
+    parts = parts.into_iter().flat_map(|p| split_phrase(&p)).collect();
     // 2 文字以下の語 ("UP" など) は隣の語とまとめる (短い語だけが奥で小さく見えないように)
     let mut merged: Vec<String> = Vec::new();
     for p in parts {
@@ -579,6 +573,48 @@ fn add3(a: [f32; 3], d: [f32; 3], k: f32) -> [f32; 3] {
     [a[0] + d[0] * k, a[1] + d[1] * k, a[2] + d[2] * k]
 }
 
+/// 空白の無い 7 文字を超える語を、3〜7 文字ずつに分ける。切れ目は句読点の後、助詞などのひらがなの後で
+/// 漢字・カタカナが始まる所を選び、漢字どうし・カタカナどうしの間や、小さい字・長音の前では切らない
+fn split_phrase(p: &str) -> Vec<String> {
+    let cs: Vec<char> = p.chars().collect();
+    if cs.len() <= 7 {
+        return vec![p.to_string()];
+    }
+    let hira = |c: char| ('\u{3041}'..='\u{309F}').contains(&c);
+    let kata = |c: char| ('\u{30A0}'..='\u{30FF}').contains(&c);
+    let kanji = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c) || c == '々';
+    let score = |i: usize| -> i32 {
+        let (a, b) = (cs[i - 1], cs[i]);
+        if "ゃゅょぁぃぅぇぉっャュョァィゥェォッー、。！？!?".contains(b) {
+            return -100;
+        }
+        if "、。！？!?…".contains(a) {
+            return 4;
+        }
+        if hira(a) && (kanji(b) || kata(b)) {
+            return 3;
+        }
+        if "をにがはでとへのもや".contains(a) && hira(b) {
+            return 1;
+        }
+        if kanji(a) && kanji(b) || kata(a) && kata(b) {
+            return -50;
+        }
+        0
+    };
+    let mut out = Vec::new();
+    let mut s = 0;
+    while cs.len() - s > 7 {
+        let hi = (s + 7).min(cs.len() - 3);
+        let lo = (s + 3).min(hi);
+        let cut = (lo..=hi).max_by_key(|&i| score(i) * 10 - (i as i32 - (s as i32 + 5)).abs()).unwrap_or(hi);
+        out.push(cs[s..cut].iter().collect());
+        s = cut;
+    }
+    out.push(cs[s..].iter().collect());
+    out
+}
+
 /// 短い語を隣の語につなぐ。英字どうしは空白をはさみ、日本語などはそのままつなぐ
 fn join_word(a: &mut String, b: &str) {
     if a.chars().last().is_some_and(|c| c.is_ascii_alphanumeric()) && b.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
@@ -596,7 +632,8 @@ fn relay_panel(cam: &ProjCam, aspect: f32, text: &str) -> LyricWall {
     let mut w = cam.panel(aspect);
     let c = w.center();
     let wide = text.chars().filter(|c| !c.is_whitespace() && !c.is_ascii()).count();
-    if wide * 2 >= text.chars().filter(|c| !c.is_whitespace()).count().max(1) {
+    // 縦書きは見下ろしすぎていないときだけ (真上から見ると縦の看板は細長くつぶれる)
+    if wide * 2 >= text.chars().filter(|c| !c.is_whitespace()).count().max(1) && cam.fwd[1] > -0.45 {
         // 縦書き: 地平線 (画面の真ん中) から上の、画面の高さの 4 割強に収める。1 字は画面の高さの 16% まで
         let n = text.chars().filter(|c| !c.is_whitespace()).count().max(1) as f32;
         let screen_h = w.width * 2.0 / aspect.max(0.1);
@@ -1530,4 +1567,20 @@ fn unit_hash(i: u64, salt: u64) -> f32 {
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 29;
     (x >> 40) as f32 / (1u64 << 24) as f32
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::split_phrase;
+
+    /// 日本語の長い語は意味の切れ目で分ける (漢字の途中や小さい字の前で切らない)
+    #[test]
+    fn split_phrase_at_natural_breaks() {
+        assert_eq!(split_phrase("夜明けまで走り続けて"), ["夜明けまで", "走り続けて"]);
+        assert_eq!(split_phrase("光の街を越えていく"), ["光の街を", "越えていく"]);
+        assert_eq!(split_phrase("ネオンの海へ"), ["ネオンの海へ"]);
+        for p in split_phrase("もっと高く遠くへ行こうよ") {
+            assert!((3..=7).contains(&p.chars().count()), "{p}");
+        }
+    }
 }

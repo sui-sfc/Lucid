@@ -1035,8 +1035,7 @@ fn pipeline(
 
 /// 歌詞の行を、壁の面に並ぶ光の点にする (左から現れるよう、横の位置 0..1 を持たせる)。
 fn lyric_points(text_layer: &mut TextLayer, text: &str, wall: &crate::city::LyricWall, geo: &crate::city::CityGeometry) -> Vec<crate::city::CityPoint> {
-    // 日本語などの画数の多い字は細かい格子で (粗いと字がつぶれる)
-    let step = if !text.is_ascii() { 2 } else { 3 };
+    let step = 3;
     let (dots, tw, th) = if wall.vertical {
         // 縦書き: 1 字ずつ点にして、上から下へ積む
         let px = 64.0f32;
@@ -1104,8 +1103,22 @@ fn relay_points(text_layer: &mut TextLayer, words: &[crate::visual::RelayWord], 
         }
         let start = out.len();
         // 1 語は 1 枚の平面に刻む (壁や段差にまたがって字が割れない)
-        for b in lyric_points(text_layer, &w.text, &w.panel, geo) {
-            if let Some((q, k)) = crate::city::CityGeometry::project_on_plane(&w.cam, plane, [b.p[0], b.p[1], b.p[2]]) {
+        let pts: Vec<_> = lyric_points(text_layer, &w.text, &w.panel, geo)
+            .into_iter()
+            .filter_map(|b| crate::city::CityGeometry::project_on_plane(&w.cam, plane, [b.p[0], b.p[1], b.p[2]]).map(|(q, k)| (q, k, b)))
+            .collect();
+        // 縦書きは地面から浮かせる: 字の下端を、地面から 3 m か字の高さの 2 割の高いほうまで持ち上げる
+        // (谷間の低空や奥の地面に字の下が埋もれない)。立った面の上でまっすぐ上へずらすので、面からは外れない
+        let lift = if w.panel.vertical && plane.1[1].abs() < 0.5 && !pts.is_empty() {
+            let ymin = pts.iter().map(|p| p.0[1]).fold(f32::MAX, f32::min);
+            let ymax = pts.iter().map(|p| p.0[1]).fold(f32::MIN, f32::max);
+            (3.0f32.max((ymax - ymin) * 0.2) - ymin).max(0.0)
+        } else {
+            0.0
+        };
+        for (mut q, k, b) in pts {
+            q[1] += lift;
+            if q[1] >= 0.05 {
                 out.push(crate::city::CityPoint { p: [q[0], q[1], q[2], b.p[3]], v: [w.t0, b.v[1] * k, b.v[2], w.t1] });
             }
         }

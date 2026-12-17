@@ -16,8 +16,6 @@ pub struct CityPass {
     face_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     point_pipeline: wgpu::RenderPipeline,
-    /// 歌詞の後ろを暗く落とす
-    shadow_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bgl: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
@@ -164,15 +162,13 @@ impl CityPass {
         };
         let face_pipeline = mk("city_face", "vs_face", "fs_face", &[Some(face_layout)], darken, true);
         let line_pipeline = mk("city_line", "vs_line", "fs_line", &[Some(seg_layout)], additive, false);
-        let point_pipeline = mk("city_point", "vs_point", "fs_point", &[Some(point_layout.clone())], additive, false);
-        let shadow_pipeline = mk("city_lyric_shadow", "vs_lyric_shadow", "fs_lyric_shadow", &[Some(point_layout.clone())], darken, false);
+        let point_pipeline = mk("city_point", "vs_point", "fs_point", &[Some(point_layout)], additive, false);
         let sky_pipeline = mk("city_sky", "vs_sky", "fs_sky", &[], additive, false);
         let depth_view = depth_texture(device, w, h);
         Self {
             face_pipeline,
             line_pipeline,
             point_pipeline,
-            shadow_pipeline,
             uniform_buf,
             bgl,
             bind_group,
@@ -353,10 +349,6 @@ impl CityPass {
         {
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.set_bind_group(1, &self.tile_bg, &[offset(tiles.len())]);
-            // 先に字の後ろを暗く落としてから、字を光らせる
-            pass.set_pipeline(&self.shadow_pipeline);
-            pass.draw(0..6, 0..*n);
-            pass.set_pipeline(&self.point_pipeline);
             pass.draw(0..6, 0..*n);
         }
     }

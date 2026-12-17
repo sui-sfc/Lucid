@@ -558,18 +558,26 @@ impl CityGeometry {
         let dist = hit.map_or(far, |h| h.0).clamp(6.0, far);
         if let Some((t, n)) = hit {
             let facing = -dot(dir_c, n);
-            if facing > 0.35 {
+            // 縦書きは立った面 (壁) だけ。屋上や路面に寝かせない
+            if facing > 0.35 && !(panel.vertical && n[1].abs() > 0.5) {
                 let o = add(add(cam.eye, scale(dir_c, t)), scale(n, 0.12));
                 if seen(o, n) >= 0.85 {
                     return (o, n);
                 }
             }
         }
-        // 壁の手前にカメラへ向けた平面を立てる。手前のビルに隠れるなら、隠れない所まで手前に寄せる
+        // 壁の手前にカメラへ向けた平面を立てる。手前のビルに隠れるなら、隠れない所まで手前に寄せる。
+        // 縦書きは看板のように垂直に立てる (カメラが見下ろしていても傾けない)
+        let facing_n = if panel.vertical {
+            let h = [-dir_c[0], 0.0, -dir_c[2]];
+            if len(h) > 0.2 { norm(h) } else { scale(dir_c, -1.0) }
+        } else {
+            scale(dir_c, -1.0)
+        };
         let mut best = (-1.0f32, ([0.0f32; 3], [0.0f32; 3]));
         for k in [1.0f32, 0.75, 0.55, 0.4, 0.28] {
             let d = ((dist - 0.6) * k).max(5.0);
-            let plane = (add(cam.eye, scale(dir_c, d)), scale(dir_c, -1.0));
+            let plane = (add(cam.eye, scale(dir_c, d)), facing_n);
             let v = seen(plane.0, plane.1);
             if v >= 0.9 {
                 return plane;
@@ -581,7 +589,7 @@ impl CityGeometry {
         best.1
     }
 
-    /// 歌詞の点 `p` (カメラ `cam` の前の仮の面の上) を、平面 (o, n) へ `cam` から映した位置と、点の間隔の倍率
+    /// 歌詞の点 `p` (カメラ `cam` の前の仮の面の上) を、平面 (o, n) へ `cam` から映した位置と、点の間隔の倍率 (地面より下に出ることもある)
     pub fn project_on_plane(cam: &ProjCam, plane: ([f32; 3], [f32; 3]), p: [f32; 3]) -> Option<([f32; 3], f32)> {
         let (o, n) = plane;
         let d = sub(p, cam.eye);
@@ -595,12 +603,7 @@ impl CityGeometry {
         if !(0.5..200.0).contains(&t) {
             return None;
         }
-        let q = add(cam.eye, scale(dir, t));
-        // 地面より下に出る点は捨てる (地面に寄せると字が 1 か所に固まって光の塊になる)
-        if q[1] < 0.05 {
-            return None;
-        }
-        Some((q, t / l))
+        Some((add(cam.eye, scale(dir, t)), t / l))
     }
 
     pub fn roof_at(&self, x: f32, z: f32) -> f32 {
