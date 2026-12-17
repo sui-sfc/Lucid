@@ -1045,8 +1045,9 @@ fn lyric_points(text_layer: &mut TextLayer, text: &str, wall: &crate::city::Lyri
         for ch in text.chars().filter(|c| !c.is_whitespace()) {
             let (d, cw, _) = text_layer.rasterize_dots(&ch.to_string(), px, step);
             let dx = (px - cw).max(0.0) * 0.5;
+            let d = vertical_form(ch, &d, dx, px);
             // 字の上端が 0 付近から始まるよう、行の上の余白 (px * 0.25 ほど) を詰める
-            all.extend(d.iter().map(|q| [q[0] + dx, q[1] - px * 0.12 + adv * n as f32]));
+            all.extend(d.iter().map(|q| [q[0], q[1] - px * 0.12 + adv * n as f32]));
             n += 1;
         }
         (all, px, adv * n.max(1) as f32)
@@ -1077,6 +1078,37 @@ fn lyric_points(text_layer: &mut TextLayer, text: &str, wall: &crate::city::Lyri
             crate::city::CityPoint { p: [p[0], p[1], p[2], 5.0], v: [d[0] / tw.max(1.0), s, rnd, crate::city::LAYER_BUILDING] }
         })
         .collect()
+}
+
+/// 縦書きの字形 (字の点を、横書きの位置 `dx` から縦書きの 1 マスに置き直す)。
+/// 長音・波線・ダッシュ・三点リーダー・括弧類は 90 度回してマスの真ん中に、句読点は右上に、
+/// 小書きのかな (ぁぃぅぇぉっゃゅょゎ など) は少し右上に寄せる (縦書きの組版の決まり)
+fn vertical_form(ch: char, dots: &[[f32; 2]], dx: f32, px: f32) -> Vec<[f32; 2]> {
+    const ROTATE: &str = "ー－-‐―—–〜～~…‥＝=（）()［］[]｛｝{}「」『』【】〈〉《》〔〕＜＞<>→←";
+    const CORNER: &str = "、。，．,.";
+    const SMALL: &str = "ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ";
+    // 1 マス (横 px、縦は行の高さ 1.25px) の真ん中
+    let (cx, cy) = (px * 0.5, px * 0.625);
+    if ROTATE.contains(ch) && !dots.is_empty() {
+        let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+        for q in dots {
+            x0 = x0.min(q[0]);
+            x1 = x1.max(q[0]);
+            y0 = y0.min(q[1]);
+            y1 = y1.max(q[1]);
+        }
+        let (gx, gy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        // 時計回りに 90 度 (横の線が縦に、「 が ﹁ に)
+        return dots.iter().map(|q| [cx - (q[1] - gy), cy + (q[0] - gx)]).collect();
+    }
+    let (ox, oy) = if CORNER.contains(ch) {
+        (px * 0.55, -px * 0.55)
+    } else if SMALL.contains(ch) {
+        (px * 0.1, -px * 0.1)
+    } else {
+        (0.0, 0.0)
+    };
+    dots.iter().map(|q| [q[0] + dx + ox, q[1] + oy]).collect()
 }
 
 /// 平面 (面の上の点, 法線)
@@ -1125,6 +1157,28 @@ fn relay_points(text_layer: &mut TextLayer, words: &[crate::visual::RelayWord], 
         last = Some((w.text.clone(), plane, start..out.len()));
     }
     out
+}
+
+#[cfg(test)]
+mod vertical_tests {
+    use super::vertical_form;
+
+    /// 縦書きの長音「ー」は縦の棒になる。ふつうの字は向きを変えない
+    #[test]
+    fn long_vowel_mark_turns_vertical() {
+        let bar: Vec<[f32; 2]> = (0..20).map(|i| [10.0 + i as f32 * 2.0, 40.0]).collect();
+        let v = vertical_form('ー', &bar, 0.0, 64.0);
+        let (w, h) = extent(&v);
+        assert!(h > 30.0 && w < 1.0, "ー が縦になっていない: 幅 {w} 高さ {h}");
+        let same = vertical_form('あ', &bar, 0.0, 64.0);
+        assert_eq!(extent(&same), extent(&bar));
+    }
+
+    fn extent(d: &[[f32; 2]]) -> (f32, f32) {
+        let xs = d.iter().map(|q| q[0]);
+        let ys = d.iter().map(|q| q[1]);
+        (xs.clone().fold(f32::MIN, f32::max) - xs.fold(f32::MAX, f32::min), ys.clone().fold(f32::MIN, f32::max) - ys.fold(f32::MAX, f32::min))
+    }
 }
 
 #[cfg(test)]
