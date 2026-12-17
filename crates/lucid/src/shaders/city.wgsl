@@ -317,8 +317,11 @@ fn vs_line(@builtin(vertex_index) vid: u32, @location(0) a: vec4<f32>, @location
         wpx = 0.6;
     } else if (kind < 3.5) {
         wpx = 0.7;
-    } else {
+    } else if (kind < 4.5) {
         wpx = 0.45;
+    } else {
+        // 電車
+        wpx = 0.7;
     }
     let hw = wpx * c.cam.w + 0.6;
     var corner = array<vec2<f32>, 6>(
@@ -360,8 +363,10 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         base = 0.22;
     } else if (kind < 3.5) {
         base = 0.4;
-    } else {
+    } else if (kind < 4.5) {
         base = 0.07;
+    } else {
+        base = 0.4;
     }
     var line_col = c.col_line.rgb;
     // サーモ表示では建物を沈んだ青紫に
@@ -375,6 +380,10 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         col = col * 0.75;
     }
     col = col + line_col * c.col_line.w * contour(in.world) * 1.6 * sl.z;
+    if (kind > 4.5) {
+        // 電車は走査の光が無くても車内の明かりで見える
+        col = col + mix(line_col, vec3<f32>(1.0, 0.9, 0.7), 0.5) * 0.22;
+    }
     // 山場: 音量とキックで線全体が明るく脈打つ
     col = col * (1.0 + 0.9 * c.style.w);
     // スペアナ: その建物の帯域の強さまで線が光で満ち、水位の縁が白く光る

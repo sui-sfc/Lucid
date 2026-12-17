@@ -20,7 +20,7 @@ pub const LAYER_RAIL: f32 = 0.0;
 pub const LAYER_ROAD: f32 = 1.0;
 pub const LAYER_BUILDING: f32 = 2.0;
 
-/// 線分 1 本 (インスタンス)。a.w = 層, b.w = 種類 (0 建物の稜線 / 1 階の線 / 2 道路 / 3 線路 / 4 地図の格子)
+/// 線分 1 本 (インスタンス)。a.w = 層, b.w = 種類 (0 建物の稜線 / 1 階の線 / 2 道路 / 3 線路 / 4 地図の格子 / 5 電車)
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
 pub struct CitySeg {
@@ -397,7 +397,7 @@ impl CityProfile {
         let spire = bright.clamp(0.0, 1.0);
         let parks = (0.02 + 0.14 * (1.0 - mean_energy)).clamp(0.02, 0.16);
         let avenues = (0.05 + 0.35 * sum.syncopation).clamp(0.05, 0.4);
-        let cars = (0.12 + 0.55 * sum.percussiveness).clamp(0.12, 0.7);
+        let cars = (0.35 + 0.45 * sum.percussiveness).clamp(0.35, 0.8);
         let pace = (bpm / 120.0).clamp(0.6, 1.6);
         let rail_swing = (0.4 + 1.4 * env_mean(&m.envelope.sub_bass).or(env_mean(&m.envelope.low)).unwrap_or(0.4)).clamp(0.4, 1.6);
         Self { height, clusters, block, lot, spire, parks, avenues, cars, pace, rail_swing }
@@ -423,6 +423,8 @@ pub struct CityGeometry {
     pub walls: Vec<[f32; 5]>,
     /// 屋上の高さ (ならさない。0.5 単位のマス)。歌詞を街に投影するときに使う
     roofs: Vec<f32>,
+    /// 線路 2 本の形 (中心, うねりの大きさ, 周波数, 位相)。電車を走らせるのに使う
+    rails: [[f32; 4]; 2],
 }
 
 const HMAP: usize = (2.0 * WORLD) as usize;
@@ -606,6 +608,65 @@ impl CityGeometry {
         Some((add(cam.eye, scale(dir, t)), t / l))
     }
 
+    /// 時刻 `t` に線路を走っている電車の線画 (区画の座標。区画ごとに敷き直して描く)。
+    /// 電車はときどき (およそ 20 秒おきに 2 本の線路を交互に) 現れ、街を横切って去る。走っていなければ空
+    pub fn train_segs(&self, t: f64) -> Vec<CitySeg> {
+        const PERIOD: f64 = 20.0;
+        const RUN: f64 = 13.0;
+        const SPEED: f32 = 20.0;
+        const CARS: usize = 7;
+        const CAR_LEN: f32 = 3.6;
+        const GAP: f32 = 0.5;
+        let mut out = Vec::new();
+        if t < 0.0 || self.walls.is_empty() {
+            return out;
+        }
+        let k = (t / PERIOD).floor() as u32;
+        let start = k as f64 * PERIOD + hash01(self.seed ^ 0x7A1A, k) as f64 * (PERIOD - RUN);
+        let age = t - start;
+        if !(0.0..RUN).contains(&age) {
+            return out;
+        }
+        let ri = (k as usize + self.seed as usize) % 2;
+        let rp = self.rails[ri];
+        let dir = if hash01(self.seed ^ 0x51DE, k) < 0.5 { 1.0 } else { -1.0 };
+        let s0 = (hash01(self.seed ^ 0xC0DE, k) - 0.5) * 2.0 * WORLD;
+        let head = s0 + dir * SPEED * age as f32;
+        // 線路の上の点 (区画の端を越えても続くよう、繰り返しの分を足す)
+        let at = |sv: f32| -> [f32; 2] {
+            let w = (sv + WORLD).rem_euclid(2.0 * WORLD) - WORLD;
+            let c = rail_curve(ri, w, rp);
+            let shift = sv - w;
+            if ri == 0 { [c[0] + shift, c[1]] } else { [c[0], c[1] + shift] }
+        };
+        let (hw, y0, y1) = (0.62f32, 0.12f32, 1.25f32);
+        for car in 0..CARS {
+            let sa = head - dir * (car as f32 * (CAR_LEN + GAP));
+            let sb = sa - dir * CAR_LEN;
+            let (a, b) = (at(sa), at(sb));
+            let (dx, dz) = (a[0] - b[0], a[1] - b[1]);
+            let l = (dx * dx + dz * dz).sqrt().max(1e-4);
+            let (nx, nz) = (-dz / l * hw, dx / l * hw);
+            let corner = |p: [f32; 2], side: f32, y: f32| [p[0] + nx * side, y, p[1] + nz * side];
+            let mut edge = |p: [f32; 3], q: [f32; 3]| out.push(CitySeg { a: [p[0], p[1], p[2], LAYER_RAIL], b: [q[0], q[1], q[2], 5.0], c: [0.0; 4] });
+            for y in [y0, y1] {
+                for side in [-1.0f32, 1.0] {
+                    edge(corner(a, side, y), corner(b, side, y));
+                }
+                edge(corner(a, -1.0, y), corner(a, 1.0, y));
+                edge(corner(b, -1.0, y), corner(b, 1.0, y));
+            }
+            for side in [-1.0f32, 1.0] {
+                edge(corner(a, side, y0), corner(a, side, y1));
+                edge(corner(b, side, y0), corner(b, side, y1));
+                // 窓の並び
+                let ym = y0 + (y1 - y0) * 0.62;
+                edge(corner(a, side, ym), corner(b, side, ym));
+            }
+        }
+        out
+    }
+
     pub fn roof_at(&self, x: f32, z: f32) -> f32 {
         if self.roofs.is_empty() {
             return 0.0;
@@ -698,7 +759,7 @@ fn dist_seg(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
 
 /// 点群の上限 (壁面・屋上・路面)。GPU の負担を抑える
 const MAX_POINTS: usize = 130_000;
-const AGENTS: usize = 2600;
+const AGENTS: usize = 6000;
 
 impl CityGeometry {
     /// 曲の種から街を組み立てる。同じ種なら毎回同じ街。
@@ -1024,7 +1085,7 @@ impl CityGeometry {
         let max_height = tops.last().copied().unwrap_or(10.0);
         let walls: Vec<[f32; 5]> = blds.iter().filter(|b| b.y0 == 0.0).map(|b| [b.x0, b.x1, b.z0, b.z1, b.y1]).collect();
         let roofs = build_roofs(&boxes);
-        Self { seed, profile: prof.clone(), segs, points, faces, streets, landmarks, hmap, max_height, walls, roofs }
+        Self { seed, profile: prof.clone(), segs, points, faces, streets, landmarks, hmap, max_height, walls, roofs, rails: rail_params }
     }
 }
 
@@ -3104,6 +3165,21 @@ mod tests {
         assert_eq!(a.points.len(), b.points.len());
         let c = CityGeometry::generate(43, &CityProfile::default());
         assert_ne!(a.segs.len() + a.points.len(), c.segs.len() + c.points.len());
+    }
+
+    /// 電車はときどき (20 秒ごとに 1 回、13 秒ほど) 走り、走っていない時間もある
+    #[test]
+    fn trains_run_now_and_then() {
+        let g = CityGeometry::generate(7, &CityProfile::default());
+        let frames: Vec<usize> = (0..1200).map(|i| g.train_segs(i as f64 * 0.1).len()).collect();
+        let running = frames.iter().filter(|&&n| n > 0).count();
+        assert!(running > 300 && running < 1000, "電車の走る割合 {running}/1200");
+        assert!(frames.iter().all(|&n| n == 0 || n == 7 * 14));
+        // 走っている間は少しずつ進む (飛ばない)
+        let a = g.train_segs(frames.iter().position(|&n| n > 0).unwrap() as f64 * 0.1 + 1.0);
+        let b = g.train_segs(frames.iter().position(|&n| n > 0).unwrap() as f64 * 0.1 + 1.05);
+        let d = ((a[0].a[0] - b[0].a[0]).powi(2) + (a[0].a[2] - b[0].a[2]).powi(2)).sqrt();
+        assert!(d > 0.3 && d < 2.0, "1 コマの移動 {d}");
     }
 
     #[test]

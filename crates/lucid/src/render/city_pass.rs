@@ -31,6 +31,9 @@ pub struct CityPass {
     lyric: Option<(u64, wgpu::Buffer, u32)>,
     /// 歌詞の語ごとの箱 (色収差をかけない範囲を出すため)
     lyric_boxes: Vec<LyricBox>,
+    /// 電車の線 (毎フレーム書き換える)
+    train_buf: wgpu::Buffer,
+    train_n: u32,
 }
 
 impl CityPass {
@@ -181,6 +184,8 @@ impl CityPass {
             sky_pipeline,
             lyric: None,
             lyric_boxes: Vec::new(),
+            train_buf: train_buffer(device, 4096),
+            train_n: 0,
         }
     }
 
@@ -283,6 +288,15 @@ impl CityPass {
     ) {
         self.sync(device, queue, geo);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(u));
+        let train = geo.train_segs(u.reveal[2] as f64);
+        let bytes: &[u8] = bytemuck::cast_slice(&train);
+        if bytes.len() as u64 > self.train_buf.size() {
+            self.train_buf = train_buffer(device, bytes.len() as u64);
+        }
+        if !bytes.is_empty() {
+            queue.write_buffer(&self.train_buf, 0, bytes);
+        }
+        self.train_n = train.len() as u32;
         // カメラに映る区画を、霞で消える距離まで近い順に敷く (街の端が見えないように)
         let span = 2.0 * crate::city::WORLD;
         let tiles = crate::city::visible_tiles(u, geo.max_height);
@@ -334,10 +348,19 @@ impl CityPass {
             pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
             pass.draw(0..6, 0..g.segs.len() as u32);
         }
+        // 電車 (ときどき線路を走る)
+        if self.train_n > 0 {
+            pass.set_vertex_buffer(0, self.train_buf.slice(..));
+            for i in 0..tiles.len() {
+                pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
+                pass.draw(0..6, 0..self.train_n);
+            }
+        }
         pass.set_pipeline(&self.point_pipeline);
         pass.set_vertex_buffer(0, points.slice(..));
         for (i, &(dx, dz)) in tiles.iter().enumerate() {
-            let (fx, fz) = ((u.focus[0] / span).round() as i32, (u.focus[2] / span).round() as i32);
+            // focus = [前寄りの点の x, z, 光の強さ, 0] (z は [1]。[2] を読んでいたため、z の遠くへ飛ぶと人と車が消えていた)
+            let (fx, fz) = ((u.focus[0] / span).round() as i32, (u.focus[1] / span).round() as i32);
             if (dx - fx).abs() > 1 || (dz - fz).abs() > 1 {
                 continue;
             }
@@ -377,6 +400,15 @@ fn lyric_boxes(pts: &[CityPoint]) -> Vec<LyricBox> {
         }
     }
     out
+}
+
+fn train_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("city_train"),
+        size: size.max(4096),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn make_bg(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, buf: &wgpu::Buffer, art: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
