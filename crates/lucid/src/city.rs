@@ -137,7 +137,7 @@ pub struct CityUniform {
     pub style: [f32; 4],
     /// ひとつ前の光 (まだ伸びきっていないもの): 起点 x, z, 半径, 帯の幅
     pub scan2: [f32; 4],
-    /// ひとつ前の光の向き (rad), 有効 (0/1), 走査の届く最大の距離, 予備
+    /// ひとつ前の光の向き (rad), 強さ (0 = 無し。広がりきると薄くなる), 1 秒あたりの拍数, 余韻の長さ
     pub scan2b: [f32; 4],
     /// スペアナの帯域ごとの強さ (SPEC_BANDS 個)
     pub spec: [[f32; 4]; SPEC_BANDS / 4],
@@ -149,7 +149,8 @@ pub struct CityUniform {
     pub route: [f32; 4],
     /// 画面からワールドへの逆行列 (夜明けの空を描くため)
     pub inv_view_proj: [[f32; 4]; 4],
-    /// 区画を敷く中心 (x, z)。望遠・ドリーズームで遠くを見るときは見ている方へずらす (奥のビルが途切れないように)
+    /// 区画を敷く中心 (x, z)。望遠・ドリーズームで遠くを見るときは見ている方へずらす (奥のビルが途切れないように)。
+    /// z = 今の光の強さ (広がりきると薄くなって消える), w = 予備
     pub focus: [f32; 4],
 }
 
@@ -971,6 +972,8 @@ struct Front {
     origin: [f32; 3],
     radius: f32,
     heading: f32,
+    /// 光の強さ (0..1)。広がりきったあと、だんだん薄くなって消える
+    fade: f32,
     /// ひとつ前の光 (区間, 打ち直した時刻)
     prev: Option<(usize, f64)>,
 }
@@ -1497,8 +1500,19 @@ impl CityPlan {
         let r = self.reach(geo, sc.shape);
         // 曲調で広がり方を変える: 落ち着いた区間はなめらかに、強い区間は勢いよく飛び出して減速する
         let k = 1.5 + 1.5 * sc.energy.clamp(0.0, 1.0);
-        let radius = if u >= 1.0 { if t > sc.end { 1e4 } else { r + 40.0 } } else { r * (1.0 - (1.0 - u).powf(k)) };
-        Some(Front { origin: sc.origin, radius, heading: sc.heading, prev: None })
+        // 広がりきったら、少しだけ伸びながら 1 小節ほどかけて薄くなって消える (建物に光の帯を残さない)
+        let (radius, fade) = if u >= 1.0 {
+            let a = ((t - sc.start - sc.sweep) / self.front_fade_len()) as f32;
+            if a >= 1.0 { (1e4, 0.0) } else { (r + 40.0 * smooth(a), 1.0 - smooth(a)) }
+        } else {
+            (r * (1.0 - (1.0 - u).powf(k)), 1.0)
+        };
+        Some(Front { origin: sc.origin, radius, heading: sc.heading, fade, prev: None })
+    }
+
+    /// 広がりきった光が消えるまでの秒数 (1 小節。極端に短く・長くはしない)
+    fn front_fade_len(&self) -> f64 {
+        self.bar_len.clamp(0.8, 3.0)
     }
 
     /// 区間 `si` の時刻 `tp` に打ち直した光の、時刻 `t` での姿 (伸びきっていれば None)
@@ -1514,11 +1528,19 @@ impl CityPlan {
         let p = ((t - tp) / (period * 1.6)).max(0.0) as f32;
         let r = self.reach(geo, sc.shape);
         let k = 2.0 + 1.5 * sc.energy.clamp(0.0, 1.0);
-        let radius = if p >= 1.0 { 1e4 } else { r * (1.0 - (1.0 - p).powf(k)) };
+        // 伸びきったら、次の打ち直しまでの間に薄くなって消える (ひとつ前の光として描かれる間に消えきる)
+        let (radius, fade) = if p >= 1.25 {
+            (1e4, 0.0)
+        } else if p >= 1.0 {
+            let a = (p - 1.0) / 0.25;
+            (r + 40.0 * smooth(a), 1.0 - smooth(a))
+        } else {
+            (r * (1.0 - (1.0 - p).powf(k)), 1.0)
+        };
         let lms = &geo.landmarks;
         let lp = lms[(hash_u32(self.seed ^ n as u32) as usize) % lms.len().min(5)].pos;
         let origin = [lp[0] + sc.shift[0], lp[1], lp[2] + sc.shift[1]];
-        Some(Front { origin, radius, heading: sc.heading + n as f32 * 2.4, prev: None })
+        Some(Front { origin, radius, heading: sc.heading + n as f32 * 2.4, fade, prev: None })
     }
 
     /// 停電の暗さと、明かりが戻る前線 (カメラからの距離)。
@@ -1804,7 +1826,7 @@ impl CityPlan {
             band += 4.0 * level * hot;
         }
         let cur = self.front_at(geo, si, t);
-        let (origin, radius, heading) = cur.map_or((sc.origin, 1e4, sc.heading), |f| (f.origin, f.radius, f.heading));
+        let (origin, radius, heading, fade) = cur.map_or((sc.origin, 1e4, sc.heading, 0.0), |f| (f.origin, f.radius, f.heading, f.fade));
         let progress_w = if loud { 1.0 } else { u };
         // ひとつ前の光がまだ伸びきっていなければ、打ち切らずに最後まで伸ばす (同じ区間の前の拍、または前の区間の最後の光)
         let prev = cur.and_then(|f| f.prev).and_then(|(psi, pt)| self.front_at_pulse(geo, psi, pt, t)).or_else(|| {
@@ -1883,7 +1905,7 @@ impl CityPlan {
                 hot * (0.35 + 0.65 * level.clamp(0.0, 1.0)) + hot * kick,
             ],
             scan2: prev.map_or([0.0; 4], |f| [f.origin[0], f.origin[2], f.radius, band]),
-            scan2b: [prev.map_or(0.0, |f| f.heading), if prev.is_some() { 1.0 } else { 0.0 }, beat_hz as f32, trail],
+            scan2b: [prev.map_or(0.0, |f| f.heading), prev.map_or(0.0, |f| f.fade), beat_hz as f32, trail],
             spec: [[0.0; 4]; SPEC_BANDS / 4],
             lyric: [0.0; 4],
             power: self.power_at(si, t),
@@ -1898,7 +1920,7 @@ impl CityPlan {
                 let fwd = norm(sub(look, eye));
                 let fh = norm([fwd[0], 0.0, fwd[2]]);
                 let d = (len(sub(look, eye)) * 0.6).min(2.0 * WORLD) * (1.0 - fwd[1].abs()).clamp(0.0, 1.0);
-                [eye[0] + fh[0] * d, eye[2] + fh[2] * d, 0.0, 0.0]
+                [eye[0] + fh[0] * d, eye[2] + fh[2] * d, fade, 0.0]
             },
         };
         let bi = self.beat_times.partition_point(|&b| b <= t);
@@ -2064,7 +2086,7 @@ impl Flight {
             let (c0, c1) = (downbeat_snap(s0 - 2.0 * db), downbeat_snap(s0 - db));
             let i0 = (c0 / FDT).max(0.0) as usize;
             let base = alt.get(i0).copied().unwrap_or(20.0);
-            let top = base.max(55.0 + 15.0 * hash01(seed ^ 0xD1FE, i as u32));
+            let top = base.max(42.0 + 12.0 * hash01(seed ^ 0xD1FE, i as u32));
             let floor = 1.8;
             for (j, a) in alt.iter_mut().enumerate() {
                 let t = j as f64 * FDT;
@@ -2072,8 +2094,10 @@ impl Flight {
                     let u = smooth(((t - c0) / (c1 - c0).max(0.1)) as f32);
                     *a += (top - *a) * u;
                 } else if t >= c1 && t < *s0 {
+                    // 頂点では止まってから落ち始め、通りの手前で速さを殺して引き起こす (向きが急に反転しない)
                     let u = ((t - c1) / (s0 - c1).max(0.1)) as f32;
-                    *a = floor + (top - floor) * (1.0 - u).powi(2);
+                    let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+                    *a = floor + (top - floor) * (1.0 - e);
                 } else if t >= *s0 && t < s0 + bar_len {
                     let u = smooth(((t - s0) / bar_len) as f32);
                     *a = floor + (*a - floor) * u;
@@ -2216,6 +2240,19 @@ impl Flight {
             need[i] = need[i].max(need[i - 1] - 0.35 * FDS);
         }
         self.floor = need;
+        // 時刻ごとの高さ = 望む高さと建物を越える高さの大きいほう。速く飛ぶと距離での傾きが時間では急になり、
+        // ビルを越えるたびに跳ね上がって落ちるので、時間で丸める。
+        // 先に幅 2r で最大値を取ってから半径 r の平均を 2 回かけるので、丸めたあとも建物より下へは行かない
+        let r = (0.35 / FDT).round() as usize;
+        let want: Vec<f32> = (0..self.pose.len()).map(|i| self.pose[i][0].max(self.floor_at(self.dist[i]))).collect();
+        let mut y: Vec<f32> = (0..want.len())
+            .map(|i| want[i.saturating_sub(2 * r)..(i + 2 * r + 1).min(want.len())].iter().fold(f32::MIN, |m, &v| m.max(v)))
+            .collect();
+        box_blur(&mut y, r);
+        box_blur(&mut y, r);
+        for (p, v) in self.pose.iter_mut().zip(y) {
+            p[0] = v;
+        }
     }
 
     fn at_s(&self, v: &[[f32; 2]], s: f32) -> [f32; 2] {
@@ -2276,7 +2313,8 @@ impl Flight {
     /// 進む向き (時刻のまわりで平均する。曲がり角では少し先取りして、なめらかに向きを変える)
     fn heading(&self, t: f64) -> [f32; 2] {
         let mut h = [0.0f32; 2];
-        for k in -3..=6 {
+        // 前後 (先を多めに) 1.5 秒ほどで平均する。速く飛んでも曲がり角で首を急に振らない
+        for k in -6..=10 {
             let (s, _) = self.sample(t + k as f64 * 0.1);
             let tg = self.tangent(s);
             h[0] += tg[0];
@@ -2576,7 +2614,7 @@ impl CityPlan {
             if first <= 0.0 {
                 continue;
             }
-            // 行の頭から続けて見えている長さ (途中で隠れたら、そこで別の場所へ刻み直す)
+            // 行の頭から続けて見えている長さ
             let mut sum = first;
             let mut run = 1;
             for v in &views[1..] {
@@ -2593,9 +2631,10 @@ impl CityPlan {
                 continue;
             }
             let cover = run as f32 / n as f32;
-            // 空中の幕より、ビルの壁に刻むほうを少し優先する
+            // 空中の幕より、ビルの壁に刻むほうを少し優先する。
+            // 行の途中では刻み直さないので、行の終わりまで見え続ける場所をより強く優先する
             let on_wall = c.is_wall();
-            let score = sum / n as f32 * cover * if on_wall { 1.0 } else { 0.8 };
+            let score = sum / n as f32 * cover * cover * if on_wall { 1.0 } else { 0.8 };
             if best.as_ref().is_none_or(|b| score > b.0) {
                 best = Some((score, c));
             }
@@ -2604,6 +2643,7 @@ impl CityPlan {
     }
 
     /// 今のカメラから、刻んだ歌詞が読めるか
+    #[cfg(test)]
     pub fn lyric_visible(&self, geo: &CityGeometry, wall: &LyricWall, t: f64, size: (f32, f32), motion: f32) -> bool {
         let (v, ..) = self.view_check(geo, t, size, motion);
         let probes = self.lyric_probes(geo, wall);

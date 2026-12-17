@@ -99,7 +99,7 @@ fn scan_dist(p: vec3<f32>) -> f32 {
 // 今の光とひとつ前の光 (伸びきるまで残る) を合わせた明るさ
 fn scan_light_at(p: vec3<f32>) -> vec3<f32> {
     var a = scan_light(scan_dist(p));
-    if (c.scan2b.y > 0.5) {
+    if (c.scan2b.y > 0.001) {
         let x = c.scan2.z - dist_from(p, c.scan2.xy, c.scan2b.x);
         let band = max(c.scan2.w, 0.5);
         var f = exp(-(x * x) / (band * band));
@@ -107,8 +107,9 @@ fn scan_light_at(p: vec3<f32>) -> vec3<f32> {
             f = exp(-(x * x) / (band * band * 0.04));
         }
         let fresh = select(0.0, exp(-x / max(c.scan2b.w, 10.0)), x > 0.0);
-        a.x = max(a.x, f);
-        a.y = max(a.y, fresh);
+        // 広がりきった光は薄くなって消える
+        a.x = max(a.x, f * c.scan2b.y);
+        a.y = max(a.y, fresh * c.scan2b.y);
     }
     return a;
 }
@@ -157,7 +158,8 @@ fn scan_light(d: f32) -> vec3<f32> {
     }
     let fresh = select(0.0, exp(-x / max(c.scan2b.w, 10.0)), x > 0.0);
     let old = select(1.0, 0.55, x < 0.0 && c.res.w < 0.999);
-    return vec3<f32>(front, fresh, old);
+    // focus.z: 今の光の強さ (広がりきると薄くなって消える)
+    return vec3<f32>(front * c.focus.z, fresh * c.focus.z, old);
 }
 
 fn ping_light(p: vec3<f32>) -> f32 {
@@ -445,7 +447,7 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
         let noise_w = max(c.scan.w, 0.5) * 3.5;
         var amt = 0.0;
         if (x > 0.0 && x < noise_w) {
-            amt = 1.0 - x / noise_w;
+            amt = (1.0 - x / noise_w) * c.focus.z;
         }
         // 点群: 走査が通った所は粒を残す
         if (c.style.y > 1.5 && c.style.y < 2.5 && x >= noise_w) {
