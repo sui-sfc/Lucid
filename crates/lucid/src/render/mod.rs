@@ -2130,6 +2130,23 @@ mod scene_preview_tests {
             let plan = crate::city::CityPlan::new(&score, &geo, true);
             let cuts: Vec<String> = plan.cut_times().iter().zip(plan.shot_kinds()).map(|(t, k)| format!("{t:.2}:{k:?}")).collect();
             eprintln!("cuts: {}", cuts.join(" "));
+            // 飛行ルート: カットなしの一本。カメラは飛び移らず、ビルの中に入らない
+            assert_eq!(plan.cut_times().len(), 1, "飛行ルートにカットがある");
+            let mut prev: Option<[f32; 3]> = None;
+            let mut max_step = 0.0f32;
+            for k in 0..(75 * 60) {
+                let t = k as f64 / 60.0;
+                let f = plan.frame(&geo, t, (1280.0, 720.0), 0.5, 0.5, 0.0, 0.5, false);
+                let e = f.cam_pos;
+                assert!(e[1] > geo.roof_at(e[0], e[2]) + 0.3, "t={t:.2} カメラがビルの中 {e:?}");
+                if let Some(p) = prev {
+                    max_step = max_step.max(((e[0] - p[0]).powi(2) + (e[1] - p[1]).powi(2) + (e[2] - p[2]).powi(2)).sqrt());
+                }
+                prev = Some(e);
+            }
+            eprintln!("route max step per frame: {max_step:.2}");
+            assert!(max_step < 2.0, "カメラが飛び移った ({max_step})");
+            let plan = crate::city::CityPlan::new(&score, &geo, false);
             // カットは小節頭 (最初のカットは曲の頭) にそろう
             let downbeats: Vec<f64> = score.music.beats.iter().filter(|b| b.downbeat).map(|b| b.t).collect();
             for t in plan.cut_times().iter().skip(1) {
@@ -2140,6 +2157,25 @@ mod scene_preview_tests {
             }
         }
 
+        // 歌詞が街に刻まれて見えている割合 (歌詞のある行の間)
+        {
+            let mut vs = VisualState::new();
+            vs.set_mode(VisualMode::ScanCity);
+            vs.reset_for(&score);
+            let spec = [0.35f32; 64];
+            let (mut on, mut total) = (0, 0);
+            for k in 0..(44 * 30) {
+                let t = k as f64 / 30.0;
+                vs.update(Some(&score), t, 1.0 / 30.0, (w as f32, h as f32), true, &spec);
+                if t >= 2.0 {
+                    total += 1;
+                    if vs.city.as_ref().is_some_and(|c| c.uniform.lyric[1] > 0.5) {
+                        on += 1;
+                    }
+                }
+            }
+            eprintln!("lyrics shown {on}/{total} frames ({:.0}%)", on as f64 * 100.0 / total.max(1) as f64);
+        }
         let times: Vec<f64> = std::env::var("LUCID_SCAN_TIMES")
             .ok()
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
@@ -2161,7 +2197,10 @@ mod scene_preview_tests {
             let inp =
                 crate::city::HudInput { score: &score, t: target_t, title: "Night Survey", level: g.energy[0], left: 26.0, top_left_free: true, alpha: 1.0 };
             let (labels, rects) = crate::city::hud(cf, &inp, (w as f32, h as f32));
-            eprintln!("lyric={:?} u={:?}", vs.city_lyric.as_ref().map(|l| (&l.text, l.wall)), cf.uniform.lyric);
+            eprintln!("lyric={:?} u={:?}", vs.city_lyric.as_ref().map(|l| (&l.text, l.wall, l.shown_at)), cf.uniform.lyric);
+            if let (Some(l), Some(p), Some(g)) = (vs.city_lyric.as_ref(), vs.city_plan_ref(), vs.city_geo_ref()) {
+                eprintln!("  visible now: {}", p.lyric_visible(g, &l.wall, target_t, (w as f32, h as f32), vs.camera_movement()));
+            }
             eprintln!("t={target_t:5.1} shot={:?} {:?}/{:?} scan#{} progress={:.2} cam={:?}", cf.shot, cf.render, cf.shape, cf.scan_index, cf.scan_progress, cf.cam_pos);
             let tf = TextFrame {
                 lyric: None,

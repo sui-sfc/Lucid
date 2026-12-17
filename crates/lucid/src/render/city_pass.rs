@@ -7,8 +7,8 @@ use crate::city::{CityGeometry, CityPoint, CitySeg, CityUniform, CityVert};
 use std::sync::Arc;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// カメラの周りに敷く区画の数 (一辺)。点群は中央の 3×3 だけ
-const TILES: i32 = 5;
+/// 一度に描く区画の最大数 (カメラに映る区画だけを近い順に)。点群は中央の 3×3 だけ
+const MAX_TILES: usize = crate::city::MAX_TILES;
 /// 動的オフセットの間隔 (wgpu の最小アラインメント)
 const TILE_STRIDE: u64 = 256;
 
@@ -88,7 +88,7 @@ impl CityPass {
         let tile_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("city_tiles"),
             // 区画の数 + 歌詞の点用のずれなし 1 つ
-            size: TILE_STRIDE * (TILES * TILES + 1) as u64,
+            size: TILE_STRIDE * (MAX_TILES + 1) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -246,16 +246,12 @@ impl CityPass {
     ) {
         self.sync(device, queue, geo);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(u));
-        // カメラのいる区画を中心に、近い順に敷く
+        // カメラに映る区画を、霞で消える距離まで近い順に敷く (街の端が見えないように)
         let span = 2.0 * crate::city::WORLD;
-        let (cx, cz) = ((u.focus[0] / span).round() as i32, (u.focus[2] / span).round() as i32);
-        let r = TILES / 2;
-        let mut tiles: Vec<(i32, i32)> = (-r..=r).flat_map(|dx| (-r..=r).map(move |dz| (dx, dz))).collect();
-        tiles.sort_by_key(|&(dx, dz)| dx * dx + dz * dz);
-        // 最後の 1 つはずれなし (歌詞の点はワールド座標のまま置く)
+        let tiles = crate::city::visible_tiles(u, geo.max_height);
         let mut bytes = vec![0u8; (TILE_STRIDE as usize) * (tiles.len() + 1)];
         for (i, &(dx, dz)) in tiles.iter().enumerate() {
-            let v = [(cx + dx) as f32 * span, (cz + dz) as f32 * span, 0.0f32, 0.0];
+            let v = [dx as f32 * span, dz as f32 * span, 0.0f32, 0.0];
             let o = i * TILE_STRIDE as usize;
             bytes[o..o + 16].copy_from_slice(bytemuck::bytes_of(&v));
         }
@@ -304,7 +300,8 @@ impl CityPass {
         pass.set_pipeline(&self.point_pipeline);
         pass.set_vertex_buffer(0, points.slice(..));
         for (i, &(dx, dz)) in tiles.iter().enumerate() {
-            if dx.abs() > 1 || dz.abs() > 1 {
+            let (fx, fz) = ((u.focus[0] / span).round() as i32, (u.focus[2] / span).round() as i32);
+            if (dx - fx).abs() > 1 || (dz - fz).abs() > 1 {
                 continue;
             }
             pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
