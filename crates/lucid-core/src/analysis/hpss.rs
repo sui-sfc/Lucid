@@ -84,33 +84,66 @@ pub fn analyze_deep(spec: &Spectrogram) -> DeepFrameFeatures {
     for f in 0..n {
         let row = f * bins;
         let cur = spec.frame(f);
-        for k in 0..max_bin {
-            let mut tv = [0.0f32; 9];
-            for (j, slot) in tv.iter_mut().enumerate() {
-                let off = (j as isize - 4) * 2;
-                let fi = (f as isize + off).clamp(0, (n - 1) as isize) as usize;
-                *slot = spec.mag[fi * bins + k];
-            }
-            let mut fv = [0.0f32; 9];
-            for (j, slot) in fv.iter_mut().enumerate() {
-                let off = (j as isize - 4) * 2;
-                let ki = (k as isize + off).clamp(0, (max_bin - 1) as isize) as usize;
-                *slot = cur[ki];
-            }
+        // 時間方向の 9 行オフセットを行ループ外で前計算
+        let mut t_rows = [0usize; 9];
+        for (j, slot) in t_rows.iter_mut().enumerate() {
+            let off = (j as isize - 4) * 2;
+            let fi = (f as isize + off).clamp(0, (n - 1) as isize) as usize;
+            *slot = fi * bins;
+        }
+        let interior_lo = 8.min(max_bin);
+        let interior_hi = max_bin.saturating_sub(8).max(interior_lo);
+        let process_bin = |k: usize, fv: [f32; 9], harm_out: &mut [f32], perc_out: &mut [f32]| {
+            let tv = [
+                spec.mag[t_rows[0] + k],
+                spec.mag[t_rows[1] + k],
+                spec.mag[t_rows[2] + k],
+                spec.mag[t_rows[3] + k],
+                spec.mag[t_rows[4] + k],
+                spec.mag[t_rows[5] + k],
+                spec.mag[t_rows[6] + k],
+                spec.mag[t_rows[7] + k],
+                spec.mag[t_rows[8] + k],
+            ];
             let h = median9(tv);
             let p = median9(fv);
             let h2 = h * h;
             let p2 = p * p;
-            let den = h2 + p2 + 1e-12;
+            let inv_den = 1.0 / (h2 + p2 + 1e-12);
             let m = cur[k];
-            harm_mag[row + k] = m * (h2 / den);
-            perc_mag[row + k] = m * (p2 / den);
+            harm_out[k] = m * (h2 * inv_den);
+            perc_out[k] = m * (p2 * inv_den);
+        };
+        let harm_row = &mut harm_mag[row..row + bins];
+        let perc_row = &mut perc_mag[row..row + bins];
+        // 周波数端 (左)
+        for k in 0..interior_lo {
+            let mut fv = [0.0f32; 9];
+            for (j, slot) in fv.iter_mut().enumerate() {
+                let ki = (k as isize + (j as isize - 4) * 2).clamp(0, (max_bin - 1) as isize) as usize;
+                *slot = cur[ki];
+            }
+            process_bin(k, fv, harm_row, perc_row);
+        }
+        // 中央帯域 (クランプ分岐なし)
+        for k in interior_lo..interior_hi {
+            let fv = [cur[k - 8], cur[k - 6], cur[k - 4], cur[k - 2], cur[k], cur[k + 2], cur[k + 4], cur[k + 6], cur[k + 8]];
+            process_bin(k, fv, harm_row, perc_row);
+        }
+        // 周波数端 (右)
+        for k in interior_hi..max_bin {
+            let mut fv = [0.0f32; 9];
+            for (j, slot) in fv.iter_mut().enumerate() {
+                let ki = (k as isize + (j as isize - 4) * 2).clamp(0, (max_bin - 1) as isize) as usize;
+                *slot = cur[ki];
+            }
+            process_bin(k, fv, harm_row, perc_row);
         }
         // 高域端 (9.5kHz 以上) はそのままパーカッシブ寄りとして扱う
         for k in max_bin..bins {
             let m = cur[k];
-            harm_mag[row + k] = m * 0.25;
-            perc_mag[row + k] = m * 0.75;
+            harm_row[k] = m * 0.25;
+            perc_row[k] = m * 0.75;
         }
     }
 

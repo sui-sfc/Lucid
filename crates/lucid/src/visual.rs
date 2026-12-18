@@ -12,7 +12,7 @@ use lucid_core::semantics::{self, ForegroundStyle, RingStyle, SceneEnv, SceneId}
 use lucid_core::spectrum::BANDS;
 use std::sync::Arc;
 
-use crate::city::{CityFrame, CityGeometry, CityPalette, CityPlan, CityProfile, LyricWall, ProjCam};
+use crate::city::{CityAudioInput, CityFrame, CityGeometry, CityPalette, CityPlan, CityProfile, LyricWall, ProjCam};
 
 /// 描画モード (V キーで切替)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -808,23 +808,31 @@ impl VisualState {
         let Some(plan) = &self.city_plan else { return };
         let scan = SceneId::ScanCity.shader_id();
         let env = if (self.scene.ids[0] - scan).abs() < 0.5 { self.scene.env_a } else { self.scene.env_b };
-        let mut f = plan.frame(&geo, t, size, self.scene_settings.camera_movement, env[2], self.kick_pulse, self.globals.energy[0], self.city_art);
         let g = &self.globals;
+        let audio = CityAudioInput {
+            kick: self.kick_pulse,
+            snare: self.snare_pulse,
+            level: g.energy[0],
+            build: g.feel[2],
+            drop: g.feel[3],
+            mod_pulse: self.mod_pulse,
+            vocal: g.cyber[2],
+            tension: g.cyber[3],
+        };
+        let mut f = plan.frame(&geo, t, size, self.scene_settings.camera_movement, env[2], &audio, self.city_art);
         // 線は青みの白にテーマの色を少し、走査光は暖色 (橙) にテーマのアクセントを少し
         let mix3 = |a: [f32; 3], b: [f32; 4], k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
-        // 配色はセクションごと (CityPalette)。標準のときだけテーマの色を少し混ぜる
-        let (base_line, base_scan) = f.palette.colors();
+        // 配色はセクション境界でなめらかに補間 (Drop/転調時は即時切替) + コード進行による色相呼吸
+        let (base_line, base_scan) = plan.palette_colors_at(f.scan_index, t, audio.drop, audio.mod_pulse, self.hue);
         let tint = if f.palette == CityPalette::Standard { 1.0 } else { 0.3 };
         let line = mix3(base_line, g.col_main, 0.22 * tint);
         let accent = mix3(base_scan, g.col_accent, 0.18 * tint);
         f.uniform.col_line = [line[0], line[1], line[2], 0.55 + 0.45 * env[2]];
         f.uniform.col_scan = [accent[0], accent[1], accent[2], 1.0 + 0.6 * g.energy[0]];
         f.uniform.look[0] = weight;
-        // スペアナ: 64 帯域を 16 にまとめる (低い音 → 高い音)
-        let sp: Vec<f32> = g.spectrum.iter().flatten().copied().collect();
-        let per = (sp.len() / crate::city::SPEC_BANDS).max(1);
-        for b in 0..crate::city::SPEC_BANDS {
-            let v = sp.iter().skip(b * per).take(per).fold(0.0f32, |a, &x| a.max(x));
+        // スペアナ: 64 帯域 (16×vec4) を 16 帯域へヒープ確保なしで集約
+        for (b, chunk) in g.spectrum.iter().enumerate().take(crate::city::SPEC_BANDS) {
+            let v = chunk[0].max(chunk[1]).max(chunk[2]).max(chunk[3]);
             f.uniform.spec[b / 4][b % 4] = v;
         }
         // 夜明け: 線を少し暖かい色に

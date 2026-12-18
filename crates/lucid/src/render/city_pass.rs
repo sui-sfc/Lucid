@@ -34,6 +34,10 @@ pub struct CityPass {
     /// 電車の線 (毎フレーム書き換える)
     train_buf: wgpu::Buffer,
     train_n: u32,
+    /// 毎フレームのヒープ確保を避けるための再利用バッファ
+    tiles_buf: Vec<(i32, i32)>,
+    tile_staging: Vec<u8>,
+    train_staging: Vec<CitySeg>,
 }
 
 impl CityPass {
@@ -186,6 +190,9 @@ impl CityPass {
             lyric_boxes: Vec::new(),
             train_buf: train_buffer(device, 4096),
             train_n: 0,
+            tiles_buf: Vec::with_capacity(MAX_TILES),
+            tile_staging: vec![0u8; (TILE_STRIDE as usize) * (MAX_TILES + 1)],
+            train_staging: Vec::with_capacity(128),
         }
     }
 
@@ -288,25 +295,32 @@ impl CityPass {
     ) {
         self.sync(device, queue, geo);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(u));
-        let train = geo.train_segs(u.reveal[2] as f64);
-        let bytes: &[u8] = bytemuck::cast_slice(&train);
-        if bytes.len() as u64 > self.train_buf.size() {
-            self.train_buf = train_buffer(device, bytes.len() as u64);
+        geo.train_segs_into(u.reveal[2] as f64, &mut self.train_staging);
+        let train_bytes: &[u8] = bytemuck::cast_slice(&self.train_staging);
+        if train_bytes.len() as u64 > self.train_buf.size() {
+            self.train_buf = train_buffer(device, train_bytes.len() as u64);
         }
-        if !bytes.is_empty() {
-            queue.write_buffer(&self.train_buf, 0, bytes);
+        if !train_bytes.is_empty() {
+            queue.write_buffer(&self.train_buf, 0, train_bytes);
         }
-        self.train_n = train.len() as u32;
-        // カメラに映る区画を、霞で消える距離まで近い順に敷く (街の端が見えないように)
+        self.train_n = self.train_staging.len() as u32;
+        // カメラに映る区画を、霞で消える距離まで近い順に敷く (再利用バッファでヒープ確保なし)
         let span = 2.0 * crate::city::WORLD;
-        let tiles = crate::city::visible_tiles(u, geo.max_height);
-        let mut bytes = vec![0u8; (TILE_STRIDE as usize) * (tiles.len() + 1)];
-        for (i, &(dx, dz)) in tiles.iter().enumerate() {
+        crate::city::visible_tiles_into(u, geo.max_height, &mut self.tiles_buf);
+        let tile_count = self.tiles_buf.len();
+        let needed_bytes = (TILE_STRIDE as usize) * (tile_count + 1);
+        if self.tile_staging.len() < needed_bytes {
+            self.tile_staging.resize(needed_bytes, 0);
+        }
+        for (i, &(dx, dz)) in self.tiles_buf.iter().enumerate() {
             let v = [dx as f32 * span, dz as f32 * span, 0.0f32, 0.0];
             let o = i * TILE_STRIDE as usize;
-            bytes[o..o + 16].copy_from_slice(bytemuck::bytes_of(&v));
+            self.tile_staging[o..o + 16].copy_from_slice(bytemuck::bytes_of(&v));
         }
-        queue.write_buffer(&self.tile_buf, 0, &bytes);
+        // 末尾の 1 スロットは歌詞・夜明け空用のずれなし (0, 0)
+        let zero_off = tile_count * TILE_STRIDE as usize;
+        self.tile_staging[zero_off..zero_off + 16].fill(0);
+        queue.write_buffer(&self.tile_buf, 0, &self.tile_staging[..needed_bytes]);
         let Some((g, faces, segs, points)) = &self.geo else {
             return;
         };
@@ -332,35 +346,37 @@ impl CityPass {
         // 夜明けの空 (夜明けのときだけ)
         if u.route[3] > 0.001 {
             pass.set_pipeline(&self.sky_pipeline);
-            pass.set_bind_group(1, &self.tile_bg, &[offset(tiles.len())]);
+            pass.set_bind_group(1, &self.tile_bg, &[offset(tile_count)]);
             pass.draw(0..3, 0..1);
         }
-        // 面を先に全部描いて深度を埋め、線と点はその後 (手前のビルが奥を隠す)
-        pass.set_pipeline(&self.face_pipeline);
-        pass.set_vertex_buffer(0, faces.slice(..));
-        for i in 0..tiles.len() {
-            pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
-            pass.draw(0..g.faces.len() as u32, 0..1);
+        // 透視 (X-Ray) 時は全フラグメントが discard されるため、面描画自体をスキップして GPU 負荷を削減
+        let is_xray = u.style[1] > 0.5 && u.style[1] < 1.5;
+        if !is_xray {
+            pass.set_pipeline(&self.face_pipeline);
+            pass.set_vertex_buffer(0, faces.slice(..));
+            for i in 0..tile_count {
+                pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
+                pass.draw(0..g.faces.len() as u32, 0..1);
+            }
         }
         pass.set_pipeline(&self.line_pipeline);
         pass.set_vertex_buffer(0, segs.slice(..));
-        for i in 0..tiles.len() {
+        for i in 0..tile_count {
             pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
             pass.draw(0..6, 0..g.segs.len() as u32);
         }
         // 電車 (ときどき線路を走る)
         if self.train_n > 0 {
             pass.set_vertex_buffer(0, self.train_buf.slice(..));
-            for i in 0..tiles.len() {
+            for i in 0..tile_count {
                 pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
                 pass.draw(0..6, 0..self.train_n);
             }
         }
         pass.set_pipeline(&self.point_pipeline);
         pass.set_vertex_buffer(0, points.slice(..));
-        for (i, &(dx, dz)) in tiles.iter().enumerate() {
-            // focus = [前寄りの点の x, z, 光の強さ, 0] (z は [1]。[2] を読んでいたため、z の遠くへ飛ぶと人と車が消えていた)
-            let (fx, fz) = ((u.focus[0] / span).round() as i32, (u.focus[1] / span).round() as i32);
+        let (fx, fz) = ((u.focus[0] / span).round() as i32, (u.focus[1] / span).round() as i32);
+        for (i, &(dx, dz)) in self.tiles_buf.iter().enumerate() {
             if (dx - fx).abs() > 1 || (dz - fz).abs() > 1 {
                 continue;
             }
@@ -371,7 +387,7 @@ impl CityPass {
             && u.lyric[1] > 0.001
         {
             pass.set_vertex_buffer(0, buf.slice(..));
-            pass.set_bind_group(1, &self.tile_bg, &[offset(tiles.len())]);
+            pass.set_bind_group(1, &self.tile_bg, &[offset(tile_count)]);
             pass.draw(0..6, 0..*n);
         }
     }

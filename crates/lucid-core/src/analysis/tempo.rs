@@ -118,14 +118,49 @@ pub fn track_beats(env: &[f32], frame_rate: f32, bpm: f32) -> Vec<usize> {
 }
 
 /// 拍子 (3/4 または 4/4) と小節頭 (ダウンビート) の位相を同時に推定する。
-/// 低音＋オンセット強度の周期的なアクセント差を比較し、明確に 3 拍周期が際立つ場合のみ 3/4 と判定する。
-pub fn estimate_meter_and_phase(beat_frames: &[usize], low: &[f32], env: &[f32]) -> (u8, usize) {
+/// 低音＋オンセット強度に、拍間の和声変化 (コードチェンジは小節頭で起きやすい) を加えて判定する。
+pub fn estimate_meter_and_phase_with_harmony(
+    beat_frames: &[usize],
+    low: &[f32],
+    env: &[f32],
+    chroma: Option<&[[f32; 12]]>,
+) -> (u8, usize) {
     if beat_frames.len() < 12 {
         return (4, downbeat_phase(beat_frames, low, env));
     }
+    // 拍間の和声変化 (前の拍と今の拍の平均クロマのコサイン距離)
+    let harm_change: Vec<f32> = match chroma {
+        Some(ch) if !ch.is_empty() => {
+            let beat_chroma: Vec<[f32; 12]> = beat_frames
+                .windows(2)
+                .map(|w| {
+                    let a = w[0].min(ch.len());
+                    let b = w[1].min(ch.len()).max(a);
+                    let mut acc = [0.0f32; 12];
+                    for row in &ch[a..b] {
+                        for k in 0..12 {
+                            acc[k] += row[k];
+                        }
+                    }
+                    acc
+                })
+                .collect();
+            (0..beat_frames.len())
+                .map(|i| {
+                    if i == 0 || i >= beat_chroma.len() {
+                        0.0
+                    } else {
+                        (1.0 - super::util::cosine(&beat_chroma[i - 1], &beat_chroma[i])).clamp(0.0, 1.0)
+                    }
+                })
+                .collect()
+        }
+        _ => vec![0.0; beat_frames.len()],
+    };
     let accents: Vec<f32> = beat_frames
         .iter()
-        .map(|&b| low.get(b).copied().unwrap_or(0.0) + 1.2 * env.get(b).copied().unwrap_or(0.0))
+        .enumerate()
+        .map(|(i, &b)| low.get(b).copied().unwrap_or(0.0) + 1.2 * env.get(b).copied().unwrap_or(0.0) + 1.35 * harm_change[i])
         .collect();
 
     let eval = |m: usize| -> (usize, f32) {
@@ -156,6 +191,11 @@ pub fn estimate_meter_and_phase(beat_frames: &[usize], low: &[f32], env: &[f32])
     } else {
         (4, p4)
     }
+}
+
+/// 拍子 (3/4 または 4/4) と小節頭 (ダウンビート) の位相を同時に推定する (クロマなし互換ラッパー)。
+pub fn estimate_meter_and_phase(beat_frames: &[usize], low: &[f32], env: &[f32]) -> (u8, usize) {
+    estimate_meter_and_phase_with_harmony(beat_frames, low, env, None)
 }
 
 /// 4/4 拍子を仮定して小節頭 (ダウンビート) の位相を決める。

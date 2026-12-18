@@ -12,25 +12,83 @@ use super::stft::Spectrogram;
 use super::util::cosine;
 use crate::score::{Chord, ChordQuality, Key, Mode, Modulation, Section};
 
+/// 楽曲全体のチューニングずれ (A4=440Hz 基準の半音差: -0.5..+0.5) を推定する。
+/// J-POP・アニソン・オーケストラで多い A=442Hz や A=432Hz などの基準ピッチずれを補正する。
+fn estimate_tuning_offset(spec: &Spectrogram) -> f32 {
+    const HIST: usize = 36; // 1 半音を 36 分割 (≒ 2.8 セント刻み)
+    let mut hist = [0.0f32; HIST];
+    let k_lo = spec.freq_bin(110.0).max(2);
+    let k_hi = spec.freq_bin(2200.0).min(spec.bins.saturating_sub(2));
+    if k_hi <= k_lo || spec.frames == 0 {
+        return 0.0;
+    }
+    // 全フレームを間引いて高速にピークヒストグラムを取る
+    let step = (spec.frames / 400).max(1);
+    for f in (0..spec.frames).step_by(step) {
+        let m = spec.frame(f);
+        for k in k_lo..k_hi {
+            let v = m[k];
+            if v <= m[k - 1] || v < m[k + 1] || v < 1e-4 {
+                continue;
+            }
+            // 放物線補間でピークの正確な周波数を求める
+            let (a, b, c) = (m[k - 1], v, m[k + 1]);
+            let den = a - 2.0 * b + c;
+            let delta = if den.abs() > 1e-9 { (0.5 * (a - c) / den).clamp(-0.5, 0.5) } else { 0.0 };
+            let freq = (k as f32 + delta) * spec.sr / spec.n_fft as f32;
+            let midi = 69.0 + 12.0 * (freq / 440.0).log2();
+            let frac = midi - midi.round(); // -0.5..+0.5
+            let idx = (((frac + 0.5) * HIST as f32).floor() as isize).rem_euclid(HIST as isize) as usize;
+            hist[idx] += v;
+        }
+    }
+    let total: f32 = hist.iter().sum();
+    if total < 1e-4 {
+        return 0.0;
+    }
+    // 円環上の加重平均で最もエネルギーが集中するずれ量を求める
+    let (mut sx, mut sy) = (0.0f32, 0.0f32);
+    for (i, &w) in hist.iter().enumerate() {
+        let angle = ((i as f32 + 0.5) / HIST as f32 - 0.5) * std::f32::consts::TAU;
+        sx += w * angle.cos();
+        sy += w * angle.sin();
+    }
+    let angle = sy.atan2(sx);
+    (angle / std::f32::consts::TAU).clamp(-0.45, 0.45)
+}
+
 /// フレームごとのクロマ。`out[frame][pitch_class]`、pitch_class 0 = C。
+/// チューニング補正 + ガウス重み付きソフト割り当てにより、基準ピッチずれや低域のビン境界に強い。
 pub fn chroma(spec: &Spectrogram) -> Vec<[f32; 12]> {
-    // ビン → 音名の対応表を先に作っておく (65Hz〜4.2kHz の範囲だけを使う)
-    let map: Vec<Option<usize>> = (0..spec.bins)
+    let tuning = estimate_tuning_offset(spec);
+    // 各ビンから最も近い 2 つの音名へのガウス重み (σ = 0.22 半音) を前計算
+    let sigma2 = 2.0 * 0.22f32 * 0.22f32;
+    let map: Vec<Option<(usize, f32, usize, f32)>> = (0..spec.bins)
         .map(|k| {
             let f = spec.bin_freq(k);
             if !(65.0..=4200.0).contains(&f) {
                 return None;
             }
-            let midi = 69.0 + 12.0 * (f / 440.0).log2();
-            Some((midi.round() as i32).rem_euclid(12) as usize)
+            let midi = 69.0 + 12.0 * (f / 440.0).log2() - tuning;
+            let base = midi.floor();
+            let d0 = midi - base;
+            let d1 = 1.0 - d0;
+            let pc0 = (base as i32).rem_euclid(12) as usize;
+            let pc1 = (pc0 + 1) % 12;
+            let w0 = (-(d0 * d0) / sigma2).exp();
+            let w1 = (-(d1 * d1) / sigma2).exp();
+            let wsum = (w0 + w1).max(1e-9);
+            Some((pc0, w0 / wsum, pc1, w1 / wsum))
         })
         .collect();
     (0..spec.frames)
         .map(|i| {
             let mut c = [0.0f32; 12];
-            for (k, v) in spec.frame(i).iter().enumerate() {
-                if let Some(pc) = map[k] {
-                    c[pc] += v * v;
+            for (k, &v) in spec.frame(i).iter().enumerate() {
+                if let Some((pc0, w0, pc1, w1)) = map[k] {
+                    let e = v * v;
+                    c[pc0] += e * w0;
+                    c[pc1] += e * w1;
                 }
             }
             c.iter_mut().for_each(|v| *v = v.sqrt());
