@@ -30,7 +30,7 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> (Vec<Sec
         );
     }
 
-    // 次元ごとに標準化してから自己相似行列を作る
+    // 次元ごとに標準化し、さらに L2 正規化しておく (内積だけでコサイン類似度が取れる)
     let dims = bf.vectors[0].len();
     let mut z = bf.vectors.clone();
     for d in 0..dims {
@@ -38,26 +38,58 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> (Vec<Sec
         let sd = (z.iter().map(|v| (v[d] - m).powi(2)).sum::<f32>() / n as f32).sqrt().max(1e-6);
         z.iter_mut().for_each(|v| v[d] = (v[d] - m) / sd);
     }
-    let ssm = |i: usize, j: usize| cosine(&z[i], &z[j]);
+    let mut z_unit = z.clone();
+    for v in &mut z_unit {
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+        v.iter_mut().for_each(|x| *x /= norm);
+    }
+    let ssm = |i: usize, j: usize| -> f32 {
+        z_unit[i].iter().zip(&z_unit[j]).map(|(a, b)| a * b).sum()
+    };
 
-    // ガウス窓付きチェッカーボードカーネルで新規性を計算
-    let l: isize = 8;
-    let mut novelty = vec![0.0f32; n];
-    for (c, nv) in novelty.iter_mut().enumerate() {
-        let mut s = 0.0;
+    // マルチスケール・チェッカーボードカーネル (L=8 拍の鋭い境界 + L=16 拍の大局的セクション構造)
+    let checkerboard = |l: isize| -> Vec<f32> {
+        let sigma2 = 2.0 * (l as f32 / 2.0).powi(2);
+        let side = (2 * l) as usize;
+        let mut kern = vec![0.0f32; side * side];
         for a in -l..l {
             for b in -l..l {
-                let (i, j) = (c as isize + a, c as isize + b);
-                if i < 0 || j < 0 || i >= n as isize || j >= n as isize {
-                    continue;
-                }
                 let sign = if (a < 0) == (b < 0) { 1.0 } else { -1.0 };
-                let g = (-((a as f32 + 0.5).powi(2) + (b as f32 + 0.5).powi(2)) / (2.0 * (l as f32 / 2.0).powi(2))).exp();
-                s += sign * g * ssm(i as usize, j as usize);
+                let g = (-((a as f32 + 0.5).powi(2) + (b as f32 + 0.5).powi(2)) / sigma2).exp();
+                kern[(a + l) as usize * side + (b + l) as usize] = sign * g;
             }
         }
-        *nv = s.max(0.0);
-    }
+        let mut nov = vec![0.0f32; n];
+        for (c, nv) in nov.iter_mut().enumerate() {
+            let mut s = 0.0;
+            for a in -l..l {
+                let i = c as isize + a;
+                if i < 0 || i >= n as isize {
+                    continue;
+                }
+                let row = (a + l) as usize * side;
+                for b in -l..l {
+                    let j = c as isize + b;
+                    if j < 0 || j >= n as isize {
+                        continue;
+                    }
+                    s += kern[row + (b + l) as usize] * ssm(i as usize, j as usize);
+                }
+            }
+            *nv = s.max(0.0);
+        }
+        let scale = percentile(&nov, 0.98).max(1e-6);
+        nov.iter_mut().for_each(|v| *v /= scale);
+        nov
+    };
+
+    let nov_fine = checkerboard(8);
+    let novelty: Vec<f32> = if n >= 40 {
+        let nov_macro = checkerboard(16);
+        nov_fine.iter().zip(&nov_macro).map(|(&a, &b)| 0.58 * a + 0.42 * b).collect()
+    } else {
+        nov_fine
+    };
 
     // 山を拾う: ±8 拍で最大、かつ全体の中央値より十分高いもの
     let thr = percentile(&novelty, 0.5) + 0.25 * (percentile(&novelty, 0.95) - percentile(&novelty, 0.5));
@@ -83,7 +115,7 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> (Vec<Sec
     }
     bounds.push(n);
 
-    // 区間ごとの平均ベクトルで似た区間をまとめ、ラベルを振る
+    // 区間ごとの平均ベクトルで似た区間をまとめ、ラベルを振る (ラスサビの半音/全音転調も同一サビとして認識)
     let seg_mean: Vec<Vec<f32>> = bounds
         .windows(2)
         .map(|w| {
@@ -98,7 +130,7 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> (Vec<Sec
     let mut reps: Vec<usize> = Vec::new();
     let mut labels = Vec::new();
     for (i, m) in seg_mean.iter().enumerate() {
-        match reps.iter().position(|&r| cosine(&seg_mean[r], m) > 0.6) {
+        match reps.iter().position(|&r| section_sim(&seg_mean[r], m) > 0.6) {
             Some(k) => labels.push(k),
             None => {
                 labels.push(reps.len());
@@ -128,6 +160,36 @@ pub fn segment(bf: &BeatFeatures, times: &[f64], downbeats: &[bool]) -> (Vec<Sec
     (sections, norm_nov)
 }
 
+/// 2 つの区間平均ベクトルの類似度。先頭 12 次元がクロマ (音名) であるため、
+/// ±2 半音の転調 (ラスサビの半音/全音上げ) でも同一セクションとして捉えられるよう円環シフトの最大値を取る。
+fn section_sim(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() < 12 || b.len() < 12 {
+        return cosine(a, b);
+    }
+    let base = cosine(a, b);
+    let na = a.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let nb = b.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let denom = na * nb;
+    if denom < 1e-9 {
+        return base;
+    }
+    let tail_dot: f32 = a[12..].iter().zip(&b[12..]).map(|(x, y)| x * y).sum();
+    let mut best = base;
+    for shift in [-2isize, -1, 1, 2] {
+        let mut chroma_dot = 0.0f32;
+        for k in 0..12 {
+            let j = (k as isize + shift).rem_euclid(12) as usize;
+            chroma_dot += a[k] * b[j];
+        }
+        // 転調一致はわずかなペナルティ (0.04) を掛けて、無転調一致を優先する
+        let sim = (chroma_dot + tail_dot) / denom - 0.04;
+        if sim > best {
+            best = sim;
+        }
+    }
+    best
+}
+
 fn label_name(i: usize) -> String {
     char::from_u32('A' as u32 + (i as u32 % 26)).unwrap().to_string()
 }
@@ -143,7 +205,7 @@ fn find_repeats(mut kinds: Vec<SectionKind>, labels: &[usize], seg_mean: &[Vec<f
     let hi = percentile(e, 0.7);
     // 同じラベルのほかの区間との似かた (いなければ None)
     let repeat_sim = |i: usize| -> Option<f32> {
-        (0..n).filter(|&j| j != i && labels[j] == labels[i]).map(|j| cosine(&seg_mean[i], &seg_mean[j])).reduce(f32::max)
+        (0..n).filter(|&j| j != i && labels[j] == labels[i]).map(|j| section_sim(&seg_mean[i], &seg_mean[j])).reduce(f32::max)
     };
     // 0.6 (同じラベルにする下限) .. 1.0 を 0..1 に
     let sim01 = |c: f32| ((c - 0.6) / 0.4).clamp(0.0, 1.0);
@@ -188,7 +250,7 @@ fn find_repeats(mut kinds: Vec<SectionKind>, labels: &[usize], seg_mean: &[Vec<f
         if between && unique && matches!(kinds[i], SectionKind::Verse | SectionKind::Build | SectionKind::Break) {
             kinds[i] = SectionKind::Bridge;
             // ほかのどの区間とも似ていないほど確か
-            let nearest = (0..n).filter(|&j| j != i).map(|j| cosine(&seg_mean[i], &seg_mean[j])).fold(-1.0f32, f32::max);
+            let nearest = (0..n).filter(|&j| j != i).map(|j| section_sim(&seg_mean[i], &seg_mean[j])).fold(-1.0f32, f32::max);
             conf[i] = (1.0 - sim01(nearest)).clamp(0.0, 1.0) * 0.8 + 0.1;
             continue;
         }
@@ -271,6 +333,25 @@ mod tests {
         assert_eq!(kinds[2], SectionKind::Climax, "{kinds:?}");
         assert!(kinds.iter().all(|k| *k != SectionKind::Bridge && *k != SectionKind::Chorus));
         assert!(conf[2] <= 0.75);
+    }
+
+    #[test]
+    fn modulated_chorus_matches_original_via_section_sim() {
+        // 12 次元クロマ + 4 次元音色。+2 半音転調したサビでも同一ラベルになることを確認
+        let mut a = vec![0.0f32; 16];
+        a[0] = 1.0; // C
+        a[4] = 0.8; // E
+        a[7] = 0.8; // G
+        a[12] = 0.9;
+        a[13] = 0.7;
+        let mut b = vec![0.0f32; 16];
+        b[2] = 1.0; // D (+2 半音)
+        b[6] = 0.8; // F#
+        b[9] = 0.8; // A
+        b[12] = 0.9;
+        b[13] = 0.7;
+        assert!(cosine(&a, &b) < 0.6, "単純コサインは低いはず");
+        assert!(section_sim(&a, &b) > 0.9, "転調不変類似度は高いはず: {}", section_sim(&a, &b));
     }
 
     const SECTION_MIN: f32 = crate::score::SECTION_CONFIDENCE_MIN;

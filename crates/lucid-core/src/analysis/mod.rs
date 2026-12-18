@@ -68,6 +68,8 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
         .collect();
 
     progress("テンポ・ビート推定");
+    // HPSS でドラムを除いたハーモニックスペクトログラムからクロマを先に取り、小節頭推定にも活かす
+    let chroma = harmony::chroma(&deep.harmonic_spec);
     let (bpm, tempo_confidence) = tempo::estimate_tempo(&onset_env, fr);
     let mut beat_frames = tempo::track_beats(&onset_env, fr, bpm);
     let rhythmic = beat_frames.len() >= 16 && tempo_confidence > 0.05;
@@ -77,7 +79,7 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
         beat_frames = (0..spec.frames).step_by(step.max(1)).collect();
     }
     let (beats_per_bar, phase) = if rhythmic {
-        tempo::estimate_meter_and_phase(&beat_frames, &low, &onset_env)
+        tempo::estimate_meter_and_phase_with_harmony(&beat_frames, &low, &onset_env, Some(&chroma))
     } else {
         (4, 0)
     };
@@ -89,8 +91,6 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
         .collect();
 
     progress("キー・拡張コード推定");
-    // HPSS でドラムを除いたハーモニックスペクトログラムからクロマを取る (和音精度が上がる)
-    let chroma = harmony::chroma(&deep.harmonic_spec);
     let key = harmony::estimate_key(&chroma);
     // 拍の区切り (先頭 0 と末尾を足す)
     let mut bounds: Vec<usize> = Vec::with_capacity(beat_frames.len() + 2);
@@ -258,12 +258,43 @@ fn compute_syncopation(beats: &[Beat], onsets: &[Onset], rhythmic: bool) -> f32 
     (off_w / (on_w + off_w + 1e-6)).clamp(0.0, 1.0)
 }
 
-/// 簡易ダウンサンプル: 整数比で平均を取る (平均は粗いローパスを兼ねる)。
+/// アンチエイリアシング付きダウンサンプル: ハニング窓付き sinc ローパス FIR で折り返し雑音を抑えて間引く。
 fn downsample(x: &[f32], sr: f32) -> (Vec<f32>, f32) {
     let factor = (sr / TARGET_SR).round().max(1.0) as usize;
-    if factor == 1 {
+    if factor == 1 || x.is_empty() {
         return (x.to_vec(), sr);
     }
-    let y = x.chunks(factor).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
+    // カットオフ = 新しいナイキスト周波数の 0.90 倍
+    let half = (factor * 4).clamp(4, 16) as isize;
+    let fc = 0.45 / factor as f32;
+    let mut kern = Vec::with_capacity((2 * half + 1) as usize);
+    let mut ksum = 0.0f32;
+    for i in -half..=half {
+        let t = i as f32;
+        let sinc = if i == 0 {
+            2.0 * fc
+        } else {
+            (std::f32::consts::TAU * fc * t).sin() / (std::f32::consts::PI * t)
+        };
+        let win = 0.5 * (1.0 + (std::f32::consts::PI * t / (half as f32 + 1.0)).cos());
+        let w = sinc * win;
+        kern.push(w);
+        ksum += w;
+    }
+    for w in &mut kern {
+        *w /= ksum;
+    }
+    let out_len = x.len().div_ceil(factor);
+    let mut y = Vec::with_capacity(out_len);
+    let n = x.len() as isize;
+    for oi in 0..out_len {
+        let center = (oi * factor) as isize;
+        let mut acc = 0.0f32;
+        for (j, &w) in kern.iter().enumerate() {
+            let idx = (center + j as isize - half).clamp(0, n - 1) as usize;
+            acc += x[idx] * w;
+        }
+        y.push(acc);
+    }
     (y, sr / factor as f32)
 }

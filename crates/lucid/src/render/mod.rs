@@ -2296,7 +2296,8 @@ mod scene_preview_tests {
             let mut max_step = 0.0f32;
             for k in 0..(75 * 60) {
                 let t = k as f64 / 60.0;
-                let f = plan.frame(&geo, t, (1280.0, 720.0), 0.5, 0.5, 0.0, 0.5, false);
+                let audio = crate::city::CityAudioInput { level: 0.5, ..Default::default() };
+                let f = plan.frame(&geo, t, (1280.0, 720.0), 0.5, 0.5, &audio, false);
                 let e = f.cam_pos;
                 assert!(e[1] > geo.roof_at(e[0], e[2]) + 0.3, "t={t:.2} カメラがビルの中 {e:?}");
                 if let Some(p) = prev {

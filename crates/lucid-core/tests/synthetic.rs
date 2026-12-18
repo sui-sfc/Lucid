@@ -186,3 +186,35 @@ fn analyzes_waltz_triple_meter() {
     let m = analyze(&audio, |_| {});
     assert_eq!(m.beats_per_bar, 3, "bpm = {}, beats_per_bar = {}", m.bpm, m.beats_per_bar);
 }
+
+#[test]
+fn analyzes_detuned_a442_song() {
+    // A4 = 442Hz (+0.45% ≒ +8 セント) の楽曲でもキー・コードが正確に推定されることを確認
+    let ratio = 442.0 / 440.0;
+    let bpm = 120.0;
+    let beat = 60.0 / bpm;
+    let bar = beat * 4.0;
+    let progression: [[f32; 3]; 4] = [
+        [261.63 * ratio, 329.63 * ratio, 392.00 * ratio], // C
+        [220.00 * ratio, 261.63 * ratio, 329.63 * ratio], // Am
+        [174.61 * ratio, 220.00 * ratio, 261.63 * ratio], // F
+        [196.00 * ratio, 246.94 * ratio, 293.66 * ratio], // G
+    ];
+    let n = (16.0 * bar * SR as f32) as usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / SR as f32;
+        let chord = progression[((t / bar) as usize) % 4];
+        let mut s: f32 = chord.iter().map(|&f| tone(f, t) + 0.3 * tone(f * 2.0, t)).sum::<f32>() * 0.14;
+        let bt = t % beat;
+        s += 0.7 * (-bt * 30.0).exp() * tone(55.0 + 50.0 * (-bt * 40.0).exp(), bt);
+        out.push(s * 0.7);
+    }
+    let audio = DecodedAudio { sample_rate: SR, channels: 1, samples: out, meta: TrackMeta::default() };
+    let m = analyze(&audio, |_| {});
+    let ok = (m.key.tonic == 0 && m.key.mode == Mode::Major) || (m.key.tonic == 9 && m.key.mode == Mode::Minor);
+    assert!(ok, "A=442Hz key = {}", m.key.name());
+    let names: Vec<String> = m.chords.iter().map(|c| c.name()).collect();
+    let good = names.iter().filter(|n| ["C", "Am", "F", "G"].contains(&n.as_str())).count();
+    assert!(good as f32 / names.len().max(1) as f32 > 0.7, "A=442Hz chords = {names:?}");
+}
