@@ -741,18 +741,6 @@ impl CityGeometry {
             landmarks.push(Landmark { pos: [0.0, 4.0, 0.0] });
         }
 
-        // ランドマーク屋上のスカイライン・ビーコン (kind = 6.0: ボーカル/スネア/ドロップに連動して夜空へ伸びる光柱)
-        for (li, lm) in landmarks.iter().enumerate() {
-            let beam_h = (6.0 + 10.0 * prof.spire + 4.0 * hash01(seed ^ 0xBEAC, li as u32)).clamp(5.0, 22.0);
-            let p0 = [lm.pos[0], lm.pos[1], lm.pos[2]];
-            let p1 = [lm.pos[0], lm.pos[1] + beam_h, lm.pos[2]];
-            segs.push(CitySeg {
-                a: [p0[0], p0[1], p0[2], LAYER_BUILDING],
-                b: [p1[0], p1[1], p1[2], 6.0],
-                c: [lm.pos[1] + beam_h, (li % SPEC_BANDS) as f32, lm.pos[1], 0.0],
-            });
-        }
-
         let boxes: Vec<[f32; 5]> = blds.iter().map(|b| [b.x0, b.x1, b.z0, b.z1, b.y1]).collect();
         let hmap = build_hmap(&boxes);
         let max_height = tops.last().copied().unwrap_or(10.0);
