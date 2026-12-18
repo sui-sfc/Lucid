@@ -13,7 +13,7 @@
 |---|---|
 | `city/mod.rs` | 公開型・定数 (`CityUniform`, `CitySeg`, `CityPoint`, `CityVert`, `CityAudioInput`, `CityProfile`, `ScanShape`, `RenderStyle`, `CityPalette`, `ShotKind`, `LyricWall`, `ProjCam`, `CityFrame`) |
 | `city/math.rs` | ヒープ確保ゼロの 3D ベクトル・4×4 行列演算・逆行列・画面投影・決定的 PRNG・補間・色相回転 |
-| `city/geometry.rs` | 都市ジオメトリ生成・高さ地図 (`hmap`/`roofs`)・視錐台カリング・レイキャスト・電車線分・屋上ビーコン |
+| `city/geometry.rs` | 都市ジオメトリ生成・高さ地図 (`hmap`/`roofs`)・視錐台カリング・レイキャスト・電車線分 |
 | `city/flight.rs` | カットなし飛行ルート (`Flight`) の経路構築・最低高度平滑化・進行方向の前計算テーブル |
 | `city/plan.rs` | 1 曲分の演出計画 (`CityPlan`)・走査前線・停電・カメラワーク・歌詞配置・パレット補間 |
 | `city/hud.rs` | HUD ラベルとフレーム枠生成 |
@@ -73,8 +73,8 @@
 ### 3.1 今回実装した演出改善・追加
 これまで `VisualScore` で解析済みでありながら SCAN CITY で使われていなかった特徴量を接続し、視覚的バリエーションと一体感を強化しました。
 
-1. **ランドマーク屋上スカイライン・ビーコン (`kind = 6.0`)**
-   - 各高層ランドマークの屋上から夜空へ伸びる垂直光柱を追加。ボーカル存在感・スネア・溜め (`BuildUp`)・ドロップ・転調・スペクトル帯域に応じて伸縮・明滅し、遠景のシルエットに立体感とライブ感を与える。
+1. ~~**ランドマーク屋上スカイライン・ビーコン (`kind = 6.0`)**~~ (取り下げ)
+   - 屋上から夜空へ伸びる光柱。線画の街に馴染まなかったため削除した。
 2. **`BuildUp` / `Drop` / `Modulation` / `Snare` の先読み演出連動**
    - `CityAudioInput` 経由で `snare` / `build` / `drop` / `mod_pulse` / `vocal` / `tension` を `CityPlan::frame` と `city.wgsl` へ統合。
    - **BuildUp**: 画角をじわっと締め、走査帯を鋭く絞って溜めを演出。

@@ -1,6 +1,6 @@
 //! スキャン都市 (Scene Layer のシーン `scan_city`)。
 //!
-//! - [`geometry`]: 曲ごとの種から、線画の街 (街区・ビル・道路・線路・人と車・スカイラインビーコン) を自動で組み立てる (`CityGeometry`)
+//! - [`geometry`]: 曲ごとの種から、線画の街 (街区・ビル・道路・線路・人と車) を自動で組み立てる (`CityGeometry`)
 //! - [`flight`]: 一曲をカットなしの一本の飛行で撮る飛行ルート (`Flight`)
 //! - [`plan`]: Visual Score からカメラ・走査の前線・停電・歌詞配置・演出キューを計算する (`CityPlan`)
 //! - [`hud`]: 再生位置と解析結果から HUD を生成する (`hud`)
@@ -41,14 +41,13 @@ pub const MAX_TILES: usize = 64;
 /// 遠くの切り取り面 (霞で消えきる距離より遠く)
 pub(crate) const FAR: f32 = 1000.0;
 
-/// 線分 1 本 (インスタンス)。a.w = 層, b.w = 種類 (0 建物の稜線 / 1 階の線 / 2 道路 / 3 線路 / 4 地図の格子 / 5 電車 / 6 屋上ビーコン)
+/// 線分 1 本 (インスタンス)。a.w = 層, b.w = 種類 (0 建物の稜線 / 1 階の線 / 2 道路 / 3 線路 / 4 地図の格子 / 5 電車)
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
 pub struct CitySeg {
     pub a: [f32; 4],
     pub b: [f32; 4],
-    /// 建物の線: [建物の屋上の高さ, スペアナの帯域 (0..SPEC_BANDS), 予備, 予備]。
-    /// 屋上ビーコン (kind = 6): [光柱の上端, 帯域, 屋上の高さ, 0]。それ以外は 0
+    /// 建物の線: [建物の屋上の高さ, スペアナの帯域 (0..SPEC_BANDS), 予備, 予備]。それ以外は 0
     pub c: [f32; 4],
 }
 
@@ -504,8 +503,6 @@ mod tests {
             assert!(g.points.len() <= MAX_POINTS + AGENTS);
             assert!(!g.landmarks.is_empty());
             assert!(g.faces.len().is_multiple_of(3));
-            // ランドマーク屋上のビーコン線分が生成されていること
-            assert!(g.segs.iter().any(|seg| (seg.b[3] - 6.0).abs() < 0.01));
         }
     }
 

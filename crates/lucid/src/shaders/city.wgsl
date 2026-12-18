@@ -279,13 +279,13 @@ struct LineOut {
     @location(1) across: f32,
     @location(2) half_w: f32,
     @location(3) kind_layer: vec2<f32>,
-    @location(4) bld: vec3<f32>,
+    @location(4) bld: vec2<f32>,
 };
 
 @vertex
 fn vs_line(@builtin(vertex_index) vid: u32, @location(0) a: vec4<f32>, @location(1) b: vec4<f32>, @location(2) bi: vec4<f32>) -> LineOut {
     var o: LineOut;
-    o.bld = bi.xyz;
+    o.bld = bi.xy;
     let kind = b.w;
     let layer = a.w;
     let pa = pull(tiled(a.xyz));
@@ -315,7 +315,7 @@ fn vs_line(@builtin(vertex_index) vid: u32, @location(0) a: vec4<f32>, @location
     let len = length(dir);
     dir = select(vec2<f32>(1.0, 0.0), dir / max(len, 1e-4), len > 1e-4);
     let nrm = vec2<f32>(-dir.y, dir.x);
-    // 種類ごとの太さ: 稜線, 階の線, 道路, 線路, 地図の格子, 電車, 屋上ビーコン
+    // 種類ごとの太さ: 稜線, 階の線, 道路, 線路, 地図の格子, 電車
     var wpx = 0.75;
     if (kind < 0.5) {
         wpx = 0.85;
@@ -327,12 +327,9 @@ fn vs_line(@builtin(vertex_index) vid: u32, @location(0) a: vec4<f32>, @location
         wpx = 0.7;
     } else if (kind < 4.5) {
         wpx = 0.45;
-    } else if (kind < 5.5) {
+    } else {
         // 電車
         wpx = 0.7;
-    } else {
-        // ランドマーク屋上のスカイライン・ビーコン (ボーカル・スネア・ドロップで太くなる)
-        wpx = 1.0 + 0.9 * c.fx_music.x + 1.1 * c.fx_audio.x + 1.4 * c.fx_audio.z;
     }
     let hw = wpx * c.cam.w + 0.6;
     var corner = array<vec2<f32>, 6>(
@@ -371,21 +368,6 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     let mod_p = c.fx_audio.w;
     let vocal = c.fx_music.x;
     let tension = c.fx_music.y;
-
-    // ランドマーク屋上のスカイライン・ビーコン (kind = 6): 夜空へ伸びる光柱
-    if (kind > 5.5) {
-        let base_y = in.bld.z;
-        let top_y = max(in.bld.x, base_y + 1.0);
-        let u = clamp((in.world.y - base_y) / (top_y - base_y), 0.0, 1.0);
-        // 音の強さとボーカル・溜め・ドロップで光柱の伸びが変わる
-        let reach = clamp(0.18 + 0.55 * vocal + 0.35 * build + 0.45 * snare + 0.7 * drop_p + 0.5 * mod_p + 0.25 * spec_level(in.bld.y), 0.0, 1.0);
-        let tip = (1.0 - smoothstep(reach * 0.5, reach, u)) * (1.0 - u);
-        let pulse = 0.22 + 0.55 * vocal + 0.75 * snare + 1.1 * drop_p + 0.9 * mod_p + 0.4 * build;
-        var bcol = mix(c.col_scan.rgb, vec3<f32>(1.0, 0.96, 0.88), clamp(snare * 0.6 + drop_p * 0.7 + mod_p * 0.8, 0.0, 1.0));
-        let alpha_core = pow(aa, 1.4);
-        bcol = bcol * pulse * tip * max(power_mult(in.world), 0.3 * sl.x);
-        return vec4<f32>(bcol * alpha_core * rv * c.look.x * fog(in.world), 0.0);
-    }
 
     var base = 0.3;
     if (kind < 0.5) {
