@@ -1968,6 +1968,7 @@ dependencies = [
  "glyphon",
  "image",
  "keyring-core",
+ "lucid-city",
  "lucid-core",
  "naga",
  "pollster",
@@ -1980,6 +1981,16 @@ dependencies = [
  "windows",
  "windows-native-keyring-store",
  "winit",
+]
+
+[[package]]
+name = "lucid-city"
+version = "0.7.0"
+dependencies = [
+ "bytemuck",
+ "lucid-core",
+ "naga",
+ "wgpu",
 ]
 
 [[package]]

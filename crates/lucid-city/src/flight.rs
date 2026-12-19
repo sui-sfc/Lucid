@@ -11,12 +11,12 @@ use lucid_core::score::SectionKind;
 /// 経路の点の間隔 (ワールド単位)
 const FDS: f32 = 0.25;
 /// 飛行ルートの終わりに、上昇しながら停電していく秒数
-pub(crate) const FINALE_SECS: f64 = 6.0;
+pub const FINALE_SECS: f64 = 6.0;
 /// 時刻の表の間隔 (秒)
 const FDT: f64 = 0.05;
 
 /// 飛行ルート: 一曲を、カットなしの一本の飛行で撮る。
-pub(crate) struct Flight {
+pub struct Flight {
     /// 経路 (FDS ごとの xz。曲がり角は丸めてある)
     path: Vec<[f32; 2]>,
     /// 経路の各点で必要な最低の高さ (ビルの手前から上がり始め、越えたらゆっくり下りる)
@@ -28,7 +28,7 @@ pub(crate) struct Flight {
     /// 時刻 (FDT ごと) → 前後 1.5 秒で平滑化した進行方向 (毎フレームの 51 回サンプルを O(1) 補間にする)
     headings: Vec<[f32; 2]>,
     /// 最後に進む向き (夜明けの方角)
-    pub(crate) end_dir: [f32; 2],
+    pub end_dir: [f32; 2],
 }
 
 /// セクションごとの飛び方: (速さ, 高さ, 見上げる角度, 画角, 横揺れ)
@@ -48,7 +48,7 @@ fn flight_pose(kind: SectionKind, energy: f32, progress: f32) -> [f32; 5] {
 
 impl Flight {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build(
+    pub fn build(
         geo: &CityGeometry,
         seed: u32,
         sections: &[(f64, f64, SectionKind, String, f32)],
@@ -263,7 +263,7 @@ impl Flight {
     }
 
     /// 経路の各点で必要な最低の高さを決める (郊外で低くなるぶんは plan 側の倍率で)
-    pub(crate) fn build_floor(&mut self, geo: &CityGeometry, suburb: &dyn Fn(f32, f32) -> f32) {
+    pub fn build_floor(&mut self, geo: &CityGeometry, suburb: &dyn Fn(f32, f32) -> f32) {
         let n = self.path.len();
         let mut need = vec![0.0f32; n];
         for (i, nd) in need.iter_mut().enumerate() {
@@ -324,18 +324,18 @@ impl Flight {
         self.floor[i] + (self.floor[(i + 1).min(self.floor.len() - 1)] - self.floor[i]) * k
     }
 
-    pub(crate) fn pos(&self, s: f32) -> [f32; 2] {
+    pub fn pos(&self, s: f32) -> [f32; 2] {
         self.at_s(&self.path, s)
     }
 
-    pub(crate) fn tangent(&self, s: f32) -> [f32; 2] {
+    pub fn tangent(&self, s: f32) -> [f32; 2] {
         let (a, b) = (self.pos(s - 1.5), self.pos(s + 1.5));
         let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
         let l = (dx * dx + dz * dz).sqrt().max(1e-4);
         [dx / l, dz / l]
     }
 
-    pub(crate) fn sample(&self, t: f64) -> (f32, [f32; 4]) {
+    pub fn sample(&self, t: f64) -> (f32, [f32; 4]) {
         let f = (t.max(0.0) / FDT).min((self.dist.len() - 1) as f64);
         let i = (f.floor() as usize).min(self.dist.len().saturating_sub(2));
         let k = (f - i as f64) as f32;
@@ -375,7 +375,7 @@ impl Flight {
     }
 
     /// カメラ: 位置・注視点・上方向・画角
-    pub(crate) fn camera(&self, t: f64, motion: f32) -> ([f32; 3], [f32; 3], [f32; 3], f32) {
+    pub fn camera(&self, t: f64, motion: f32) -> ([f32; 3], [f32; 3], [f32; 3], f32) {
         let (s, p) = self.sample(t);
         let eye = self.eye(t, motion);
         let tg = self.heading(t);

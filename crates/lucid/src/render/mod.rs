@@ -9,7 +9,7 @@
 //! 3. ポストプロセス合成 (sRGB): 色収差・グリッチ・2 段階ブルーム・スキャンライン・ACES トーンマップ
 //! 4. 歌詞とテレメトリ HUD (glyphon): トーンマップ後にくっきり重ねる
 
-mod city_pass;
+
 pub mod offscreen;
 pub mod text;
 
@@ -109,7 +109,7 @@ struct CoreRenderer {
     /// 操作画面 (egui) の描画
     gui: egui_wgpu::Renderer,
     /// スキャン都市の 3D 線画
-    city: city_pass::CityPass,
+    city: lucid_city::CityPass,
 }
 
 impl CoreRenderer {
@@ -383,7 +383,7 @@ impl CoreRenderer {
         );
         let text = TextLayer::new(&device, &queue, format);
         let gui = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        let city = city_pass::CityPass::new(&device, &queue, width, height);
+        let city = lucid_city::CityPass::new(&device, &queue, width, height);
         Self {
             device,
             queue,
