@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-lucid-core = { path = "../lucid-core" }
+lucid-core = { path = "../lucid-core", default-features = false }
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 
