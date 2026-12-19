@@ -2,13 +2,13 @@
 //!
 //! 街の頂点は曲の種が変わったときだけ GPU に載せ直す。深度は建物の面で書き、線と点は深度で隠れる。
 
-use super::HDR_FORMAT;
-use crate::city::{CityGeometry, CityPoint, CitySeg, CityUniform, CityVert};
+use crate::HDR_FORMAT;
+use crate::{CityGeometry, CityPoint, CitySeg, CityUniform, CityVert};
 use std::sync::Arc;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// 一度に描く区画の最大数 (カメラに映る区画だけを近い順に)。点群は中央の 3×3 だけ
-const MAX_TILES: usize = crate::city::MAX_TILES;
+const MAX_TILES: usize = crate::MAX_TILES;
 /// 動的オフセットの間隔 (wgpu の最小アラインメント)
 const TILE_STRIDE: u64 = 256;
 
@@ -114,7 +114,7 @@ impl CityPass {
             bind_group_layouts: &[Some(&bgl), Some(&tile_bgl)],
             immediate_size: 0,
         });
-        let module = device.create_shader_module(wgpu::include_wgsl!("../shaders/city.wgsl"));
+        let module = device.create_shader_module(wgpu::include_wgsl!("shaders/city.wgsl"));
         let additive = wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
@@ -214,7 +214,7 @@ impl CityPass {
                     if k & 2 == 0 { b.lo[1] } else { b.hi[1] },
                     if k & 4 == 0 { b.lo[2] } else { b.hi[2] },
                 ];
-                if let Some(q) = crate::city::project(&u.view_proj, p, 1.0, 1.0) {
+                if let Some(q) = crate::project(&u.view_proj, p, 1.0, 1.0) {
                     x0 = x0.min(q[0]);
                     y0 = y0.min(q[1]);
                     x1 = x1.max(q[0]);
@@ -305,8 +305,8 @@ impl CityPass {
         }
         self.train_n = self.train_staging.len() as u32;
         // カメラに映る区画を、霞で消える距離まで近い順に敷く (再利用バッファでヒープ確保なし)
-        let span = 2.0 * crate::city::WORLD;
-        crate::city::visible_tiles_into(u, geo.max_height, &mut self.tiles_buf);
+        let span = 2.0 * crate::WORLD;
+        crate::visible_tiles_into(u, geo.max_height, &mut self.tiles_buf);
         let tile_count = self.tiles_buf.len();
         let needed_bytes = (TILE_STRIDE as usize) * (tile_count + 1);
         if self.tile_staging.len() < needed_bytes {

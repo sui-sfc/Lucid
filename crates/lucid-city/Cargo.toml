@@ -1,0 +1,18 @@
+[package]
+name = "lucid-city"
+description = "Lucid のスキャン都市: 曲の解析から街を組み立て、演出を計算し、wgpu で描く (Lucid と Lucid Stage で共有)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lucid-core = { path = "../lucid-core" }
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+
+[features]
+# Lucid 本体のテストが使う検証用の関数・環境変数での切り替え
+test-hooks = []
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }

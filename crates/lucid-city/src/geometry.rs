@@ -7,8 +7,8 @@ use super::{
 };
 
 /// 点群の上限 (壁面・屋上・路面)。GPU の負担を抑える
-pub(crate) const MAX_POINTS: usize = 130_000;
-pub(crate) const AGENTS: usize = 6000;
+pub const MAX_POINTS: usize = 130_000;
+pub const AGENTS: usize = 6000;
 
 const HMAP: usize = (2.0 * WORLD) as usize;
 const ROOF_RES: usize = 2 * HMAP;
@@ -68,7 +68,7 @@ pub fn visible_tiles_into(u: &CityUniform, max_height: f32, out: &mut Vec<(i32, 
 }
 
 /// カメラに映る区画 (区画の番号 x, z) を近い順に返す。
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn visible_tiles(u: &CityUniform, max_height: f32) -> Vec<(i32, i32)> {
     let mut out = Vec::with_capacity(MAX_TILES);
     visible_tiles_into(u, max_height, &mut out);
@@ -397,7 +397,7 @@ impl CityGeometry {
     }
 
     /// 時刻 `t` に線路を走っている電車の線画 (区画の座標。区画ごとに敷き直して描く)。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn train_segs(&self, t: f64) -> Vec<CitySeg> {
         let mut out = Vec::with_capacity(98);
         self.train_segs_into(t, &mut out);
@@ -561,7 +561,13 @@ impl CityGeometry {
                         }
                         let d = density(c);
                         let r = rng.next();
-                        let h = (0.6 + 2.2 * rng.next() + d * 30.0 * r.powf(1.6) + if r > 0.985 { 12.0 } else { 0.0 }) * prof.height;
+                        let mut h = (0.6 + 2.2 * rng.next() + d * 30.0 * r.powf(1.6) + if r > 0.985 { 12.0 } else { 0.0 }) * prof.height;
+                        if let Some(cl) = &prof.clearing {
+                            match cl.limit(x0, x1, z0, z1) {
+                                None => continue,
+                                Some(cap) => h = h.min(cap * (0.5 + 0.5 * hash01(id, 91))),
+                            }
+                        }
                         blds.push(Bld { x0, x1, z0, z1, y0: 0.0, y1: h, id });
                         // 高い建物は上に細い塔を載せる
                         if h > 9.0 && rng.next() < 0.2 + 0.6 * prof.spire {

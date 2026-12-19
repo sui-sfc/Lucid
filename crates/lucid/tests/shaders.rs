@@ -59,7 +59,7 @@ fn foreground_shader_is_valid() {
 
 #[test]
 fn city_shader_is_valid() {
-    validate("city.wgsl", include_str!("../src/shaders/city.wgsl"));
+    validate("city.wgsl", include_str!("../../lucid-city/src/shaders/city.wgsl"));
 }
 
 #[test]

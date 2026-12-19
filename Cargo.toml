@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lucid-core", "crates/lucid"]
+members = ["crates/lucid-core", "crates/lucid-city", "crates/lucid"]
 
 [workspace.package]
 version = "0.7.0"

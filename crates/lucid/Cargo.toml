@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 lucid-core = { path = "../lucid-core" }
+lucid-city = { path = "../lucid-city" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,6 +29,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 sys-locale = "0.3.2"
 
 [dev-dependencies]
+lucid-city = { path = "../lucid-city", features = ["test-hooks"] }
 # シェーダー (WGSL) の文法・型をテストで検証する。wgpu が内部で使うものと同じ版
 naga = { version = "30", features = ["wgsl-in"] }
 

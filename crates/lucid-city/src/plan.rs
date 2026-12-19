@@ -336,7 +336,7 @@ impl CityPlan {
             #[allow(unused_mut)]
             let (shape, mut render, palette) = pick_style(i, *kind, *energy, minor, hs);
             // プレビュー用: 描き方を固定して確かめる
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if i > 0 && std::env::var("LUCID_SCAN_RENDER").is_ok_and(|v| v == "spectrum") {
                 render = RenderStyle::Spectrum;
             }
@@ -412,7 +412,7 @@ impl CityPlan {
                 #[allow(unused_mut)]
                 let mut kind = pick_shot(sc.kind, h, prev);
                 // プレビュー用: 撮り方を固定して確かめる
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 if si > 0 && std::env::var("LUCID_SCAN_SHOT").is_ok_and(|v| v == "dolly") {
                     kind = ShotKind::DollyZoom;
                 }
@@ -1345,7 +1345,7 @@ impl CityPlan {
     }
 
     /// 今のカメラから、刻んだ歌詞が読めるか
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn lyric_visible(&self, geo: &CityGeometry, wall: &LyricWall, t: f64, size: (f32, f32), motion: f32) -> bool {
         let (v, ..) = self.view_check(geo, t, size, motion);
         let probes = self.lyric_probes(geo, wall);
@@ -1353,12 +1353,12 @@ impl CityPlan {
     }
 
     /// カットの時刻 (テスト用)
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn cut_times(&self) -> Vec<f64> {
         self.shots.iter().map(|s| s.start).collect()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn shot_kinds(&self) -> Vec<ShotKind> {
         self.shots.iter().map(|s| s.kind).collect()
     }
