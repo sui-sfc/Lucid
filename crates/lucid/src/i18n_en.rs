@@ -423,6 +423,15 @@ pub static EN: &[(&str, &str)] = &[
     ("動画を書き出しました: {}", "Video exported: {}"),
     ("動画の書き出しを中止しました", "Video export stopped"),
     ("動画を書き出せませんでした: {}", "Could not export the video: {}"),
+    ("画面比率", "Aspect ratio"),
+    ("16:9 (横)", "16:9 (Landscape)"),
+    ("9:16 (縦 / Shorts)", "9:16 (Vertical / Shorts)"),
+    ("1:1 (正方形)", "1:1 (Square)"),
+    ("書き出し区間", "Clip range"),
+    ("区間を指定", "Custom range"),
+    ("開始", "Start"),
+    ("終了", "End"),
+    ("0 なら曲の最後まで書き出します", "Leave 0 to export until the end of the track"),
 ];
 
 /// ソースに `tr("…")` の形で書かれていない (列挙型や解析の段階名から来る) キー
@@ -477,4 +486,7 @@ pub static EXTRA_KEYS: &[&str] = &[
     "波紋",
     "光跡",
     "年輪",
+    "16:9 (横)",
+    "9:16 (縦 / Shorts)",
+    "1:1 (正方形)",
 ];

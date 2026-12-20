@@ -117,7 +117,8 @@ impl Job {
 /// 書き出しを裏のスレッドで始める。GPU は画面の描画と同じデバイスを使う。
 pub fn start(device: wgpu::Device, queue: wgpu::Queue, req: Request) -> Job {
     let duration = req.samples.len() as f64 / req.channels.max(1) as f64 / req.sample_rate.max(1) as f64;
-    let total = (duration * req.settings.fps() as f64).ceil().max(1.0) as u64;
+    let (t0, t1) = req.settings.clip_range(duration);
+    let total = ((t1 - t0).max(0.0) * req.settings.fps() as f64).ceil().max(1.0) as u64;
     let done = Arc::new(AtomicU64::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -140,7 +141,13 @@ fn run(device: wgpu::Device, queue: wgpu::Queue, req: Request, total: u64, done:
     let s = &req.settings;
     let (w, h) = s.size();
     let fps = s.fps();
-    let pcm = to_pcm16(&req.samples, req.channels, req.sample_rate);
+    let ch = req.channels.max(1);
+    let total_frames = req.samples.len() / ch;
+    let duration = total_frames as f64 / req.sample_rate.max(1) as f64;
+    let (t0, t1) = s.clip_range(duration);
+    let f0 = ((t0 * req.sample_rate as f64).round() as usize).min(total_frames);
+    let f1 = ((t1 * req.sample_rate as f64).round() as usize).clamp(f0, total_frames);
+    let pcm = to_pcm16(&req.samples[f0 * ch..f1 * ch], req.channels, req.sample_rate);
 
     // エンコーダーは COM を使うので専用のスレッドに置く。フレームのバッファは使い回す
     let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
@@ -184,7 +191,7 @@ fn run(device: wgpu::Device, queue: wgpu::Queue, req: Request, total: u64, done:
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let (vs, segs, rects, text) = frames.step(i as f64 / fps as f64, 1.0 / fps as f32);
+        let (vs, segs, rects, text) = frames.step(t0 + i as f64 / fps as f64, 1.0 / fps as f32);
         if off.push(vs, segs, &rects, &text, &mut buf) {
             let next = free_rx.try_recv().unwrap_or_default();
             if !send(std::mem::replace(&mut buf, next)) {
@@ -317,6 +324,9 @@ pub fn to_pcm16(samples: &[f32], channels: usize, rate: u32) -> Pcm16 {
     let out_ch = ch.min(2);
     let frames = samples.len() / ch;
     let out_rate = if rate == 44_100 || rate == 48_000 { rate } else if rate % 44_100 == 0 { 44_100 } else { 48_000 };
+    if frames == 0 {
+        return Pcm16 { samples: Vec::new(), rate: out_rate, channels: out_ch as u32 };
+    }
     let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
     let mut out = Vec::new();
     if out_rate == rate {
@@ -375,6 +385,11 @@ mod tests {
             let (w, hh) = c.size();
             assert_eq!(w * 9, hh * 16);
             assert!(w % 4 == 0 && hh % 2 == 0);
+            for (aspect, _) in crate::config::EXPORT_ASPECTS {
+                let ca = ExportConfig { height: h, aspect: aspect.into(), ..Default::default() };
+                let (aw, ah) = ca.size();
+                assert!(aw % 4 == 0 && ah % 2 == 0, "{aspect}: {aw}x{ah}");
+            }
         }
     }
 

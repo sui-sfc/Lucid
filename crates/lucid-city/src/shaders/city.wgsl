@@ -257,7 +257,36 @@ fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
     }
     let sl = scan_light_at(in.world);
     // ほぼ黒。走査の直後だけ面がうっすら光る
-    var col = c.col_line.rgb * (0.006 + 0.03 * sl.y + (0.05 + 0.12 * c.style.w) * sl.x + 0.35 * contour(in.world) * sl.z + 0.02 * c.style.w) * fog(in.world);
+    let dist_cam = length(in.world - c.cam.xyz);
+    let fg_fade = fog(in.world);
+    var col = c.col_line.rgb * (0.006 + 0.03 * sl.y + (0.05 + 0.12 * c.style.w) * sl.x + 0.35 * contour(in.world) * sl.z + 0.02 * c.style.w) * fg_fade;
+    // 近景〜中景の建築ディテール: ワールド座標ベースのプロシージャル窓グリッド (頂点追加なし)
+    let detail_fade = (1.0 - smoothstep(45.0, 160.0, dist_cam)) * fg_fade;
+    if (detail_fade > 0.01 && in.world.y > 0.35 && in.world.y < in.bld.x - 0.18) {
+        let cell_h = floor(in.world.y * 1.45);
+        let cell_u = floor((in.world.x + in.world.z) * 1.25);
+        let f_y = fract(in.world.y * 1.45);
+        let f_u = fract((in.world.x + in.world.z) * 1.25);
+        let in_win = step(0.22, f_y) * step(f_y, 0.72) * step(0.18, f_u) * step(f_u, 0.82);
+        let lit_rnd = hash1(cell_u * 13.7 + cell_h * 41.3 + in.rnd * 197.0);
+        let win_on = step(0.76, lit_rnd) * in_win;
+        let win_col = mix(c.col_line.rgb, vec3<f32>(1.0, 0.90, 0.72), hash1(lit_rnd * 53.1) * 0.55);
+        col = col + win_col * win_on * (0.045 + 0.09 * sl.y + 0.06 * sl.x) * detail_fade;
+    }
+    // 高層ビル屋上縁の航空障害灯 (赤い点滅ビーコン)
+    if (in.bld.x > 10.0 && in.world.y > in.bld.x - 0.25 && detail_fade > 0.01) {
+        let blink = pow(0.5 + 0.5 * sin(c.reveal.z * 2.8 + in.rnd * 25.0), 6.0);
+        let edge_hash = hash1(floor(in.world.x * 2.0) * 19.1 + floor(in.world.z * 2.0) * 37.3 + in.rnd * 11.0);
+        if (edge_hash > 0.965) {
+            col = col + vec3<f32>(1.0, 0.16, 0.12) * (0.28 + 0.95 * blink) * detail_fade;
+        }
+    }
+    // 路面付近の濡れたアスファルト風の走査光バウンス
+    if (in.world.y < 0.08 && detail_fade > 0.01) {
+        let puddle = hash1(floor(in.world.x * 1.8) * 17.3 + floor(in.world.z * 1.8) * 29.7);
+        let wet = smoothstep(0.45, 0.95, puddle);
+        col = col + c.col_scan.rgb * (0.018 + 0.065 * sl.x + 0.03 * sl.y) * wet * detail_fade;
+    }
     col = mix(col, heat(0.08 + 0.12 * in.rnd) * 0.08, c.look.z);
     // スペアナ: 満ちた所の面をほのかに光らせる (下ほど明るい)
     let sf = spec_fill(in.world.y, in.bld.x, in.bld.y);
@@ -331,7 +360,9 @@ fn vs_line(@builtin(vertex_index) vid: u32, @location(0) a: vec4<f32>, @location
         // 電車
         wpx = 0.7;
     }
-    let hw = wpx * c.cam.w + 0.6;
+    let raw_hw = wpx * c.cam.w + 0.6;
+    // サブピクセル細線のシマーを抑える下限クランプ (過膨張ぶんは fs_line のカバレッジで減衰)
+    let hw = max(raw_hw, 0.85);
     var corner = array<vec2<f32>, 6>(
         vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(0.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
@@ -425,7 +456,10 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     col = mix(col, a.rgb * (0.6 + 1.6 * base), a.w * 0.55);
     // 停電: 明かりを落とし、走査の前線が通る所だけ輪郭を見せる。点灯の境目は白く光る
     col = col * max(power_mult(in.world), 0.35 * sl.x) + (c.col_scan.rgb + vec3<f32>(0.6)) * power_rim(in.world) * base * 2.0;
-    return vec4<f32>(col * aa * rv * c.look.x * fog(in.world), 0.0);
+    // 遠方の消失点付近は線分が密集して加算白飛びしやすいため、距離でなだらかに圧縮する
+    let cam_dist = length(in.world - c.cam.xyz);
+    let crowd_atten = mix(1.0, 0.56, smoothstep(55.0, 210.0, cam_dist));
+    return vec4<f32>(col * aa * rv * c.look.x * fog(in.world) * crowd_atten, 0.0);
 }
 
 // ───────────────────────── 3. 点 ─────────────────────────
@@ -468,8 +502,8 @@ fn vs_point(@builtin(vertex_index) vid: u32, @location(0) p: vec4<f32>, @locatio
         // 字の色は走査光 (背後で光っている色) の反対の色相を白に寄せたもの (背景の光に溶けず読める)
         let sc = c.col_scan.rgb / max(max(c.col_scan.r, max(c.col_scan.g, c.col_scan.b)), 1e-3);
         let comp = vec3<f32>(1.0) - sc;
-        let ink = mix(comp / max(max(comp.r, max(comp.g, comp.b)), 1e-3), vec3<f32>(1.0), 0.45);
-        col = mix(ink * 2.0 * tw, vec3<f32>(1.0, 0.97, 0.9) * 2.6, fresh) * c.lyric.y * fade;
+        let ink = mix(comp / max(max(comp.r, max(comp.g, comp.b)), 1e-3), vec3<f32>(1.0), 0.32);
+        col = mix(ink * 2.35 * tw, vec3<f32>(1.0, 0.98, 0.92) * 2.85, fresh) * c.lyric.y * fade;
         // 点の大きさは点の間隔 (ワールド) を画面に映した大きさに合わせる (字がつぶれず、すき間も空かない)
         let cl0 = c.view_proj * vec4<f32>(world, 1.0);
         let cl1 = c.view_proj * vec4<f32>(world + vec3<f32>(0.0, v.y * 3.0 * s, 0.0), 1.0);
@@ -576,8 +610,13 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let sun_dir = normalize(vec3<f32>(c.route.x, 0.0, c.route.y));
     let toward = max(dot(dir, sun_dir), 0.0);
     let horizon = exp(-max(e, 0.0) * 7.0) * step(-0.08, e);
-    var col = vec3<f32>(0.05, 0.06, 0.16) * smoothstep(-0.05, 0.6, e);
-    col = col + vec3<f32>(0.95, 0.42, 0.28) * horizon * (0.25 + 0.75 * pow(toward, 2.0));
-    col = col + vec3<f32>(1.0, 0.8, 0.55) * pow(toward, 40.0) * horizon * 1.5;
-    return vec4<f32>(col * c.route.w * c.look.x * 0.6, 0.0);
+    // 通常時間帯も地平線に極薄の都市光害グラデーションを敷き、黒いビル群のシルエットを浮かび上がらせる
+    let night_haze = exp(-max(e, 0.0) * 11.0) * smoothstep(-0.06, 0.04, e);
+    let night_power = 1.0 - c.power.x * 0.85;
+    let night_col = (c.col_line.rgb * 0.045 + vec3<f32>(0.012, 0.018, 0.038)) * night_haze * night_power;
+    var dawn_col = vec3<f32>(0.05, 0.06, 0.16) * smoothstep(-0.05, 0.6, e);
+    dawn_col = dawn_col + vec3<f32>(0.95, 0.42, 0.28) * horizon * (0.25 + 0.75 * pow(toward, 2.0));
+    dawn_col = dawn_col + vec3<f32>(1.0, 0.8, 0.55) * pow(toward, 40.0) * horizon * 1.5;
+    let total = night_col + dawn_col * c.route.w * 0.6;
+    return vec4<f32>(total * c.look.x, 0.0);
 }

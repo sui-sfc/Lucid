@@ -172,10 +172,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             fbm(q * 1.4 + warp * w1 + vec2<f32>(8.3, 2.8) - t * 0.09, oct));
         let f = fbm(q * 1.1 + warp * w2, oct);
 
-        let ribbon = smoothstep(0.35, 0.95, f) * (0.4 + 1.15 * energy + 0.55 * low) * (1.0 - 0.55 * scene_p);
-        col = bg * (0.6 + 0.6 * energy) * (1.0 - 0.9 * scene_p);
-        col = col + main * ribbon * (0.95 + 0.65 * beat_pulse);
-        col = col + accent * pow(clamp(w2.x * f * 1.6, 0.0, 1.0), 3.0) * (0.7 + 1.5 * high + 1.3 * onset);
+        // カーテン状のコントラストを締め、暗部を深く保つことで中間色の濁りを抑える
+        let ribbon = smoothstep(0.42, 0.94, f) * (0.36 + 1.12 * energy + 0.52 * low) * (1.0 - 0.55 * scene_p);
+        let curtain_edge = pow(clamp(1.0 - abs(f - 0.68) * 3.8, 0.0, 1.0), 2.5) * (0.25 + 0.75 * energy) * (1.0 - 0.55 * scene_p);
+        col = bg * (0.38 + 0.42 * energy) * (1.0 - 0.9 * scene_p);
+        col = col + main * (ribbon * (0.90 + 0.60 * beat_pulse) + curtain_edge * 0.45);
+        col = col + accent * pow(clamp(w2.x * f * 1.55, 0.0, 1.0), 3.2) * (0.65 + 1.45 * high + 1.25 * onset);
 
         let a01 = fract(ang / 6.2831853 + 0.25);
         let mirrored = 1.0 - abs(a01 * 2.0 - 1.0);
