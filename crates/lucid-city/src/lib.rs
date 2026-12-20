@@ -182,6 +182,8 @@ pub enum CityPalette {
     Crimson,
     /// 白黒
     Mono,
+    /// 監視モノクロ: 極細の白灰線 + アンバー/オレンジ 1 点アクセント
+    Surveillance,
 }
 
 impl CityPalette {
@@ -193,6 +195,7 @@ impl CityPalette {
             CityPalette::Blueprint => ([0.2, 0.6, 1.0], [0.9, 0.97, 1.0]),
             CityPalette::Crimson => ([0.85, 0.18, 0.16], [1.0, 0.78, 0.45]),
             CityPalette::Mono => ([0.7, 0.7, 0.72], [1.0, 1.0, 1.0]),
+            CityPalette::Surveillance => ([0.78, 0.80, 0.82], [1.0, 0.48, 0.12]),
         }
     }
 
@@ -203,6 +206,7 @@ impl CityPalette {
             CityPalette::Blueprint => "BLUEPRINT",
             CityPalette::Crimson => "ALERT",
             CityPalette::Mono => "MONO",
+            CityPalette::Surveillance => "SURV",
         }
     }
 }
@@ -434,6 +438,8 @@ pub struct CityFrame {
     pub fov: f32,
     /// 今のショットの開始時刻 (カットが変わったかを見る)
     pub shot_start: f64,
+    /// 3D 空間ターゲットコールアウト (引き出し線付き枠) の基準ワールド座標
+    pub callout_anchor: Option<[f32; 3]>,
 }
 
 /// 歌詞を刻む壁 (面の左下, 右向き, 上向き, 使える幅, 高さ)。

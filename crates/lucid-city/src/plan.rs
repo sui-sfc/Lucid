@@ -95,10 +95,10 @@ fn pick_style(i: usize, kind: SectionKind, energy: f32, minor: bool, h: [f32; 3]
         }
         opts[0].1
     };
-    // 最初の走査は街を組み上げるので、いつもの形と描き方で
+    // 最初の走査は街を組み上げるので、引き締まった監視モノクロ＋1点オレンジで開始
     if i == 0 {
         let _ = minor;
-        return (S::Radial, R::Solid, P::Standard);
+        return (S::Radial, R::Solid, P::Surveillance);
     }
     // 0: Radial, 1: Linear, 2: Rise, 3: Grid (直交する大通り沿いの格子走査)
     let shape = match kind {
@@ -121,17 +121,19 @@ fn pick_style(i: usize, kind: SectionKind, energy: f32, minor: bool, h: [f32; 3]
         SectionKind::Outro => pick(&[(0.6, 2), (0.4, 0)], h[1]),
         _ => pick(&[(0.45, 0), (0.3, 3), (0.25, 4)], h[1]),
     };
-    // 短調は冷たい色・暗視寄り、長調は標準・青焼き寄り。山場は警戒色も
+    // 監視モノクロ (5) を軸に、曲調に応じて標準・青焼き・暗視・警戒色を織り交ぜる
     let palette = match kind {
-        SectionKind::Chorus | SectionKind::Climax => pick(if minor { &[(0.5, 0), (0.3, 3), (0.2, 2)] } else { &[(0.6, 0), (0.25, 2), (0.15, 3)] }, h[2]),
-        SectionKind::Break | SectionKind::Bridge | SectionKind::Outro => {
-            pick(if minor { &[(0.4, 1), (0.35, 4), (0.25, 2)] } else { &[(0.4, 2), (0.35, 4), (0.25, 1)] }, h[2])
+        SectionKind::Chorus | SectionKind::Climax => {
+            pick(if minor { &[(0.38, 5), (0.30, 0), (0.20, 3), (0.12, 2)] } else { &[(0.35, 5), (0.38, 0), (0.15, 2), (0.12, 3)] }, h[2])
         }
-        _ => pick(if minor { &[(0.45, 0), (0.3, 1), (0.25, 2)] } else { &[(0.5, 0), (0.35, 2), (0.15, 4)] }, h[2]),
+        SectionKind::Break | SectionKind::Bridge | SectionKind::Outro => {
+            pick(if minor { &[(0.42, 5), (0.24, 1), (0.20, 4), (0.14, 2)] } else { &[(0.42, 5), (0.24, 2), (0.20, 4), (0.14, 1)] }, h[2])
+        }
+        _ => pick(if minor { &[(0.45, 5), (0.25, 0), (0.16, 1), (0.14, 2)] } else { &[(0.45, 5), (0.28, 0), (0.17, 2), (0.10, 4)] }, h[2]),
     };
     let shape = [S::Radial, S::Linear, S::Rise, S::Grid][shape as usize];
     let render = [R::Solid, R::XRay, R::Lidar, R::Contour, R::Spectrum][render as usize];
-    let palette = [P::Standard, P::NightVision, P::Blueprint, P::Crimson, P::Mono][palette as usize];
+    let palette = [P::Standard, P::NightVision, P::Blueprint, P::Crimson, P::Mono, P::Surveillance][palette as usize];
     (shape, render, palette)
 }
 
@@ -154,17 +156,17 @@ fn pick_shot(kind: SectionKind, h: f32, prev: [Option<ShotKind>; 2]) -> ShotKind
     use ShotKind::*;
     let table: &[(ShotKind, f32)] = match kind {
         SectionKind::Intro | SectionKind::Outro => &[(Establish, 0.25), (Overhead, 0.15), (Telephoto, 0.2), (LookUp, 0.2), (Orbit, 0.1), (Tracking, 0.1)],
-        SectionKind::Break => &[(LookUp, 0.25), (LowAngle, 0.25), (Overhead, 0.15), (Telephoto, 0.15), (Establish, 0.1), (DroneLow, 0.1)],
+        SectionKind::Break => &[(Overhead, 0.28), (LowAngle, 0.24), (LookUp, 0.18), (Telephoto, 0.12), (Establish, 0.10), (DroneLow, 0.08)],
         SectionKind::Verse | SectionKind::Bridge => &[
-            (LowAngle, 0.2),
-            (LookUp, 0.2),
-            (Orbit, 0.1),
+            (LowAngle, 0.24),
+            (Overhead, 0.16),
+            (LookUp, 0.16),
             (DroneLow, 0.12),
-            (Tracking, 0.12),
-            (DroneFlyover, 0.08),
-            (Overhead, 0.06),
-            (Telephoto, 0.06),
-            (Fisheye, 0.06),
+            (Tracking, 0.10),
+            (Orbit, 0.08),
+            (DroneFlyover, 0.06),
+            (Telephoto, 0.04),
+            (Fisheye, 0.04),
         ],
         SectionKind::Build => &[(StreetRush, 0.3), (LowAngle, 0.2), (DollyZoom, 0.2), (DroneRise, 0.15), (LookUp, 0.15)],
         SectionKind::Chorus | SectionKind::Climax => &[
@@ -658,8 +660,8 @@ impl CityPlan {
         } else {
             cur
         };
-        // コード進行に連動した繊細な色相呼吸 (Mono パレットは彩度を保たないのでそのまま)
-        if self.scans[si].palette != CityPalette::Mono {
+        // コード進行に連動した繊細な色相呼吸 (Mono / Surveillance は無彩色の線を維持)
+        if !matches!(self.scans[si].palette, CityPalette::Mono | CityPalette::Surveillance) {
             let shift = (chord_hue * 0.16).clamp(-0.22, 0.22);
             line = rotate_hue_rgb(line, shift);
             scan = rotate_hue_rgb(scan, shift * 0.6 + mod_pulse * 0.45);
@@ -1022,6 +1024,7 @@ impl CityPlan {
             palette: sc.palette,
             fov,
             shot_start: shot.start,
+            callout_anchor: Some([origin[0], geo.height_at(origin[0], origin[2]).max(1.2), origin[2]]),
         }
     }
 
