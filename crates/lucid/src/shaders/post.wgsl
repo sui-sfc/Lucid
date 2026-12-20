@@ -122,6 +122,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             band_shift = (hash1(row * 3.1 + t_quant) - 0.5) * 0.022 * min(glitch_amt - 0.25, 1.3) * (1.0 - calm);
             uv.x = clamp(uv.x + band_shift, 0.0, 1.0);
         }
+        // 部分的な矩形モザイクブロック (センサー欠損風・歌詞帯にはかけない)
+        if (glitch_amt > 0.48 && calm < 0.05) {
+            let b_grid = vec2<f32>(18.0, 11.0);
+            let b_cell = floor(uv * b_grid);
+            let b_rnd = hash2(b_cell + vec2<f32>(t_quant * 0.37, t_quant * 1.13));
+            if (b_rnd > 0.945 - 0.045 * min(glitch_amt - 0.48, 1.0)) {
+                let q_res = vec2<f32>(96.0, 54.0);
+                uv = (floor(uv * q_res) + vec2<f32>(0.5)) / q_res;
+            }
+        }
     }
 
     // 2. 放射状 + グリッチ連動の色収差 (通常時は極薄でシャープに、キック/ドロップ/転調で鋭く分離)
@@ -206,6 +216,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let gl = dot(col, vec3<f32>(0.333));
     let shadow_rolloff = smoothstep(0.015, 0.12, gl);
     let grain_amp = (0.010 + s.misc.w * 0.045 * (1.0 - gl) * (0.4 + gl)) * shadow_rolloff;
+    // 6b. ドロップ・転調時の白/アンバー横長データ断片フラッシュ (歌詞帯は避ける)
+    let bar_trig = max(drop, mod_pulse) * fx_level;
+    if (bar_trig > 0.58 && calm < 0.05) {
+        let bt = floor(t * 24.0);
+        let b_cell = floor(vec2<f32>(in.uv.x * 10.0, in.uv.y * 42.0));
+        let b_f = fract(vec2<f32>(in.uv.x * 10.0, in.uv.y * 42.0));
+        let h_bar = hash2(b_cell + vec2<f32>(bt * 1.7, bt * 0.43));
+        if (h_bar > 0.968 && b_f.y > 0.25 && b_f.y < 0.72 && b_f.x > 0.12 && b_f.x < 0.88) {
+            let is_amber = hash1(b_cell.x * 13.0 + b_cell.y * 29.0 + bt) > 0.65;
+            let bar_col = select(vec3<f32>(0.85, 0.88, 0.92), vec3<f32>(1.0, 0.52, 0.16), is_amber);
+            let bar_k = clamp((bar_trig - 0.58) * 2.2, 0.0, 0.85);
+            col = mix(col, bar_col, bar_k);
+        }
+    }
+
     let grain = (hash2(in.uv * res + fract(t * 7.0) * 97.0) - 0.5) * grain_amp;
     col = col + vec3<f32>(grain);
     return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
