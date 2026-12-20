@@ -521,7 +521,7 @@ impl CityGeometry {
                 }
             }
         }
-        // 街区を斜めに貫く高架ハイウェイ (平行 2 車線 + 橋脚)
+        // 街区を斜めに貫く高架ハイウェイ (平行 2 車線 + 橋脚)。区画の継ぎ目で隣の区画の道路につながる
         {
             let n = 64usize;
             let deck_y = 1.65f32;
@@ -529,10 +529,7 @@ impl CityGeometry {
             let phase = rng.range(0.0, std::f32::consts::TAU);
             let mut prev: Option<[f32; 2]> = None;
             for k in 0..=n {
-                let u = k as f32 / n as f32;
-                let s = -WORLD + 2.0 * WORLD * u;
-                let curve = (u * std::f32::consts::TAU + phase).sin() * amp;
-                let cur = [s, (s * 0.45 + curve).clamp(-WORLD, WORLD)];
+                let cur = highway_point(k as f32 / n as f32, amp, phase);
                 if let Some(p0) = prev {
                     let (dx, dz) = (cur[0] - p0[0], cur[1] - p0[1]);
                     let l = (dx * dx + dz * dz).sqrt().max(1e-4);
@@ -807,5 +804,33 @@ impl CityGeometry {
         let walls: Vec<[f32; 5]> = blds.iter().filter(|b| b.y0 == 0.0).map(|b| [b.x0, b.x1, b.z0, b.z1, b.y1]).collect();
         let roofs = build_roofs(&boxes);
         Self { seed, profile: prof.clone(), segs, points, faces, streets, landmarks, hmap, max_height, walls, roofs, rails: rail_params }
+    }
+}
+
+/// 高架ハイウェイの中心線上の点 (u = 0..1 で区画の端から端まで)。
+/// 区画は 2×WORLD ごとに繰り返すので、傾きを 1 (x も z も 2×WORLD 進む) にし、うねりも 1 周期にして、
+/// 端 (u = 1) が斜め隣の区画の始まり (u = 0) とぴったり重なるようにする (継ぎ目で道路が途切れない)。
+fn highway_point(u: f32, amp: f32, phase: f32) -> [f32; 2] {
+    let s = -WORLD + 2.0 * WORLD * u;
+    let curve = (u * std::f32::consts::TAU + phase).sin() * amp;
+    [s, s + curve]
+}
+
+#[cfg(test)]
+mod highway_tests {
+    use super::*;
+
+    #[test]
+    fn highway_joins_the_next_tile() {
+        let span = 2.0 * WORLD;
+        for (amp, phase) in [(5.0f32, 0.0f32), (11.0, 1.3), (8.0, 4.9)] {
+            let a = highway_point(1.0, amp, phase);
+            let b = highway_point(0.0, amp, phase);
+            assert!((a[0] - (b[0] + span)).abs() < 1e-3 && (a[1] - (b[1] + span)).abs() < 1e-3, "{a:?} vs {b:?}");
+            // 継ぎ目で向きも変わらない (折れ曲がらない)
+            let da = [a[0] - highway_point(0.99, amp, phase)[0], a[1] - highway_point(0.99, amp, phase)[1]];
+            let db = [highway_point(0.01, amp, phase)[0] - b[0], highway_point(0.01, amp, phase)[1] - b[1]];
+            assert!((da[0] - db[0]).abs() < 0.05 && (da[1] - db[1]).abs() < 0.05, "{da:?} vs {db:?}");
+        }
     }
 }
