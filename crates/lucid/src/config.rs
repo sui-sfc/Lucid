@@ -405,8 +405,10 @@ pub fn save_performance(p: &PerformanceConfig) {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportConfig {
-    /// 縦の画素数 (1080 / 1440 / 2160)。幅は 16:9
+    /// 短辺の画素数 (1080 / 1440 / 2160)。比率は `aspect` に従う
     pub height: u32,
+    /// 画面比率: "16:9" (横) | "9:16" (縦 / Shorts) | "1:1" (正方形)
+    pub aspect: String,
     /// 30 / 60
     pub fps: u32,
     /// "h264" | "hevc"
@@ -419,20 +421,46 @@ pub struct ExportConfig {
     pub lyrics: bool,
     /// 最後に書き出したフォルダ
     pub dir: Option<std::path::PathBuf>,
+    /// 区間指定で切り抜き書き出しする (曲ごとの一時設定なので保存しない)
+    #[serde(skip)]
+    pub range_enabled: bool,
+    /// 切り抜き開始時刻 (秒)
+    #[serde(skip)]
+    pub start_secs: f64,
+    /// 切り抜き終了時刻 (秒。0 以下なら曲の最後まで)
+    #[serde(skip)]
+    pub end_secs: f64,
 }
 
 impl Default for ExportConfig {
     fn default() -> Self {
-        Self { height: 2160, fps: 60, codec: "h264".into(), bitrate_mbps: 0, hud: true, lyrics: true, dir: None }
+        Self {
+            height: 2160,
+            aspect: "16:9".into(),
+            fps: 60,
+            codec: "h264".into(),
+            bitrate_mbps: 0,
+            hud: true,
+            lyrics: true,
+            dir: None,
+            range_enabled: false,
+            start_secs: 0.0,
+            end_secs: 0.0,
+        }
     }
 }
 
-pub const EXPORT_HEIGHTS: [(u32, &str); 3] = [(1080, "1080p (1920x1080)"), (1440, "1440p (2560x1440)"), (2160, "4K (3840x2160)")];
+pub const EXPORT_HEIGHTS: [(u32, &str); 3] = [(1080, "1080p"), (1440, "1440p"), (2160, "4K")];
+pub const EXPORT_ASPECTS: [(&str, &str); 3] = [("16:9", "16:9 (横)"), ("9:16", "9:16 (縦 / Shorts)"), ("1:1", "1:1 (正方形)")];
 
 impl ExportConfig {
     pub fn size(&self) -> (u32, u32) {
-        let h = EXPORT_HEIGHTS.iter().map(|e| e.0).find(|&v| v == self.height).unwrap_or(2160);
-        (h * 16 / 9, h)
+        let short = EXPORT_HEIGHTS.iter().map(|e| e.0).find(|&v| v == self.height).unwrap_or(2160);
+        match self.aspect.as_str() {
+            "9:16" => (short, short * 16 / 9),
+            "1:1" => (short, short),
+            _ => (short * 16 / 9, short),
+        }
     }
 
     pub fn fps(&self) -> u32 {
@@ -442,11 +470,27 @@ impl ExportConfig {
     /// 自動のビットレート (Mbps)。YouTube の推奨アップロード設定 (SDR) の上のほうに合わせる
     pub fn auto_bitrate(&self) -> u32 {
         let high = self.fps() > 30;
-        match self.size().1 {
+        let (w, h) = self.size();
+        match w.min(h) {
             1080 => if high { 12 } else { 8 },
             1440 => if high { 24 } else { 16 },
             _ => if high { 68 } else { 45 },
         }
+    }
+
+    /// 書き出す時間範囲 (開始秒, 終了秒)。区間指定がオフなら曲全体 `(0.0, duration)`。
+    pub fn clip_range(&self, duration: f64) -> (f64, f64) {
+        let dur = duration.max(0.0);
+        if !self.range_enabled || dur <= 0.1 {
+            return (0.0, dur);
+        }
+        let start = if self.start_secs.is_finite() { self.start_secs.clamp(0.0, (dur - 0.1).max(0.0)) } else { 0.0 };
+        let end = if self.end_secs.is_finite() && self.end_secs > start + 0.1 {
+            self.end_secs.clamp(start + 0.1, dur)
+        } else {
+            dur
+        };
+        (start, end)
     }
 
     pub fn bitrate(&self) -> u32 {
@@ -759,5 +803,21 @@ mod tests {
         assert_eq!(cfg.library.folder.as_deref(), Some(std::path::Path::new("C:/Music")));
         assert!(!cfg.library.recursive);
         assert!(!cfg.library.filter_lyrics);
+    }
+
+    #[test]
+    fn export_aspect_and_clip_range_work() {
+        let mut e = ExportConfig { height: 1080, aspect: "9:16".into(), fps: 60, ..Default::default() };
+        assert_eq!(e.size(), (1080, 1920));
+        assert_eq!(e.auto_bitrate(), 12);
+        e.aspect = "1:1".into();
+        assert_eq!(e.size(), (1080, 1080));
+        assert_eq!(e.clip_range(120.0), (0.0, 120.0));
+        e.range_enabled = true;
+        e.start_secs = 45.0;
+        e.end_secs = 75.0;
+        assert_eq!(e.clip_range(120.0), (45.0, 75.0));
+        e.end_secs = 0.0;
+        assert_eq!(e.clip_range(120.0), (45.0, 120.0));
     }
 }

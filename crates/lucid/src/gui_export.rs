@@ -1,7 +1,7 @@
 //! 動画の書き出し: 設定のダイアログと、書き出し中の進み具合 (Library や Visual Score の画面だけに出す)。
 
 use super::{Gui, Pal, accent_button, bold, card_frame};
-use crate::config::{EXPORT_HEIGHTS, ExportConfig};
+use crate::config::{EXPORT_ASPECTS, EXPORT_HEIGHTS, ExportConfig};
 use crate::i18n::tr;
 use crate::ui::UiAction;
 use egui::{Align2, RichText, Vec2};
@@ -16,7 +16,10 @@ pub struct ExportStatus<'a> {
 }
 
 impl Gui {
-    pub fn open_export(&mut self, path: PathBuf, title: String, cfg: ExportConfig) {
+    pub fn open_export(&mut self, path: PathBuf, title: String, mut cfg: ExportConfig) {
+        cfg.range_enabled = false;
+        cfg.start_secs = 0.0;
+        cfg.end_secs = 0.0;
         self.export_dialog = Some((path, title, cfg));
     }
 
@@ -29,11 +32,20 @@ impl Gui {
             ui.label(RichText::new(title.as_str()).color(pal.dim));
             ui.add_space(10.0);
             egui::Grid::new("export-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                ui.label(tr("画面比率"));
+                ui.horizontal(|ui| {
+                    for (key, label) in EXPORT_ASPECTS {
+                        ui.radio_value(&mut cfg.aspect, key.to_string(), tr(label));
+                    }
+                });
+                ui.end_row();
                 ui.label(tr("解像度"));
                 ui.horizontal(|ui| {
                     for (h, label) in EXPORT_HEIGHTS {
                         ui.radio_value(&mut cfg.height, h, label);
                     }
+                    let (w, h) = cfg.size();
+                    ui.label(RichText::new(format!("({w}x{h})")).color(pal.dim));
                 });
                 ui.end_row();
                 ui.label(tr("フレームレート"));
@@ -65,6 +77,18 @@ impl Gui {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut cfg.lyrics, tr("歌詞"));
                     ui.checkbox(&mut cfg.hud, tr("計器表示 (HUD)"));
+                });
+                ui.end_row();
+                ui.label(tr("書き出し区間"));
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut cfg.range_enabled, tr("区間を指定"));
+                    if cfg.range_enabled {
+                        ui.label(tr("開始"));
+                        ui.add(egui::DragValue::new(&mut cfg.start_secs).range(0.0..=36000.0).speed(1.0).suffix(" s"));
+                        ui.label(tr("終了"));
+                        ui.add(egui::DragValue::new(&mut cfg.end_secs).range(0.0..=36000.0).speed(1.0).suffix(" s"))
+                            .on_hover_text(tr("0 なら曲の最後まで書き出します"));
+                    }
                 });
                 ui.end_row();
             });
