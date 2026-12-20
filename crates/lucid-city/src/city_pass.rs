@@ -343,12 +343,10 @@ impl CityPass {
         });
         pass.set_bind_group(0, &self.bind_group, &[]);
         let offset = |i: usize| (i as u64 * TILE_STRIDE) as u32;
-        // 夜明けの空 (夜明けのときだけ)
-        if u.route[3] > 0.001 {
-            pass.set_pipeline(&self.sky_pipeline);
-            pass.set_bind_group(1, &self.tile_bg, &[offset(tile_count)]);
-            pass.draw(0..3, 0..1);
-        }
+        // 空: 地平線の街明かりの霞 (いつも) + 夜明け (夜明けのときだけ強まる)。面より先に描き、ビルの面が手前を隠す
+        pass.set_pipeline(&self.sky_pipeline);
+        pass.set_bind_group(1, &self.tile_bg, &[offset(tile_count)]);
+        pass.draw(0..3, 0..1);
         // 透視 (X-Ray) 時は全フラグメントが discard されるため、面描画自体をスキップして GPU 負荷を削減
         let is_xray = u.style[1] > 0.5 && u.style[1] < 1.5;
         if !is_xray {
