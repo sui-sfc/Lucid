@@ -703,7 +703,7 @@ impl TextLayer {
             self.key = key;
         }
 
-        let mut areas: Vec<TextArea> = Vec::with_capacity(6);
+        let mut areas: Vec<TextArea> = Vec::with_capacity(16);
         let full = TextBounds { left: 0, top: 0, right: w as i32, bottom: h as i32 };
         if let (Some(l), Some(p)) = (&f.lyric, &placement) {
             let a = (l.alpha * 255.0) as u8;
@@ -725,7 +725,17 @@ impl TextLayer {
                 _ => hf * 0.80,
             };
             let c = f.main_col.map(|v| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8);
-            areas.push(TextArea { buffer: &self.next, left: wf * 0.06, top, scale: 1.0, bounds: full, default_color: Color::rgba(c[0].max(140), c[1].max(190), c[2].max(210), 145), custom_glyphs: &[] });
+            // 字はテーマ色を白へ半分寄せて明るく (縁取りとの差で読ませる)
+            let lift = |v: u8, lo: u8| ((v.max(lo) as u16 + 255) / 2) as u8;
+            let ink = Color::rgba(lift(c[0], 140), lift(c[1], 190), lift(c[2], 210), 235);
+            // 縁取り: 同じ字を濃い色で 8 方向にずらして先に敷き、明るい背景の上でも字の形が読めるようにする
+            let r = (base_lyric_size * 0.48 * 0.12).clamp(1.5, 4.0);
+            let d = r * std::f32::consts::FRAC_1_SQRT_2;
+            let edge = Color::rgba(0, 2, 10, 235);
+            for (dx, dy) in [(-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r), (-d, -d), (d, -d), (-d, d), (d, d)] {
+                areas.push(TextArea { buffer: &self.next, left: wf * 0.06 + dx, top: top + dy, scale: 1.0, bounds: full, default_color: edge, custom_glyphs: &[] });
+            }
+            areas.push(TextArea { buffer: &self.next, left: wf * 0.06, top, scale: 1.0, bounds: full, default_color: ink, custom_glyphs: &[] });
         }
         if f.hud.is_some() {
             let top = if f.hud_top > 0.0 { f.hud_top } else { 22.0 };
