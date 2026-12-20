@@ -50,7 +50,7 @@ pub fn hud(f: &CityFrame, inp: &HudInput, size: (f32, f32)) -> (Vec<crate::rende
     let music = &inp.score.music;
     let t = inp.t.max(0.0);
 
-    // 左上: 区間
+    // 左上: 区間とセクション進行リスト (DONE / SCAN / PEND)
     if inp.top_left_free {
         lab(format!("SCAN // {} {}", kind_label(f.section_kind), f.section_label), left, m, 17.0 * k, accent, false);
         lab(
@@ -61,6 +61,24 @@ pub fn hud(f: &CityFrame, inp: &HudInput, size: (f32, f32)) -> (Vec<crate::rende
             white,
             false,
         );
+        if !music.sections.is_empty() {
+            let total_sec = music.sections.len();
+            let start_i = f.scan_index.saturating_sub(1).min(total_sec.saturating_sub(4));
+            let end_i = (start_i + 4).min(total_sec);
+            let mut ry = m + 50.0 * k;
+            for (idx, sec) in music.sections[start_i..end_i].iter().enumerate() {
+                let si = start_i + idx;
+                let (state, col) = if si < f.scan_index {
+                    ("DONE", dim)
+                } else if si == f.scan_index {
+                    ("SCAN", accent)
+                } else {
+                    ("PEND", [150u8, 168, 182, fa(0.45)])
+                };
+                lab(format!("{:02} {:<6} {}", si + 1, kind_label(sec.kind), state), left, ry, 11.0 * k, col, false);
+                ry += 14.5 * k;
+            }
+        }
     }
     // 右上: 経過時間・テンポ・小節
     let cs = ((t * 100.0) as u64) % 100;
@@ -111,6 +129,57 @@ pub fn hud(f: &CityFrame, inp: &HudInput, size: (f32, f32)) -> (Vec<crate::rende
     let (bx, by) = (w - m - bw, h - m + 6.0 * k);
     rects.push(UiRect { rect: [bx, by, bw, 2.0 * k], clip, fill: rgba([200, 220, 235, fa(0.25)]), border: [0.0; 4], params: [0.0; 4] });
     rects.push(UiRect { rect: [bx, by, bw * (t / dur).clamp(0.0, 1.0) as f32, 2.0 * k], clip, fill: rgba(accent), border: [0.0; 4], params: [0.0; 4] });
+
+    // 右端: カメラ高度 (ALT) に連動してスクロールする縦ルーラー
+    let ruler_x = w - fm - 6.0 * k;
+    let ruler_top = h * 0.24;
+    let ruler_bot = h * 0.72;
+    let ruler_mid = (ruler_top + ruler_bot) * 0.5;
+    let step = 14.0 * k;
+    let alt_m = (f.cam_pos[1] * 10.0).max(0.0);
+    let scroll = (alt_m * 0.35).rem_euclid(step);
+    let tick_col = rgba([200, 220, 235, fa(0.32)]);
+    let mut y = ruler_top + scroll;
+    let mut ti = 0u32;
+    while y < ruler_bot {
+        let major = ti % 5 == 0;
+        let tw = if major { 10.0 * k } else { 5.0 * k };
+        rects.push(UiRect { rect: [ruler_x - tw, y, tw, 1.1 * k], clip, fill: tick_col, border: [0.0; 4], params: [0.0; 4] });
+        y += step;
+        ti += 1;
+    }
+    // 現在高度のアンバー指針
+    rects.push(UiRect { rect: [ruler_x - 14.0 * k, ruler_mid - 1.0 * k, 14.0 * k, 2.0 * k], clip, fill: rgba(accent), border: [0.0; 4], params: [0.0; 4] });
+
+    // 3D 空間ターゲットコールアウト (走査起点・ランドマークへアンバー枠と引き出し線を追従投影)
+    if let Some(anchor) = f.callout_anchor {
+        if let Some([sx, sy]) = super::project(&f.uniform.view_proj, anchor, w, h) {
+            if sx > w * 0.14 && sx < w * 0.80 && sy > h * 0.16 && sy < h * 0.78 {
+                let box_s = 16.0 * k;
+                let half = box_s * 0.5;
+                // ターゲット矩形枠
+                rects.push(UiRect {
+                    rect: [sx - half, sy - half, box_s, box_s],
+                    clip,
+                    fill: [0.0; 4],
+                    border: rgba(accent),
+                    params: [0.0, 1.4 * k, -1.0, 0.0],
+                });
+                // 水平引き出し線
+                let leader = 36.0 * k;
+                rects.push(UiRect {
+                    rect: [sx + half, sy - 0.6 * k, leader, 1.2 * k],
+                    clip,
+                    fill: rgba([255, 138, 58, fa(0.75)]),
+                    border: [0.0; 4],
+                    params: [0.0; 4],
+                });
+                let tag = format!("TRK // {}  {:03.0}M", chord, (anchor[1] * 10.0).max(0.0));
+                lab(tag, sx + half + leader + 5.0 * k, sy - 7.0 * k, 10.5 * k, accent, false);
+            }
+        }
+    }
+
     (labels, rects)
 }
 

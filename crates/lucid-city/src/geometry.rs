@@ -495,6 +495,60 @@ impl CityGeometry {
                 }
             }
         }
+        // 大通りの交差点に横断歩道 (ゼブラライン) を敷く
+        for (ix, &x) in xs.iter().enumerate().take(lx) {
+            if wide_x[ix] < 2.5 {
+                continue;
+            }
+            for (iz, &z) in zs.iter().enumerate().take(lz) {
+                if wide_z[iz] < 2.5 {
+                    continue;
+                }
+                let hx = wide_x[ix] * 0.5;
+                let hz = wide_z[iz] * 0.5;
+                for s in -2..=2 {
+                    let off = s as f32 * 0.42;
+                    // 南北横断歩道
+                    for side in [-1.0f32, 1.0] {
+                        let zz = z + side * (hz + 0.45);
+                        seg(&mut segs, [x + off, 0.03, zz - 0.35], [x + off, 0.03, zz + 0.35], LAYER_ROAD, 2.0);
+                    }
+                    // 東西横断歩道
+                    for side in [-1.0f32, 1.0] {
+                        let xx = x + side * (hx + 0.45);
+                        seg(&mut segs, [xx - 0.35, 0.03, z + off], [xx + 0.35, 0.03, z + off], LAYER_ROAD, 2.0);
+                    }
+                }
+            }
+        }
+        // 街区を斜めに貫く高架ハイウェイ (平行 2 車線 + 橋脚)
+        {
+            let n = 64usize;
+            let deck_y = 1.65f32;
+            let amp = rng.range(5.0, 11.0);
+            let phase = rng.range(0.0, std::f32::consts::TAU);
+            let mut prev: Option<[f32; 2]> = None;
+            for k in 0..=n {
+                let u = k as f32 / n as f32;
+                let s = -WORLD + 2.0 * WORLD * u;
+                let curve = (u * std::f32::consts::TAU + phase).sin() * amp;
+                let cur = [s, (s * 0.45 + curve).clamp(-WORLD, WORLD)];
+                if let Some(p0) = prev {
+                    let (dx, dz) = (cur[0] - p0[0], cur[1] - p0[1]);
+                    let l = (dx * dx + dz * dz).sqrt().max(1e-4);
+                    let (nx, nz) = (-dz / l, dx / l);
+                    for off in [-0.75f32, 0.0, 0.75] {
+                        seg(&mut segs, [p0[0] + nx * off, deck_y, p0[1] + nz * off], [cur[0] + nx * off, deck_y, cur[1] + nz * off], LAYER_RAIL, 3.0);
+                    }
+                    if k % 6 == 0 {
+                        for side in [-0.65f32, 0.65] {
+                            seg(&mut segs, [cur[0] + nx * side, 0.0, cur[1] + nz * side], [cur[0] + nx * side, deck_y, cur[1] + nz * side], LAYER_RAIL, 2.0);
+                        }
+                    }
+                }
+                prev = Some(cur);
+            }
+        }
         // 地図の格子 (区画の繰り返しで切れ目なくつながる間隔)
         for k in 0..6 {
             let g = -WORLD + 2.0 * WORLD * k as f32 / 6.0;

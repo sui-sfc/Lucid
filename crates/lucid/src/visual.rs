@@ -824,11 +824,18 @@ impl VisualState {
         let mix3 = |a: [f32; 3], b: [f32; 4], k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
         // 配色はセクション境界でなめらかに補間 (Drop/転調時は即時切替) + コード進行による色相呼吸
         let (base_line, base_scan) = plan.palette_colors_at(f.scan_index, t, audio.drop, audio.mod_pulse, self.hue);
-        let tint = if f.palette == CityPalette::Standard { 1.0 } else { 0.3 };
+        let is_surv = f.palette == CityPalette::Surveillance;
+        let tint = if is_surv { 0.0 } else if f.palette == CityPalette::Standard { 1.0 } else { 0.3 };
         let line = mix3(base_line, g.col_main, 0.22 * tint);
         let accent = mix3(base_scan, g.col_accent, 0.18 * tint);
-        f.uniform.col_line = [line[0], line[1], line[2], 0.55 + 0.45 * env[2]];
-        f.uniform.col_scan = [accent[0], accent[1], accent[2], 1.0 + 0.6 * g.energy[0]];
+        let line_gain = if is_surv { 0.42 + 0.24 * env[2] } else { 0.55 + 0.45 * env[2] };
+        let scan_gain = if is_surv { 1.15 + 0.65 * g.energy[0] } else { 1.0 + 0.6 * g.energy[0] };
+        f.uniform.col_line = [line[0], line[1], line[2], line_gain];
+        f.uniform.col_scan = [accent[0], accent[1], accent[2], scan_gain];
+        if is_surv {
+            // 監視モノクロ時は極細の線幅に締めて高密度な建築シルエットを保つ
+            f.uniform.cam[3] *= 0.78;
+        }
         f.uniform.look[0] = weight;
         // スペアナ: 64 帯域 (16×vec4) を 16 帯域へヒープ確保なしで集約
         for (b, chunk) in g.spectrum.iter().enumerate().take(crate::city::SPEC_BANDS) {
