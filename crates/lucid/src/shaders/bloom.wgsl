@@ -24,22 +24,40 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
     return o;
 }
 
-// 4 点ダウンサンプル + ソフト閾値による高輝度抽出
+fn karis_weight(c: vec3<f32>) -> f32 {
+    let l = dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+    return 1.0 / (1.0 + l);
+}
+
+// Karis 平均付き 4 点ダウンサンプル + ソフト閾値 & ハイライト上限による白飛び抑制抽出
 @fragment
 fn fs_bright(in: VsOut) -> @location(0) vec4<f32> {
     let texel = params.dir_thresh.xy;
-    let c0 = textureSample(src_tex, src_samp, in.uv + vec2<f32>(-texel.x, -texel.y)).rgb;
-    let c1 = textureSample(src_tex, src_samp, in.uv + vec2<f32>( texel.x, -texel.y)).rgb;
-    let c2 = textureSample(src_tex, src_samp, in.uv + vec2<f32>(-texel.x,  texel.y)).rgb;
-    let c3 = textureSample(src_tex, src_samp, in.uv + vec2<f32>( texel.x,  texel.y)).rgb;
-    let c = (c0 + c1 + c2 + c3) * 0.25;
+    let c0 = max(textureSample(src_tex, src_samp, in.uv + vec2<f32>(-texel.x, -texel.y)).rgb, vec3<f32>(0.0));
+    let c1 = max(textureSample(src_tex, src_samp, in.uv + vec2<f32>( texel.x, -texel.y)).rgb, vec3<f32>(0.0));
+    let c2 = max(textureSample(src_tex, src_samp, in.uv + vec2<f32>(-texel.x,  texel.y)).rgb, vec3<f32>(0.0));
+    let c3 = max(textureSample(src_tex, src_samp, in.uv + vec2<f32>( texel.x,  texel.y)).rgb, vec3<f32>(0.0));
+
+    let w0 = karis_weight(c0);
+    let w1 = karis_weight(c1);
+    let w2 = karis_weight(c2);
+    let w3 = karis_weight(c3);
+    let c = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
 
     let lum = max(c.r, max(c.g, c.b));
     let thresh = params.dir_thresh.z;
     let knee = max(params.dir_thresh.w, 1e-4);
     let soft = clamp(lum - thresh + knee, 0.0, 2.0 * knee);
     let contrib = max(lum - thresh, soft * soft / (4.0 * knee)) / max(lum, 1e-5);
-    return vec4<f32>(c * contrib, 1.0);
+    var out_col = c * contrib;
+    // 極端な加算スパイク (消失点や走査前線の重なり) で色相が白く潰れるのを防ぐソフト上限
+    let out_lum = max(out_col.r, max(out_col.g, out_col.b));
+    let cap = 5.5;
+    if (out_lum > 3.0) {
+        let compressed = 3.0 + (cap - 3.0) * (1.0 - exp(-(out_lum - 3.0) / (cap - 3.0)));
+        out_col = out_col * (compressed / max(out_lum, 1e-5));
+    }
+    return vec4<f32>(out_col, 1.0);
 }
 
 // 9 タップ分離ガウシアンぼかし

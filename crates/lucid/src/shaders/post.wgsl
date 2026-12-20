@@ -197,11 +197,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     col = max(mix(vec3<f32>(luma), col, s.grade.y), vec3<f32>(0.0));
     col = col + g.col_bg.rgb * s.grade.w * 0.5;
 
-    // 6. ACES フィルミックトーンマップ + コントラスト + フィルムグレイン
+    // 5c. 歌詞帯 (s.calm) の背景をわずかに沈め、明るいシーンでも 2D 歌詞の可読性を保つ
+    col = col * mix(1.0, 0.72, calm);
+
+    // 6. ACES フィルミックトーンマップ + コントラスト + フィルムグレイン (極暗部はロールオフして圧縮耐性を向上)
     col = tonemap_aces(col * 1.08);
     col = clamp((col - vec3<f32>(0.5)) * s.grade.z + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
     let gl = dot(col, vec3<f32>(0.333));
-    let grain_amp = 0.011 + s.misc.w * 0.05 * (1.0 - gl) * (0.4 + gl);
+    let shadow_rolloff = smoothstep(0.015, 0.12, gl);
+    let grain_amp = (0.010 + s.misc.w * 0.045 * (1.0 - gl) * (0.4 + gl)) * shadow_rolloff;
     let grain = (hash2(in.uv * res + fract(t * 7.0) * 97.0) - 0.5) * grain_amp;
     col = col + vec3<f32>(grain);
     return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
