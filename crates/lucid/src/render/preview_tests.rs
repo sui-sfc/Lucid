@@ -1,0 +1,817 @@
+//! プレビュー画像の書き出し (ヘッドレス Vulkan、`--ignored` で実行)。
+
+use super::*;
+use crate::visual::{FxLevel, Theme, VisualMode};
+use crate::wire::{Frame, WireLayer};
+use lucid_core::decode::{DecodedAudio, TrackMeta};
+use lucid_core::lyrics::{self, LyricsSource, lrc};
+use lucid_core::{analysis, director};
+
+/// ヘッドレス Vulkan (lavapipe 等) で実描画パイプラインを動かし、
+/// 各モード・テーマ・新ワイヤー形状の 1280x720 プレビュー画像を書き出す。
+/// `LUCID_PREVIEW_DIR=/path cargo test -p lucid render_cyberpunk_previews -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn render_cyberpunk_previews() {
+    let out_dir = std::env::var("LUCID_PREVIEW_DIR").unwrap_or_else(|_| "/tmp/lucid_previews".into());
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let (w, h) = (1280u32, 720u32);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .expect("Vulkan / GPU アダプタが見つかりません");
+    eprintln!("Preview GPU adapter: {:?}", adapter.get_info());
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let mut core = CoreRenderer::new(device, queue, format, w, h);
+
+    let out_tex = core.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("preview_out"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bytes_per_row = (w * 4).div_ceil(256) * 256;
+    let readback = core.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: (bytes_per_row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    // デモ曲 + アニソン/サイバーパンク風歌詞を解析して本物の VisualScore を作る
+    let sr = 44100u32;
+    let dur_s = 28.0f32;
+    let beat = 60.0 / 156.0;
+    let mut samples = Vec::with_capacity((sr as f32 * dur_s) as usize);
+    for i in 0..(sr as f32 * dur_s) as usize {
+        let t = i as f32 / sr as f32;
+        let bar = (t / (beat * 4.0)) as usize % 4;
+        let freqs: [f32; 4] = match bar {
+            0 => [174.61, 220.0, 261.63, 329.63],
+            1 => [196.0, 246.94, 293.66, 349.23],
+            2 => [164.81, 196.0, 246.94, 293.66],
+            _ => [220.0, 261.63, 329.63, 440.0],
+        };
+        let env = if t > 12.0 { 0.9 } else { 0.4 };
+        let bt = t % beat;
+        let kick = 0.8 * (-bt * 32.0).exp() * (std::f32::consts::TAU * (55.0 + 60.0 * (-bt * 40.0).exp()) * bt).sin();
+        let chord: f32 = freqs.iter().map(|&f| (std::f32::consts::TAU * f * t).sin()).sum::<f32>() * 0.12;
+        samples.push((chord + kick) * env);
+    }
+    let audio = DecodedAudio {
+        sample_rate: sr,
+        channels: 1,
+        samples,
+        meta: TrackMeta { title: Some("NEON OVERDRIVE".into()), artist: Some("LUCID SYNTH".into()), album: None, track: None, disc: None },
+    };
+    let features = analysis::analyze(&audio, |_| {});
+    let lrc_text = "[00:01.00]電脳ノイズが響くネオン街\n[00:07.00]運命の歯車が回り出す世界\n[00:13.00]刃で闇を切り裂け 閃光よ 超えてゆけ！\n[00:19.00]硝子の鏡に映る君と僕\n[00:25.00]";
+    let lyr = lyrics::analyze(LyricsSource::Synced { lines: lrc::parse(lrc_text).unwrap(), origin: "demo.lrc".into() }, audio.duration());
+    let score = director::direct(&audio.meta, features, Some(lyr));
+
+    let shots: [(&str, VisualMode, Theme, FxLevel, f64); 5] = [
+        ("01_cyberwire_cyber", VisualMode::CyberWire, Theme::Cyberpunk, FxLevel::Normal, 3.8),
+        ("02_cyberwire_blade_tokyo", VisualMode::CyberWire, Theme::NeonTokyo, FxLevel::Overdrive, 15.6),
+        ("03_cybergrid_clockwork", VisualMode::CyberGrid, Theme::Cyberpunk, FxLevel::Normal, 9.8),
+        ("04_cyberwire_prism_matrix", VisualMode::CyberWire, Theme::Matrix, FxLevel::Normal, 21.8),
+        ("05_aurora_original", VisualMode::Aurora, Theme::Original, FxLevel::Normal, 16.0),
+    ];
+
+    for (name, mode, theme, fx, target_t) in shots {
+        let mut vs = VisualState::new();
+        vs.set_mode(mode);
+        vs.set_theme(theme);
+        vs.set_fx_level(fx);
+        vs.reset_for(&score);
+        let mut wire = WireLayer::new();
+        let mut spec = [0.0f32; 64];
+        for step in 0..75 {
+            let t = (target_t - 1.2 + step as f64 * (1.2 / 74.0)).max(0.0);
+            for (k, s) in spec.iter_mut().enumerate() {
+                let u = k as f32 / 64.0;
+                *s = (0.18 + 0.65 * (1.0 - u * 0.65) * (0.5 + 0.5 * (t as f32 * 5.0 + k as f32 * 0.45).sin())).clamp(0.0, 1.0);
+            }
+            vs.update(Some(&score), t, 1.0 / 60.0, (w as f32, h as f32), true, &spec);
+        }
+        let g = &vs.globals;
+        let frame = Frame {
+            song_t: target_t,
+            vt: g.res_time[2],
+            g,
+            aspect: w as f32 / h as f32,
+            spectrum: &spec,
+            wire_alpha: vs.wire_mode,
+            show_hud_frame: true,
+            motion_scale: 1.0,
+            view_offset: [0.0, 0.0],
+            view_scale: 1.0,
+        };
+        wire.update(Some(&score), &frame);
+        let (lyric, next) = text::lyric_at(&score, target_t, true);
+        let banners = lyric
+            .as_ref()
+            .map(|l| {
+                text::lyric_cutin_rects(
+                    l,
+                    w as f32,
+                    h as f32,
+                    [g.col_main[0], g.col_main[1], g.col_main[2]],
+                    [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+                    g.beat[1],
+                    g.beat[0],
+                    g.res_time[2],
+                )
+            })
+            .unwrap_or_default();
+        let tf = TextFrame {
+            lyric,
+            next_line: next,
+            hud: Some(format!("[LUCID // {} // {} // FX:{}]\nNEON OVERDRIVE — LUCID SYNTH\n▶ 0:{:02} / 0:28  156 BPM (4/4)  王道進行", mode.label(), theme.label(), fx.label(), target_t as u32)),
+            center: None,
+            hud_top: 0.0,
+            hud_left: 0.0,
+            beat_pulse: g.beat[1],
+            beat_phase: g.beat[0],
+            time: g.res_time[2],
+            main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
+            accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+            labels: Vec::new(),
+        };
+
+        let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        core.encode_frame(&mut enc, &out_view, &vs, &wire.segs, &banners, &tf);
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        core.queue.submit(Some(enc.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        let _ = core.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut ppm = Vec::with_capacity((w * h * 3 + 32) as usize);
+        ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+        for row in 0..h {
+            let start = (row * bytes_per_row) as usize;
+            for col in 0..w as usize {
+                let px = start + col * 4;
+                ppm.extend_from_slice(&data[px..px + 3]);
+            }
+        }
+        drop(data);
+        readback.unmap();
+        let path = format!("{out_dir}/{name}.ppm");
+        std::fs::write(&path, ppm).unwrap();
+        eprintln!("Wrote {path}");
+    }
+}
+
+/// 操作画面 (Home / Library / Settings, egui) と Visual Stage (カットイン歌詞) の実レンダリング検証。
+/// `LUCID_PREVIEW_DIR=/path cargo test -p lucid render_ui_previews -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn render_ui_previews() {
+    use crate::config::{MotionLevel, RepeatMode, UiTheme};
+    use crate::gui::{Gui, GuiInput, NowPlaying};
+    use crate::library::{AnalysisState, LibraryTrack, LyricsKind};
+    use crate::library_db::Folder;
+    use crate::ui::{UiState, ViewMode};
+    use lucid_core::score::{LyricCue, LyricMotion, LyricStyle};
+    use std::path::PathBuf;
+
+    let out_dir = std::env::var("LUCID_PREVIEW_DIR").unwrap_or_else(|_| "/tmp/lucid_previews".into());
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let (w, h) = (1280u32, 760u32);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        ..Default::default()
+    }))
+    .expect("Vulkan / GPU アダプタが見つかりません");
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let mut core = CoreRenderer::new(device, queue, format, w, h);
+
+    let out_tex = core.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ui_out"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bytes_per_row = (w * 4).div_ceil(256) * 256;
+    let readback = core.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: (bytes_per_row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let sr = 44100u32;
+    let dur_s = 28.0f32;
+    let beat = 60.0 / 156.0;
+    let mut samples = Vec::with_capacity((sr as f32 * dur_s) as usize);
+    for i in 0..(sr as f32 * dur_s) as usize {
+        let t = i as f32 / sr as f32;
+        let bar = (t / (beat * 4.0)) as usize % 4;
+        let freqs: [f32; 4] = match bar {
+            0 => [174.61, 220.0, 261.63, 329.63],
+            1 => [196.0, 246.94, 293.66, 349.23],
+            2 => [164.81, 196.0, 246.94, 293.66],
+            _ => [220.0, 261.63, 329.63, 440.0],
+        };
+        let env = if t > 12.0 { 0.9 } else { 0.42 };
+        let bt = t % beat;
+        let kick = 0.8 * (-bt * 32.0).exp() * (std::f32::consts::TAU * (55.0 + 60.0 * (-bt * 40.0).exp()) * bt).sin();
+        let chord: f32 = freqs.iter().map(|&f| (std::f32::consts::TAU * f * t).sin()).sum::<f32>() * 0.12;
+        samples.push((chord + kick) * env);
+    }
+    let audio = DecodedAudio {
+        sample_rate: sr,
+        channels: 1,
+        samples,
+        meta: TrackMeta { title: Some("NEON OVERDRIVE".into()), artist: Some("CYBER UNIT 09".into()), album: None, track: None, disc: None },
+    };
+    let features = analysis::analyze(&audio, |_| {});
+    let lrc_text = "[00:01.00]電脳ノイズが響くネオン街\n[00:07.00]運命の歯車が回り出す世界\n[00:13.00]刃で闇を切り裂け 閃光よ 超えてゆけ！\n[00:19.00]硝子の鏡に映る君と僕\n[00:25.00]";
+    let lyr = lyrics::analyze(LyricsSource::Synced { lines: lrc::parse(lrc_text).unwrap(), origin: "demo.lrc".into() }, audio.duration());
+    let mut score = director::direct(&audio.meta, features, Some(lyr));
+    // カットイン 3 種 (CutInLeft / CenterImpact / CutInRight) の見た目を確実に検証できるように明示セット
+    score.direction.lyric_cues = vec![
+        LyricCue { line: 0, style: LyricStyle::CutInLeft, motion: LyricMotion::Slash, lane_y: 0.22, emphasis: 0.85 },
+        LyricCue { line: 1, style: LyricStyle::CutInRight, motion: LyricMotion::Bounce, lane_y: 0.72, emphasis: 0.85 },
+        LyricCue { line: 2, style: LyricStyle::CenterImpact, motion: LyricMotion::Slash, lane_y: 0.44, emphasis: 1.0 },
+        LyricCue { line: 3, style: LyricStyle::SideLeft, motion: LyricMotion::Bloom, lane_y: 0.70, emphasis: 0.65 },
+    ];
+
+    let track = |p: &str, title: &str, artist: &str, album: &str, dur: f64, lyrics: LyricsKind, st: AnalysisState| LibraryTrack {
+        track_no: None,
+        path: PathBuf::from(p),
+        title: title.into(),
+        artist: artist.into(),
+        album: album.into(),
+        duration: Some(dur),
+        format: p.rsplit('.').next().unwrap().to_uppercase(),
+        lyrics,
+        lyric_lines: 40,
+        subdir: String::new(),
+        analysis: st,
+        added_at: 0,
+        last_played: None,
+        play_count: 0,
+        mtime: 0,
+        size: 0,
+    };
+    let tracks = vec![
+        track("/Music/neon_overdrive.flac", "NEON OVERDRIVE", "CYBER UNIT 09", "Signal", 228.0, LyricsKind::Lrc, AnalysisState::Completed),
+        track("/Music/crimson_blade.mp3", "紅蓮の刃 -Crimson Slash-", "KAIRO feat. MIRA", "Crimson", 254.0, LyricsKind::Lrc, AnalysisState::Completed),
+        track("/Music/clockwork_world.flac", "運命の歯車と終わらない夜", "ASTRAL ECHO", "Crimson", 241.0, LyricsKind::Lrc, AnalysisState::NotAnalyzed),
+        track("/Music/glass_mirror.wav", "硝子の鏡に映る君と僕", "PHANTOM SYNTH", "Mirror", 267.0, LyricsKind::Txt, AnalysisState::Analyzing),
+        track("/Music/rain_city.m4a", "雨の街で君を待っている", "Lumen", "Night Walk", 213.0, LyricsKind::None, AnalysisState::LyricsMissing),
+        track("/Music/deep_blue.ogg", "Deep Blue", "Aquarium", "Ocean", 302.0, LyricsKind::Lrc, AnalysisState::Failed),
+        track("/Music/starlight.mp3", "Starlight Parade", "Hoshino", "Night Sky", 199.0, LyricsKind::Lrc, AnalysisState::Completed),
+        track("/Music/silent_forest.flac", "静かな森", "Mori", "Forest", 276.0, LyricsKind::None, AnalysisState::NotAnalyzed),
+    ];
+    let folders = vec![Folder { path: PathBuf::from("C:/Users/rei/Music"), recursive: true }];
+    let recent = vec![tracks[1].path.clone(), tracks[3].path.clone(), tracks[6].path.clone()];
+    let queue = vec![tracks[2].path.clone(), tracks[4].path.clone()];
+    let mut gui = Gui::headless(core.text.ui_fonts());
+
+    // (名前, 画面, UI テーマ, グリッド, 映像モード, 映像テーマ, 時刻, Stage の操作 UI)
+    #[allow(clippy::type_complexity)]
+    let shots: [(&str, ViewMode, UiTheme, bool, VisualMode, Theme, f64, bool); 16] = [
+        ("20_home", ViewMode::Home, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 13.45, false),
+        ("21_library_list", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+        ("22_library_grid_cyberpunk", ViewMode::Library, UiTheme::Cyberpunk, true, VisualMode::CyberGrid, Theme::Cyberpunk, 9.8, false),
+        ("23_settings", ViewMode::Settings, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+        ("24_score", ViewMode::Score, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+        ("11_cutin_left", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Cyberpunk, 2.2, false),
+        ("12_stage_dock", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberGrid, Theme::Cyberpunk, 8.6, true),
+        ("13_center_impact_blade", ViewMode::Stage, UiTheme::Standard, false, VisualMode::CyberWire, Theme::NeonTokyo, 13.45, false),
+        ("28_albums", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+        ("29_album_open", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+        ("25_library_en", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+        ("26_settings_en", ViewMode::Settings, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+        ("27_score_en", ViewMode::Score, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+        ("31_export_progress", ViewMode::Score, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+        ("30_export_dialog", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+        ("32_export_dialog_en", ViewMode::Library, UiTheme::Standard, false, VisualMode::CyberWire, Theme::Original, 9.8, false),
+    ];
+
+    for (name, view, ui_theme, grid, mode, theme, target_t, show_dock) in shots {
+        crate::i18n::set_language(if name.ends_with("_en") { "en" } else { "ja" });
+        let mut vs = VisualState::new();
+        vs.set_mode(mode);
+        vs.set_theme(theme);
+        vs.set_fx_level(FxLevel::Normal);
+        vs.reset_for(&score);
+        let mut wire = WireLayer::new();
+        let mut ui = UiState::new(view);
+        let mut spec = [0.0f32; 64];
+        for step in 0..75 {
+            let t = (target_t - 1.2 + step as f64 * (1.2 / 74.0)).max(0.0);
+            for (k, s) in spec.iter_mut().enumerate() {
+                let u = k as f32 / 64.0;
+                *s = (0.18 + 0.65 * (1.0 - u * 0.65) * (0.5 + 0.5 * (t as f32 * 5.0 + k as f32 * 0.45).sin())).clamp(0.0, 1.0);
+            }
+            vs.update(Some(&score), t, 1.0 / 60.0, (w as f32, h as f32), true, &spec);
+        }
+        let (lyric, next) = text::lyric_at(&score, target_t, true);
+        ui.update(0.5);
+        let mut ui_rects = Vec::new();
+        let g = &vs.globals;
+        if view == ViewMode::Stage
+            && let Some(l) = &lyric
+        {
+            let banners = text::lyric_cutin_rects(
+                l,
+                w as f32,
+                h as f32,
+                [g.col_main[0], g.col_main[1], g.col_main[2]],
+                [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+                g.beat[1],
+                g.beat[0],
+                g.res_time[2],
+            );
+            let mut combined = banners;
+            combined.append(&mut ui_rects);
+            ui_rects = combined;
+        }
+
+        // 操作画面 (egui)。レイアウトが落ち着くまで数フレーム回し、フォントの画像も GPU に送る
+        let mut gui_frame = None;
+        gui.set_stage_chrome_override(Some(show_dock));
+        if name.contains("export_dialog") {
+            gui.open_export(PathBuf::from("/Music/Crimson/01.flac"), "Crimson Pulse".into(), crate::config::ExportConfig::default());
+        }
+        gui.set_open_album(name.contains("album_open").then(|| ("Crimson".to_string(), std::path::PathBuf::from("/Music"))));
+        {
+            let input = GuiInput {
+                view,
+                ui_theme,
+                tracks: &tracks,
+                folders: &folders,
+                recent: &recent,
+                queue: &queue,
+                now: Some(NowPlaying {
+                    path: &tracks[1].path,
+                    title: &tracks[1].title,
+                    artist: &tracks[1].artist,
+                    album: &tracks[1].album,
+                    t: target_t,
+                    duration: 254.0,
+                    playing: true,
+                    score: &score,
+                }),
+                loading: Some((&tracks[3].path, "解析中: テンポ")),
+                scanning: false,
+                batch_current: None,
+                batch_progress: Some((12, 340)),
+                background_analysis: true,
+                import_lyrics_only: false,
+                lyrics_dir: None,
+                lyrics_lang: "",
+                ai_provider: "auto",
+                ai_send_music: true,
+                perf: &Default::default(),
+                general: &Default::default(),
+                buffer_frames: 0,
+                gpus: &[],
+                gpu_in_use: "lavapipe",
+                cache_bytes: 12_345_678,
+                output_devices: &[],
+                monitors: &[],
+                output_device: None,
+                score_view: (view == ViewMode::Score).then(|| crate::gui::ScoreView {
+                    path: &tracks[4].path,
+                    title: "紅蓮の刃 -Crimson Slash-",
+                    artist: "KAIRO feat. MIRA",
+                    score: &score,
+                    is_playing_track: true,
+                    t: target_t,
+                }),
+                scan_error: None,
+                volume: 0.85,
+                muted: false,
+                repeat: RepeatMode::All,
+                shuffle: false,
+                auto_next: true,
+                mode,
+                theme,
+                fx: FxLevel::Normal,
+                motion: MotionLevel::Balanced,
+                lyric_kinetic: true,
+                visual_cfg: &Default::default(),
+                scene: Some(lucid_core::semantics::SceneId::RainyCity),
+                wire_on: true,
+                wire_intensity: 1.0,
+                foreground: "wire",
+                ring: "auto",
+                show_lyrics: true,
+                show_hud: true,
+                stage: &Default::default(),
+                llm_enabled: true,
+                llm_endpoint: "http://localhost:11434",
+                llm_model: "qwen3:8b",
+                llm_key_display: "(NONE)",
+                llm_test_status: Some("OK: Ollama // qwen3:8b"),
+                llm_status: None,
+                offline: false,
+                recursive: true,
+                filter_lyrics: false,
+                layout: if name.contains("album") {
+                    crate::ui::LibLayout::Albums
+                } else if grid {
+                    crate::ui::LibLayout::Grid
+                } else {
+                    crate::ui::LibLayout::List
+                },
+                default_view: ViewMode::Home,
+                toast: None,
+                fps: None,
+                export: name.contains("export_progress").then(|| crate::gui::ExportStatus { title: "Crimson Pulse", progress: 0.42, eta: Some(95.0) }),
+                chrome: crate::gui::WindowChrome { custom: true, maximized: false, focused: true, fullscreen: false },
+            };
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                    ..Default::default()
+                };
+                let (out, _) = gui.run_raw(raw, &input);
+                if let Some(r) = out.visual_rect {
+                    ui.set_home_viewport(r, w as f32, h as f32);
+                }
+                core.upload_gui_textures(&out.frame);
+                let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                core.encode_gui(&mut enc, &out_view, &out.frame);
+                core.queue.submit(Some(enc.finish()));
+                core.free_gui_textures(&out.frame);
+                gui_frame = Some(out.frame);
+            }
+            // Home の枠へワイヤーを寄せる補間を収束させる
+            for _ in 0..40 {
+                ui.update(0.5);
+            }
+        }
+
+        let (view_offset, view_scale) = ui.wire_viewport_transform();
+        let frame = Frame {
+            song_t: target_t,
+            vt: g.res_time[2],
+            g,
+            aspect: w as f32 / h as f32,
+            spectrum: &spec,
+            wire_alpha: if matches!(view, ViewMode::Library | ViewMode::Settings) { vs.wire_mode * 0.28 } else { vs.wire_mode },
+            show_hud_frame: view == ViewMode::Stage && !show_dock,
+            motion_scale: 1.0,
+            view_offset,
+            view_scale,
+        };
+        wire.update(Some(&score), &frame);
+
+        let tf = TextFrame {
+            lyric: if view == ViewMode::Stage { lyric } else { None },
+            next_line: if view == ViewMode::Stage { next } else { None },
+            hud: None,
+            center: None,
+            hud_top: 0.0,
+            hud_left: 0.0,
+            beat_pulse: g.beat[1],
+            beat_phase: g.beat[0],
+            time: g.res_time[2],
+            main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
+            accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+            labels: Vec::new(),
+        };
+
+        let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        core.encode_frame(&mut enc, &out_view, &vs, &wire.segs, &ui_rects, &tf);
+        if let Some(gf) = &gui_frame {
+            // テクスチャは更新済みなので描画だけ
+            core.encode_gui(&mut enc, &out_view, gf);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        core.queue.submit(Some(enc.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        let _ = core.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut ppm = Vec::with_capacity((w * h * 3 + 32) as usize);
+        ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+        for row in 0..h {
+            let start = (row * bytes_per_row) as usize;
+            for col in 0..w as usize {
+                let px = start + col * 4;
+                ppm.extend_from_slice(&data[px..px + 3]);
+            }
+        }
+        drop(data);
+        readback.unmap();
+        let path = format!("{out_dir}/{name}.ppm");
+        std::fs::write(&path, ppm).unwrap();
+        eprintln!("Wrote {path}");
+    }
+}
+
+/// ローカル LLM の自由図形 (`Prim::Custom` + 対称・回転体・押し出し・スプライン補間) の実レンダリング検証。
+/// `LUCID_PREVIEW_DIR=/path cargo test -p lucid render_llm_custom_previews -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn render_llm_custom_previews() {
+    use lucid_core::sketch::{CustomGeom, Motion, Prim, Symmetry, WirePrim};
+
+    let out_dir = std::env::var("LUCID_PREVIEW_DIR").unwrap_or_else(|_| "/tmp/lucid_custom_previews".into());
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let (w, h) = (1280u32, 720u32);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        ..Default::default()
+    }))
+    .expect("Vulkan / GPU アダプタが見つかりません");
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let mut core = CoreRenderer::new(device, queue, format, w, h);
+
+    let out_tex = core.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("custom_out"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bytes_per_row = (w * 4).div_ceil(256) * 256;
+    let readback = core.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: (bytes_per_row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let sr = 44100u32;
+    let dur_s = 28.0f32;
+    let beat = 60.0 / 150.0;
+    let mut samples = Vec::with_capacity((sr as f32 * dur_s) as usize);
+    for i in 0..(sr as f32 * dur_s) as usize {
+        let t = i as f32 / sr as f32;
+        let bt = t % beat;
+        let kick = 0.7 * (-bt * 30.0).exp() * (std::f32::consts::TAU * (55.0 + 55.0 * (-bt * 40.0).exp()) * bt).sin();
+        let pad = 0.14 * ((std::f32::consts::TAU * 220.0 * t).sin() + (std::f32::consts::TAU * 329.63 * t).sin());
+        samples.push((pad + kick) * 0.85);
+    }
+    let audio = DecodedAudio {
+        sample_rate: sr,
+        channels: 1,
+        samples,
+        meta: TrackMeta { title: Some("PHANTOM SKETCH".into()), artist: Some("LLM DIRECTOR".into()), album: None, track: None, disc: None },
+    };
+    let features = analysis::analyze(&audio, |_| {});
+    let lrc_text = concat!(
+        "[00:01.00]天使の翼で夜空へ飛び立つ\n",
+        "[00:07.00]赤い傘をさして雨の中を歩く\n",
+        "[00:13.00]砂時計が零す永遠の秒針\n",
+        "[00:19.00]光る魔法陣が未来を照らす\n",
+        "[00:25.00]"
+    );
+    let mut lyr = lyrics::analyze(LyricsSource::Synced { lines: lrc::parse(lrc_text).unwrap(), origin: "llm_demo.lrc".into() }, audio.duration());
+    lyr.analyzer = "llm:qwen2.5:7b".into();
+
+    // 1) MirrorX + Smooth: 天使の翼 + きらめき
+    lyr.lines[0].sketch = vec![
+        WirePrim {
+            shape: Prim::Custom,
+            x: 0.0,
+            y: 0.12,
+            size: 0.86,
+            count: 1,
+            motion: Motion::Sway,
+            custom: Some(CustomGeom {
+                label: "wings".into(),
+                symmetry: Symmetry::MirrorX,
+                smooth: true,
+                paths: vec![
+                    vec![[0.06, -0.05, 0.0], [0.28, 0.45, 0.0], [0.95, 0.82, 0.0], [0.82, 0.25, 0.0], [0.58, -0.15, 0.0], [0.10, -0.25, 0.0]],
+                    vec![[0.14, 0.08, 0.0], [0.46, 0.36, 0.0], [0.78, 0.48, 0.0]],
+                    vec![[0.18, -0.08, 0.0], [0.48, 0.06, 0.0], [0.70, 0.10, 0.0]],
+                ],
+            }),
+        },
+        WirePrim { shape: Prim::Sparkles, x: 0.0, y: 0.35, size: 0.9, count: 8, motion: Motion::Rise, custom: None },
+    ];
+    // 2) Extrude + Smooth: 傘 + 雨
+    lyr.lines[1].sketch = vec![
+        WirePrim {
+            shape: Prim::Custom,
+            x: 0.0,
+            y: 0.10,
+            size: 0.78,
+            count: 1,
+            motion: Motion::Sway,
+            custom: Some(CustomGeom {
+                label: "umbrella".into(),
+                symmetry: Symmetry::Extrude,
+                smooth: true,
+                paths: vec![
+                    vec![[-0.85, 0.12, 0.0], [-0.55, 0.65, 0.0], [0.0, 0.85, 0.0], [0.55, 0.65, 0.0], [0.85, 0.12, 0.0]],
+                    vec![[-0.85, 0.12, 0.0], [-0.42, 0.22, 0.0], [0.0, 0.12, 0.0], [0.42, 0.22, 0.0], [0.85, 0.12, 0.0]],
+                    vec![[0.0, 0.85, 0.0], [0.0, -0.75, 0.0], [0.16, -0.90, 0.0], [0.30, -0.74, 0.0]],
+                ],
+            }),
+        },
+        WirePrim { shape: Prim::Rain, x: 0.0, y: 0.35, size: 0.95, count: 8, motion: Motion::Fall, custom: None },
+    ];
+    // 3) Lathe: 砂時計 + 輪
+    lyr.lines[2].sketch = vec![
+        WirePrim {
+            shape: Prim::Custom,
+            x: 0.0,
+            y: 0.10,
+            size: 0.80,
+            count: 1,
+            motion: Motion::Rotate,
+            custom: Some(CustomGeom {
+                label: "hourglass".into(),
+                symmetry: Symmetry::Lathe,
+                smooth: false,
+                paths: vec![vec![
+                    [0.62, 0.88, 0.0],
+                    [0.54, 0.76, 0.0],
+                    [0.42, 0.35, 0.0],
+                    [0.07, 0.0, 0.0],
+                    [0.42, -0.35, 0.0],
+                    [0.54, -0.76, 0.0],
+                    [0.62, -0.88, 0.0],
+                ]],
+            }),
+        },
+        WirePrim { shape: Prim::Ring, x: 0.0, y: 0.10, size: 0.92, count: 1, motion: Motion::Rotate, custom: None },
+    ];
+    // 4) Radial + Smooth: 魔法陣 + きらめき
+    lyr.lines[3].sketch = vec![
+        WirePrim {
+            shape: Prim::Custom,
+            x: 0.0,
+            y: 0.10,
+            size: 0.86,
+            count: 1,
+            motion: Motion::Rotate,
+            custom: Some(CustomGeom {
+                label: "magic_circle".into(),
+                symmetry: Symmetry::Radial,
+                smooth: true,
+                paths: vec![
+                    vec![[0.0, 0.25, 0.0], [0.22, 0.60, 0.0], [0.0, 0.95, 0.0], [-0.22, 0.60, 0.0], [0.0, 0.25, 0.0]],
+                    vec![[0.46, 0.78, 0.0], [0.0, 0.90, 0.0], [-0.46, 0.78, 0.0]],
+                ],
+            }),
+        },
+        WirePrim { shape: Prim::Sparkles, x: 0.0, y: 0.20, size: 0.95, count: 6, motion: Motion::Orbit, custom: None },
+    ];
+
+    let score = director::direct(&audio.meta, features, Some(lyr));
+    let shots: [(&str, VisualMode, Theme, f64); 4] = [
+        ("20_custom_wings", VisualMode::CyberWire, Theme::Cyberpunk, 4.8),
+        ("21_custom_umbrella", VisualMode::CyberWire, Theme::NeonTokyo, 10.8),
+        ("22_custom_hourglass", VisualMode::CyberGrid, Theme::Cyberpunk, 16.8),
+        ("23_custom_magic_circle", VisualMode::CyberWire, Theme::Matrix, 22.8),
+    ];
+
+    for (name, mode, theme, target_t) in shots {
+        let mut vs = VisualState::new();
+        vs.set_mode(mode);
+        vs.set_theme(theme);
+        vs.set_fx_level(FxLevel::Normal);
+        vs.reset_for(&score);
+        let mut wire = WireLayer::new();
+        let mut spec = [0.0f32; 64];
+        for step in 0..75 {
+            let t = (target_t - 1.2 + step as f64 * (1.2 / 74.0)).max(0.0);
+            for (k, s) in spec.iter_mut().enumerate() {
+                let u = k as f32 / 64.0;
+                *s = (0.18 + 0.58 * (1.0 - u * 0.65) * (0.5 + 0.5 * (t as f32 * 4.5 + k as f32 * 0.45).sin())).clamp(0.0, 1.0);
+            }
+            vs.update(Some(&score), t, 1.0 / 60.0, (w as f32, h as f32), true, &spec);
+        }
+        let g = &vs.globals;
+        let frame = Frame {
+            song_t: target_t,
+            vt: g.res_time[2],
+            g,
+            aspect: w as f32 / h as f32,
+            spectrum: &spec,
+            wire_alpha: vs.wire_mode,
+            show_hud_frame: true,
+            motion_scale: 1.0,
+            view_offset: [0.0, 0.0],
+            view_scale: 1.0,
+        };
+        wire.update(Some(&score), &frame);
+        let (lyric, next) = text::lyric_at(&score, target_t, true);
+        let banners = lyric
+            .as_ref()
+            .map(|l| {
+                text::lyric_cutin_rects(
+                    l,
+                    w as f32,
+                    h as f32,
+                    [g.col_main[0], g.col_main[1], g.col_main[2]],
+                    [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+                    g.beat[1],
+                    g.beat[0],
+                    g.res_time[2],
+                )
+            })
+            .unwrap_or_default();
+        let sketch_label = score
+            .direction
+            .wire
+            .iter()
+            .find(|s| target_t >= s.start && target_t < s.end)
+            .map(|s| s.sketch.iter().map(|p| p.display_name()).collect::<Vec<_>>().join("+"))
+            .unwrap_or_default();
+        let tf = TextFrame {
+            lyric,
+            next_line: next,
+            hud: Some(format!("[LUCID // LLM FREEFORM // SKETCH[{sketch_label}]]\nPHANTOM SKETCH — LLM DIRECTOR (qwen2.5:7b)")),
+            center: None,
+            hud_top: 0.0,
+            hud_left: 0.0,
+            beat_pulse: g.beat[1],
+            beat_phase: g.beat[0],
+            time: g.res_time[2],
+            main_col: [g.col_main[0], g.col_main[1], g.col_main[2]],
+            accent: [g.col_accent[0], g.col_accent[1], g.col_accent[2]],
+            labels: Vec::new(),
+        };
+
+        let mut enc = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        core.encode_frame(&mut enc, &out_view, &vs, &wire.segs, &banners, &tf);
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        core.queue.submit(Some(enc.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        let _ = core.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut ppm = Vec::with_capacity((w * h * 3 + 32) as usize);
+        ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+        for row in 0..h {
+            let start = (row * bytes_per_row) as usize;
+            for col in 0..w as usize {
+                let px = start + col * 4;
+                ppm.extend_from_slice(&data[px..px + 3]);
+            }
+        }
+        drop(data);
+        readback.unmap();
+        let path = format!("{out_dir}/{name}.ppm");
+        std::fs::write(&path, ppm).unwrap();
+        eprintln!("Wrote {path}");
+    }
+}
