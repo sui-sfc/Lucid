@@ -36,7 +36,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/lucid.exe dist/
-          Copy-Item README.md, LICENSE, CREDITS.md, THIRD_PARTY_LICENSES.md dist/
+          Copy-Item README.md, CHANGELOG.md, LICENSE, CREDITS.md, THIRD_PARTY_LICENSES.md dist/
 
       - name: Actions にアップロード
         uses: actions/upload-artifact@v4
@@ -53,13 +53,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           name: lucid-windows-x64
           path: dist
+      - name: CHANGELOG からこの版の更新内容を取り出す
+        run: |
+          awk -v t="## ${GITHUB_REF_NAME} " 'index($0,t)==1{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
+          cat notes.md
       - name: zip にまとめる
         run: cd dist && zip -r ../lucid-windows-x64.zip .
       - uses: softprops/action-gh-release@v2
         with:
           files: lucid-windows-x64.zip
+          body_path: notes.md
           generate_release_notes: true
