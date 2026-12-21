@@ -260,27 +260,8 @@ fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
     let dist_cam = length(in.world - c.cam.xyz);
     let fg_fade = fog(in.world);
     var col = c.col_line.rgb * (0.006 + 0.03 * sl.y + (0.05 + 0.12 * c.style.w) * sl.x + 0.35 * contour(in.world) * sl.z + 0.02 * c.style.w) * fg_fade;
-    // 近景〜中景の建築ディテール: ワールド座標ベースのプロシージャル窓グリッド (頂点追加なし)
+    // 窓と屋上の赤い障害灯は描かない (線画の街を濁さない)
     let detail_fade = (1.0 - smoothstep(45.0, 160.0, dist_cam)) * fg_fade;
-    if (detail_fade > 0.01 && in.world.y > 0.35 && in.world.y < in.bld.x - 0.18) {
-        let cell_h = floor(in.world.y * 1.45);
-        let cell_u = floor((in.world.x + in.world.z) * 1.25);
-        let f_y = fract(in.world.y * 1.45);
-        let f_u = fract((in.world.x + in.world.z) * 1.25);
-        let in_win = step(0.22, f_y) * step(f_y, 0.72) * step(0.18, f_u) * step(f_u, 0.82);
-        let lit_rnd = hash1(cell_u * 13.7 + cell_h * 41.3 + in.rnd * 197.0);
-        let win_on = step(0.76, lit_rnd) * in_win;
-        let win_col = mix(c.col_line.rgb, vec3<f32>(1.0, 0.90, 0.72), hash1(lit_rnd * 53.1) * 0.55);
-        col = col + win_col * win_on * (0.045 + 0.09 * sl.y + 0.06 * sl.x) * detail_fade;
-    }
-    // 高層ビル屋上縁の航空障害灯 (赤い点滅ビーコン)
-    if (in.bld.x > 10.0 && in.world.y > in.bld.x - 0.25 && detail_fade > 0.01) {
-        let blink = pow(0.5 + 0.5 * sin(c.reveal.z * 2.8 + in.rnd * 25.0), 6.0);
-        let edge_hash = hash1(floor(in.world.x * 2.0) * 19.1 + floor(in.world.z * 2.0) * 37.3 + in.rnd * 11.0);
-        if (edge_hash > 0.965) {
-            col = col + vec3<f32>(1.0, 0.16, 0.12) * (0.28 + 0.95 * blink) * detail_fade;
-        }
-    }
     // 路面付近の濡れたアスファルト風の走査光バウンス
     if (in.world.y < 0.08 && detail_fade > 0.01) {
         let puddle = hash1(floor(in.world.x * 1.8) * 17.3 + floor(in.world.z * 1.8) * 29.7);

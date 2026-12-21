@@ -548,18 +548,39 @@ mod tests {
         assert_ne!(a.segs.len() + a.points.len(), c.segs.len() + c.points.len());
     }
 
-    /// 電車はときどき (20 秒ごとに 1 回、13 秒ほど) 走り、走っていない時間もある
+    /// 電車は線路 2 本で途切れず走り続け、車両はいつも区画の中にある
+    /// (区画の外へはみ出すと、元の区画が描かれないときに消える)
     #[test]
-    fn trains_run_now_and_then() {
+    fn trains_never_vanish() {
         let g = CityGeometry::generate(7, &CityProfile::default());
-        let frames: Vec<usize> = (0..1200).map(|i| g.train_segs(i as f64 * 0.1).len()).collect();
-        let running = frames.iter().filter(|&&n| n > 0).count();
-        assert!(running > 300 && running < 1000, "電車の走る割合 {running}/1200");
-        assert!(frames.iter().all(|&n| n == 0 || n == 7 * 14));
-        let a = g.train_segs(frames.iter().position(|&n| n > 0).unwrap() as f64 * 0.1 + 1.0);
-        let b = g.train_segs(frames.iter().position(|&n| n > 0).unwrap() as f64 * 0.1 + 1.05);
+        for i in 0..2400 {
+            let segs = g.train_segs(i as f64 * 0.25);
+            assert_eq!(segs.len(), 2 * 7 * 14, "t = {}", i as f64 * 0.25);
+            for s in &segs {
+                for p in [s.a, s.b] {
+                    assert!(p[0].abs() < WORLD + 4.0 && p[2].abs() < WORLD + 4.0, "区画の外 {p:?}");
+                }
+            }
+        }
+        let (a, b) = (g.train_segs(10.0), g.train_segs(10.05));
         let d = ((a[0].a[0] - b[0].a[0]).powi(2) + (a[0].a[2] - b[0].a[2]).powi(2)).sqrt();
         assert!(d > 0.3 && d < 2.0, "1 コマの移動 {d}");
+    }
+
+    /// 走っている電車は建物の箱を通り抜けない
+    #[test]
+    fn trains_do_not_pass_through_buildings() {
+        for seed in [1u32, 7, 42, 99, 1234] {
+            let g = CityGeometry::generate(seed, &CityProfile::default());
+            for i in 0..600 {
+                for s in g.train_segs(i as f64 * 0.5) {
+                    for p in [s.a, s.b] {
+                        let hit = g.walls.iter().any(|w| p[0] > w[0] && p[0] < w[1] && p[2] > w[2] && p[2] < w[3]);
+                        assert!(!hit, "seed {seed}: 電車が建物の中 {p:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
