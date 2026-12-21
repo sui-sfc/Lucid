@@ -2,6 +2,7 @@
 //!
 //! 大通りに沿って街を進み、セクションの切れ目の交差点で曲がる。
 //! 高さ・速さ・見る角度はセクションでなめらかに変わり、ビルの上を飛ぶときは手前から余裕を持って上昇する。
+//! ときどき数小節だけ、振り返る・真横を見る・真上から見下ろすなどの「動き」([`Move`]) を挟み、なめらかに前向きへ戻る。
 
 use super::geometry::CityGeometry;
 use super::math::{add, box_blur, hash01, norm, scale, smooth, snap_periodic};
@@ -29,6 +30,147 @@ pub struct Flight {
     headings: Vec<[f32; 2]>,
     /// 最後に進む向き (夜明けの方角)
     pub end_dir: [f32; 2],
+    /// 数小節だけ挟む動き (時刻順、重ならない)
+    moves: Vec<MoveSpan>,
+    /// 時刻 (FDT ごと) → 動きの間の目の最低の高さ (道から離れてもビルに埋まらないように)
+    lift: Vec<f32>,
+}
+
+/// 飛行ルートの中で数小節だけ挟む、カメラの動き。飛行はカットなしの一本のまま。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    /// 振り返り: 通り過ぎた街を後ろ向きに見る
+    LookBack,
+    /// 真横: ビルが横へ流れる流し撮り
+    Side,
+    /// 真上: 街を地図のように見下ろす
+    TopDown,
+    /// 後ろ上空から追う
+    Crane,
+    /// 前方の一点を中心に回り込む
+    Orbit,
+    /// 画面を傾けて広角に
+    Dutch,
+}
+
+impl Move {
+    pub fn hud_label(self) -> &'static str {
+        match self {
+            Move::LookBack => "ROUTE / LOOK BACK",
+            Move::Side => "ROUTE / SIDE PAN",
+            Move::TopDown => "ROUTE / TOP DOWN",
+            Move::Crane => "ROUTE / CRANE CHASE",
+            Move::Orbit => "ROUTE / ORBIT",
+            Move::Dutch => "ROUTE / DUTCH ANGLE",
+        }
+    }
+
+    /// セクションに合う動き (先頭ほど選ばれやすい)
+    fn candidates(kind: SectionKind) -> &'static [Move] {
+        use Move::*;
+        match kind {
+            SectionKind::Intro => &[TopDown, Crane],
+            SectionKind::Verse => &[Side, LookBack, Crane, Dutch],
+            SectionKind::Bridge => &[Side, Orbit, LookBack],
+            SectionKind::Build => &[Crane, Dutch, Orbit],
+            SectionKind::Chorus | SectionKind::Climax => &[Orbit, Dutch, LookBack, Side],
+            // ブレイクは街が暗いので、走査の広がりが見える高い位置から
+            SectionKind::Break => &[TopDown, Orbit],
+            SectionKind::Outro => &[LookBack, Crane],
+        }
+    }
+
+    /// 動きの見え方。`u` は動きの中の進み (0..1)、`sg` は左右 (±1)、`y` はいまの高さ、
+    /// `pitch` と `fov` はふだんの飛行の値。戻り値: (目のずらし [前, 横, 上], 向きの回転, 見上げる角度, 傾き, 画角)
+    fn view(self, u: f32, sg: f32, y: f32, pitch: f32, fov: f32) -> ([f32; 3], f32, f32, f32, f32) {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        match self {
+            Move::LookBack => ([3.0, 0.0, 1.5], sg * PI, -0.12, 0.0, 1.05),
+            // 低い通りの中で横を向くと壁しか映らないので、少し上がる
+            Move::Side => ([0.0, 0.0, (9.0 - y).max(0.0)], sg * (FRAC_PI_2 - 0.2 + 0.4 * u), 0.02, 0.0, 1.0),
+            Move::TopDown => ([0.0, 0.0, 55.0], sg * 0.5 * u, -1.45, 0.0, 0.9),
+            Move::Crane => ([-28.0, 0.0, 22.0], 0.0, -0.5, 0.0, 0.85),
+            Move::Orbit => {
+                // 前方 R の点の周りを、後ろから 160 度ほど回り込む
+                let (r, h) = (18.0, 12.0);
+                let a = sg * 0.9 * PI * smooth(u);
+                ([r - r * a.cos(), -r * a.sin(), h], a, -(h / r).atan(), 0.0, 0.95)
+            }
+            Move::Dutch => ([0.0; 3], 0.0, pitch, sg * (0.4 + 0.06 * (u * PI * 2.0).sin()), fov * 1.25),
+        }
+    }
+}
+
+/// 挟む動きの区間
+#[derive(Clone, Copy, Debug)]
+struct MoveSpan {
+    t0: f64,
+    t1: f64,
+    kind: Move,
+    sign: f32,
+}
+
+impl MoveSpan {
+    /// 動きの効き (0..1、入りと抜けはなめらかに) と、動きの中の進み
+    fn weight(&self, t: f64) -> (f32, f32) {
+        let len = self.t1 - self.t0;
+        let ease = (len * 0.25).clamp(1.2, 2.5);
+        let w = ((t - self.t0) / ease).min((self.t1 - t) / ease).clamp(0.0, 1.0);
+        (smooth(w as f32), ((t - self.t0) / len).clamp(0.0, 1.0) as f32)
+    }
+}
+
+/// 動きを挟む時刻と種類を決める。セクションを 8 小節ずつに分け、その 3/4 ほどに 4 小節の動きを入れる
+/// (前向き以外は全体の 3〜4 割)。種類はセクションに合うものから曲ごとの乱数で選び、同じ動きは続けない。
+/// 山場の頭の急降下と、最後の夜明けには挟まない。歌詞が出ている間は真上 (文字が読めない) を避ける。
+fn plan_moves(
+    seed: u32,
+    sections: &[(f64, f64, SectionKind, String, f32)],
+    bar_len: f64,
+    finale: f64,
+    downbeat_snap: &dyn Fn(f64) -> f64,
+    lyric_spans: &[(f64, f64)],
+) -> Vec<MoveSpan> {
+    let mut out: Vec<MoveSpan> = Vec::new();
+    let len = (bar_len * 4.0).clamp(5.0, 10.0);
+    let end = finale.min(sections.last().map_or(0.0, |s| s.1)) - bar_len;
+    for (si, (s0, s1, kind, _, _)) in sections.iter().enumerate() {
+        let n_slot = ((s1 - s0) / (bar_len * 8.0)).round().max(1.0) as usize;
+        for k in 0..n_slot {
+            let h = |n: u32| hash01(seed ^ 0x3A0E_u32.wrapping_mul(si as u32 + 1), (k as u32) * 8 + n);
+            if h(0) > 0.75 {
+                continue;
+            }
+            // 山場の最初の枠は急降下の後 (4 小節目) から、ほかは 2 小節目から
+            let lead = if kind.is_peak() && k == 0 { 4.0 } else { 2.0 };
+            let t0 = downbeat_snap(s0 + bar_len * (8.0 * k as f64 + lead)).max(2.0);
+            let t1 = t0 + len;
+            if t1 > *s1 + bar_len || t1 > end || out.last().is_some_and(|m| t0 < m.t1 + bar_len) {
+                continue;
+            }
+            let lyric = lyric_spans.iter().any(|l| l.0 < t1 && t0 < l.1);
+            let prev = out.last().map(|m| m.kind);
+            let cands: Vec<Move> = Move::candidates(*kind).iter().copied().filter(|&m| Some(m) != prev && !(lyric && m == Move::TopDown)).collect();
+            if cands.is_empty() {
+                continue;
+            }
+            // 先頭ほど重く: 重み n, n-1, ..., 1
+            let total: usize = (1..=cands.len()).sum();
+            let mut pick = (h(1) * total as f32) as usize;
+            let mut kind_m = cands[0];
+            for (j, &m) in cands.iter().enumerate() {
+                let wgt = cands.len() - j;
+                if pick < wgt {
+                    kind_m = m;
+                    break;
+                }
+                pick -= wgt;
+            }
+            let sign = if h(2) < 0.5 { -1.0 } else { 1.0 };
+            out.push(MoveSpan { t0, t1, kind: kind_m, sign });
+        }
+    }
+    out
 }
 
 /// セクションごとの飛び方: (速さ, 高さ, 見上げる角度, 画角, 横揺れ)
@@ -161,7 +303,9 @@ impl Flight {
         // 曲がる時刻が行の途中なら、近いほうの行の切れ目へ寄せる (行の頭の 1.2 秒前に曲がるか、行の終わりの後)。
         // 寄せる幅は 1.5 小節まで (それより長い行は、曲の構成に合わせた位置のまま)
         let calm = |t: f64| -> f64 {
-            let Some(&(a, b)) = lyric_spans.iter().find(|l| l.0 - 1.2 < t && t < l.1) else { return t };
+            let Some(&(a, b)) = lyric_spans.iter().find(|l| l.0 - 1.2 < t && t < l.1) else {
+                return t;
+            };
             let (before, after) = (a - 1.2, b + 0.3);
             let c = if t - before <= after - t { before } else { after };
             if (c - t).abs() <= bar_len * 1.5 && lyric_spans.iter().all(|l| !(l.0 - 1.2 < c && c < l.1)) { c.max(0.0) } else { t }
@@ -239,7 +383,8 @@ impl Flight {
         box_blur(&mut zs, rad);
         let path: Vec<[f32; 2]> = xs.into_iter().zip(zs).map(|(x, z)| [x, z]).collect();
         let pose: Vec<[f32; 4]> = (0..n_t).map(|i| [alt[i], pitch[i], fov[i], sway[i]]).collect();
-        let mut fl = Self { path, floor: Vec::new(), dist, pose, headings: Vec::new(), end_dir };
+        let moves = plan_moves(seed, sections, bar_len, finale, downbeat_snap, lyric_spans);
+        let mut fl = Self { path, floor: Vec::new(), dist, pose, headings: Vec::new(), end_dir, moves, lift: Vec::new() };
         // 進行方向 (前後 1.5 秒の平滑化) を前計算し、毎フレームのサンプリングを O(1) にする
         let mut headings = Vec::with_capacity(n_t);
         for i in 0..n_t {
@@ -304,6 +449,53 @@ impl Flight {
         for (p, v) in self.pose.iter_mut().zip(y) {
             p[0] = v;
         }
+        // 動きの間は目が道から離れるので、目のまわりの屋上より上にいるよう最低の高さを決める (同じように時間で丸める)
+        self.lift.clear();
+        let need: Vec<f32> = (0..self.pose.len())
+            .map(|i| {
+                let t = i as f64 * FDT;
+                if self.move_at(t).is_none() {
+                    return 0.0;
+                }
+                let e = self.camera(t, 0.5).0;
+                let m = [[0.0, 0.0], [2.5, 0.0], [-2.5, 0.0], [0.0, 2.5], [0.0, -2.5]]
+                    .iter()
+                    .map(|o| geo.roof_at(e[0] + o[0], e[2] + o[1]) * suburb(e[0] + o[0], e[2] + o[1]))
+                    .fold(0.0f32, f32::max);
+                if m > 0.05 { m + 3.0 } else { 0.0 }
+            })
+            .collect();
+        let mut lift: Vec<f32> =
+            (0..need.len()).map(|i| need[i.saturating_sub(2 * r)..(i + 2 * r + 1).min(need.len())].iter().fold(0.0f32, |m, &v| m.max(v))).collect();
+        box_blur(&mut lift, r);
+        box_blur(&mut lift, r);
+        self.lift = lift;
+    }
+
+    /// その時刻の動き: (種類, 効き, 動きの中の進み, 左右)
+    fn move_at(&self, t: f64) -> Option<(Move, f32, f32, f32)> {
+        let i = self.moves.partition_point(|m| m.t0 <= t).checked_sub(1)?;
+        let m = &self.moves[i];
+        if t >= m.t1 {
+            return None;
+        }
+        let (w, u) = m.weight(t);
+        Some((m.kind, w, u, m.sign))
+    }
+
+    /// その時刻に挟んでいる動き (HUD の表示用。効きが半分を超えているときだけ)
+    pub fn move_kind(&self, t: f64) -> Option<Move> {
+        self.move_at(t).filter(|m| m.1 > 0.5).map(|m| m.0)
+    }
+
+    fn lift_at(&self, t: f64) -> f32 {
+        if self.lift.is_empty() {
+            return 0.0;
+        }
+        let f = (t.max(0.0) / FDT).min((self.lift.len() - 1) as f64);
+        let i = (f.floor() as usize).min(self.lift.len().saturating_sub(2));
+        let k = (f - i as f64) as f32;
+        self.lift[i] + (self.lift[(i + 1).min(self.lift.len() - 1)] - self.lift[i]) * k
     }
 
     fn at_s(&self, v: &[[f32; 2]], s: f32) -> [f32; 2] {
@@ -385,15 +577,117 @@ impl Flight {
         let vh = (s2 - s).max(0.05);
         let climb = ((e2[1] - eye[1]) / vh).clamp(-3.0, 3.0);
         // 上がるときは見上げない (空しか映らなくなる)。下りるときだけ前へ落ちるように見下ろす
-        let pitch = (p[1] + 0.8 * climb.min(0.0).atan()).clamp(-1.35, 1.2);
-        let fwd = norm([tg[0] * pitch.cos(), pitch.sin(), tg[1] * pitch.cos()]);
-        let look = add(eye, scale(fwd, 20.0));
+        let mut pitch = (p[1] + 0.8 * climb.min(0.0).atan()).clamp(-1.35, 1.2);
         // 曲がるときは内側へ傾く (バンク)
         let (ta, tb) = (self.heading(t - 0.3), self.heading(t + 0.3));
         let turn = (ta[0] * tb[1] - ta[1] * tb[0]).clamp(-1.0, 1.0);
-        let side = [-tg[1], 0.0, tg[0]];
-        let roll = (turn * 0.35).clamp(-0.25, 0.25) + 0.06 * p[3] * (s * 0.11).cos();
-        let up = if fwd[1].abs() > 0.97 { [tg[0], 0.0, tg[1]] } else { norm(add([0.0, 1.0, 0.0], scale(side, roll))) };
-        (eye, look, up, p[2])
+        let mut roll = (turn * 0.35).clamp(-0.25, 0.25) + 0.06 * p[3] * (s * 0.11).cos();
+        let mut fov = p[2];
+        let mut eye = eye;
+        let mut yaw = 0.0f32;
+        // 挟んでいる動き: 目のずらし・向き・角度を、効きの分だけ混ぜる
+        if let Some((mv, w, u, sg)) = self.move_at(t) {
+            let (off, my, mp, mr, mf) = mv.view(u, sg, eye[1], pitch, fov);
+            let side = [-tg[1], 0.0, tg[0]];
+            let d = add(add(scale([tg[0], 0.0, tg[1]], off[0]), scale(side, off[1])), [0.0, off[2], 0.0]);
+            eye = add(eye, scale(d, w));
+            yaw = my * w;
+            pitch += (mp - pitch) * w;
+            roll += (mr - roll) * w;
+            fov += (mf - fov) * w;
+        }
+        // 動きの前後も、丸めた最低の高さには従う (動きが終わった瞬間に落ちない)
+        eye[1] = eye[1].max(self.lift_at(t));
+        // 向き (yaw で回した進行方向) と見上げる角度・傾きから、前と上を作る (真下を向いても上が決まる)
+        let (sy, cy) = yaw.sin_cos();
+        let h = [tg[0] * cy - tg[1] * sy, tg[0] * sy + tg[1] * cy];
+        let side = [-h[1], 0.0, h[0]];
+        let (sp, cp) = pitch.sin_cos();
+        let fwd = [h[0] * cp, sp, h[1] * cp];
+        let up0 = [-h[0] * sp, cp, -h[1] * sp];
+        let up = norm(add(scale(up0, roll.cos()), scale(side, roll.sin())));
+        (eye, add(eye, scale(fwd, 20.0)), up, fov)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CityProfile;
+
+    type Sections = Vec<(f64, f64, SectionKind, String, f32)>;
+
+    fn song() -> (Sections, f64) {
+        use SectionKind::*;
+        let bar = 60.0 / 128.0 * 4.0;
+        let plan = [(Intro, 8), (Verse, 16), (Build, 8), (Chorus, 16), (Break, 8), (Bridge, 8), (Climax, 16), (Outro, 8)];
+        let mut t = 0.0;
+        let mut v = Vec::new();
+        for (k, bars) in plan {
+            let e = if k.is_peak() { 0.9 } else { 0.5 };
+            v.push((t, t + bars as f64 * bar, k, String::new(), e));
+            t += bars as f64 * bar;
+        }
+        (v, bar)
+    }
+
+    fn flight(seed: u32, geo: &CityGeometry) -> (Flight, f64) {
+        let (secs, bar) = song();
+        let dur = secs.last().unwrap().1;
+        let snap = move |t: f64| (t / bar).round() * bar;
+        let mut fl = Flight::build(geo, seed, &secs, dur, bar, 128.0, dur - FINALE_SECS, &snap, &[(20.0, 24.0)]);
+        fl.build_floor(geo, &|_, _| 1.0);
+        (fl, dur)
+    }
+
+    /// 動きを挟んでも、カメラはビルに埋まらず、飛び移らない。前向き以外は全体の 2〜5 割
+    #[test]
+    fn moves_stay_above_roofs_and_smooth() {
+        let geo = CityGeometry::generate(7, &CityProfile::default());
+        for seed in [1u32, 7, 42] {
+            let (fl, dur) = flight(seed, &geo);
+            let mut prev: Option<[f32; 3]> = None;
+            let (mut max_step, mut moving, mut n) = (0.0f32, 0, 0);
+            for k in 0..(dur * 60.0) as usize {
+                let t = k as f64 / 60.0;
+                let (e, l, u, _) = fl.camera(t, 0.5);
+                assert!(e[1] > geo.roof_at(e[0], e[2]) + 0.3, "seed {seed} t={t:.2} カメラがビルの中 {e:?}");
+                assert!(e.iter().chain(&l).chain(&u).all(|x| x.is_finite()), "seed {seed} t={t:.2}");
+                if let Some(p) = prev {
+                    max_step = max_step.max(((e[0] - p[0]).powi(2) + (e[1] - p[1]).powi(2) + (e[2] - p[2]).powi(2)).sqrt());
+                }
+                prev = Some(e);
+                moving += fl.move_kind(t).is_some() as usize;
+                n += 1;
+            }
+            let share = moving as f32 / n as f32;
+            assert!(max_step < 2.0, "seed {seed}: カメラが飛び移った ({max_step})");
+            assert!((0.2..0.5).contains(&share), "seed {seed}: 動きの割合 {share}");
+        }
+    }
+
+    /// 曲 (乱数) を変えれば 6 種類すべてが出る。歌詞の間は真上にしない。同じ動きは続かない
+    #[test]
+    fn all_moves_appear() {
+        let (secs, bar) = song();
+        let dur = secs.last().unwrap().1;
+        let snap = move |t: f64| (t / bar).round() * bar;
+        let lyr = [(20.0, 24.0)];
+        let mut seen = Vec::new();
+        for seed in 0..30u32 {
+            let ms = plan_moves(seed, &secs, bar, dur - FINALE_SECS, &snap, &lyr);
+            for w in ms.windows(2) {
+                assert_ne!(w[0].kind, w[1].kind, "seed {seed}");
+                assert!(w[0].t1 <= w[1].t0, "seed {seed}");
+            }
+            for m in &ms {
+                assert!(!(m.kind == Move::TopDown && m.t0 < 24.0 && 20.0 < m.t1), "seed {seed}: 歌詞の間に真上");
+                assert!(m.t1 <= dur - FINALE_SECS, "seed {seed}: 夜明けに重なる");
+                if !seen.contains(&m.kind) {
+                    seen.push(m.kind);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 6, "{seen:?}");
     }
 }

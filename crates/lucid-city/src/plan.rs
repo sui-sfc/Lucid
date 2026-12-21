@@ -1013,6 +1013,7 @@ impl CityPlan {
         CityFrame {
             uniform,
             shot: shot.kind,
+            shot_label: self.flight.as_ref().and_then(|fl| fl.move_kind(t)).filter(|_| shot.kind == ShotKind::Route).map_or(shot.kind.hud_label(), |m| m.hud_label()),
             cam_pos: eye,
             scan_progress: u,
             scan_index: si,
