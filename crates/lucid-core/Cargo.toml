@@ -6,11 +6,14 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["lrclib", "llm"]
+default = ["lrclib", "llm", "ml"]
 # LRCLIB (無料・登録不要) から同期歌詞を取得する
 lrclib = ["dep:ureq"]
 # ローカル LLM サーバー (Ollama / LM Studio / llama.cpp server) で歌詞を解析する
 llm = ["dep:ureq"]
+# 学習済みモデル Beat This! (MIT, 純 Rust の rten で推論) で拍・小節頭を推定する。
+# 無効時・失敗時は従来の DSP 推定を使う
+ml = ["dep:beat-this", "dep:rten", "dep:rten-tensor"]
 
 [dependencies]
 anyhow.workspace = true
@@ -21,6 +24,10 @@ realfft = "3.5"
 encoding_rs = "0.8"
 ureq = { version = "3", optional = true, features = ["json"] }
 symphonia-opus = "0.1.3"
+beat-this = { version = "1.1", default-features = false, optional = true }
+# beat-this と同じ版。モデルを exe に埋め込んで読むために直接使う
+rten = { version = "0.24", optional = true }
+rten-tensor = { version = "0.24", optional = true }
 
 [[bin]]
 name = "lucid-analyze"

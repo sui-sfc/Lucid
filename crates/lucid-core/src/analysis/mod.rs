@@ -3,6 +3,8 @@
 
 pub mod harmony;
 pub mod hpss;
+#[cfg(feature = "ml")]
+pub mod ml_beats;
 pub mod onset;
 pub mod stft;
 pub mod structure;
@@ -20,7 +22,13 @@ const TARGET_SR: f32 = 22050.0;
 const N_FFT: usize = 2048;
 const HOP: usize = 256;
 
-pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> MusicFeatures {
+pub fn analyze(audio: &DecodedAudio, progress: impl FnMut(&'static str)) -> MusicFeatures {
+    analyze_with(audio, cfg!(feature = "ml"), progress)
+}
+
+/// `use_ml` が真なら拍・小節頭を学習済みモデル (Beat This!) で推定する。偽なら従来の DSP 推定。
+/// 比較用 (`examples/beat_eval.rs`) に公開している。
+pub fn analyze_with(audio: &DecodedAudio, use_ml: bool, mut progress: impl FnMut(&'static str)) -> MusicFeatures {
     progress("前処理");
     let (x, sr) = downsample(&audio.mono(), audio.sample_rate as f32);
     let duration = audio.duration();
@@ -70,24 +78,38 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
     progress("テンポ・ビート推定");
     // HPSS でドラムを除いたハーモニックスペクトログラムからクロマを先に取り、小節頭推定にも活かす
     let chroma = harmony::chroma(&deep.harmonic_spec);
-    let (bpm, tempo_confidence) = tempo::estimate_tempo(&onset_env, fr);
-    let mut beat_frames = tempo::track_beats(&onset_env, fr, bpm);
+    let ml = if use_ml { ml_track(&x, sr, fr, spec.frames) } else { None };
+    let (mut bpm, mut tempo_confidence) = tempo::estimate_tempo(&onset_env, fr);
+    let mut beat_frames = match &ml {
+        Some(m) => {
+            (bpm, tempo_confidence) = (m.bpm, m.confidence);
+            m.beat_frames.clone()
+        }
+        None => tempo::track_beats(&onset_env, fr, bpm),
+    };
     let rhythmic = beat_frames.len() >= 16 && tempo_confidence > 0.05;
     if !rhythmic {
         // リズムがはっきりしない曲 (アンビエント等) は 0.5 秒刻みの仮の格子で扱う
         let step = (0.5 * fr) as usize;
         beat_frames = (0..spec.frames).step_by(step.max(1)).collect();
     }
-    let (beats_per_bar, phase) = if rhythmic {
-        tempo::estimate_meter_and_phase_with_harmony(&beat_frames, &low, &onset_env, Some(&chroma))
-    } else {
-        (4, 0)
+    let (beats_per_bar, phase) = match &ml {
+        Some(m) => (m.beats_per_bar, 0),
+        None if rhythmic => tempo::estimate_meter_and_phase_with_harmony(&beat_frames, &low, &onset_env, Some(&chroma)),
+        None => (4, 0),
     };
     let meter = beats_per_bar.max(1) as usize;
     let beats: Vec<Beat> = beat_frames
         .iter()
         .enumerate()
-        .map(|(i, &f)| Beat { t: ftime(f), strength: onset_env[f], downbeat: rhythmic && i % meter == phase })
+        .map(|(i, &f)| {
+            // モデルは小節頭を拍ごとに直接出すので、変拍子や途中の 2 拍足しにも追従できる
+            let downbeat = match &ml {
+                Some(m) => m.downbeat.get(i).copied().unwrap_or(false),
+                None => rhythmic && i % meter == phase,
+            };
+            Beat { t: ftime(f), strength: onset_env[f], downbeat }
+        })
         .collect();
 
     progress("キー・拡張コード推定");
@@ -100,8 +122,19 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
     bounds.extend(&beat_frames);
     bounds.push(spec.frames);
     let bound_times: Vec<f64> = bounds.iter().map(|&f| ftime(f).min(duration)).collect();
-    let chord_labels = harmony::estimate_chords(&chroma, &bounds);
-    let chords = harmony::merge_chords(&chord_labels, &bound_times, key);
+    // コードは拍より細かく変わることがあるので、拍間隔が 0.45 秒を超える (遅い曲・ハーフタイム) ときは
+    // 拍の中間も区切りに加える。隣り合う同じコードは merge_chords でまとまる
+    let mut chord_bounds = Vec::with_capacity(bounds.len() * 2);
+    for w in bounds.windows(2) {
+        chord_bounds.push(w[0]);
+        if (w[1] - w[0]) as f32 > 0.45 * fr {
+            chord_bounds.push((w[0] + w[1]) / 2);
+        }
+    }
+    chord_bounds.push(spec.frames);
+    let chord_times: Vec<f64> = chord_bounds.iter().map(|&f| ftime(f).min(duration)).collect();
+    let chord_labels = harmony::estimate_chords(&chroma, &chord_bounds);
+    let chords = harmony::merge_chords(&chord_labels, &chord_times, key);
 
     progress("曲構造・転調の推定");
     let vectors: Vec<Vec<f32>> = bounds
@@ -229,6 +262,51 @@ pub fn analyze(audio: &DecodedAudio, mut progress: impl FnMut(&'static str)) -> 
         modulations,
         summary,
     }
+}
+
+/// モデルの拍をフレーム番号の格子に載せたもの。
+struct MlGrid {
+    beat_frames: Vec<usize>,
+    downbeat: Vec<bool>,
+    bpm: f32,
+    confidence: f32,
+    beats_per_bar: u8,
+}
+
+#[cfg(feature = "ml")]
+fn ml_track(x: &[f32], sr: f32, fr: f32, frames: usize) -> Option<MlGrid> {
+    let m = ml_beats::track(x, sr.round() as u32)?;
+    let to_frame = |t: f64| ((t * fr as f64).round() as usize).min(frames.saturating_sub(1));
+    let mut beat_frames: Vec<usize> = m.beats.iter().map(|&t| to_frame(t)).collect();
+    beat_frames.dedup();
+    let down: HashSet<usize> = m.downbeats.iter().map(|&t| to_frame(t)).collect();
+    let downbeat: Vec<bool> = beat_frames.iter().map(|f| down.contains(f)).collect();
+    let mut ibi: Vec<f32> = beat_frames.windows(2).map(|w| (w[1] - w[0]) as f32 / fr).collect();
+    if ibi.len() < 8 {
+        return None;
+    }
+    ibi.sort_by(|a, b| a.total_cmp(b));
+    let median = ibi[ibi.len() / 2];
+    // 拍間隔が中央値から ±8% に収まる割合 = テンポの安定度
+    let steady = ibi.iter().filter(|&&d| (d / median - 1.0).abs() < 0.08).count() as f32 / ibi.len() as f32;
+    // 小節頭どうしの拍数で最も多いものを拍子とする
+    let mut counts = [0usize; 8];
+    let mut last: Option<usize> = None;
+    for (i, &d) in downbeat.iter().enumerate() {
+        if d {
+            if let Some(p) = last {
+                counts[(i - p).min(7)] += 1;
+            }
+            last = Some(i);
+        }
+    }
+    let beats_per_bar = (2..=7).max_by_key(|&n| counts[n]).filter(|&n| counts[n] > 0).unwrap_or(4) as u8;
+    Some(MlGrid { beat_frames, downbeat, bpm: 60.0 / median, confidence: steady.max(0.1), beats_per_bar })
+}
+
+#[cfg(not(feature = "ml"))]
+fn ml_track(_: &[f32], _: f32, _: f32, _: usize) -> Option<MlGrid> {
+    None
 }
 
 /// 拍の格子に対するオンセットの裏拍率 (シンコペーション度 0..1) を推定する。
