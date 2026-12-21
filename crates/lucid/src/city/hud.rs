@@ -151,35 +151,6 @@ pub fn hud(f: &CityFrame, inp: &HudInput, size: (f32, f32)) -> (Vec<crate::rende
     // 現在高度のアンバー指針
     rects.push(UiRect { rect: [ruler_x - 14.0 * k, ruler_mid - 1.0 * k, 14.0 * k, 2.0 * k], clip, fill: rgba(accent), border: [0.0; 4], params: [0.0; 4] });
 
-    // 3D 空間ターゲットコールアウト (走査起点・ランドマークへアンバー枠と引き出し線を追従投影)
-    if let Some(anchor) = f.callout_anchor {
-        if let Some([sx, sy]) = super::project(&f.uniform.view_proj, anchor, w, h) {
-            if sx > w * 0.14 && sx < w * 0.80 && sy > h * 0.16 && sy < h * 0.78 {
-                let box_s = 16.0 * k;
-                let half = box_s * 0.5;
-                // ターゲット矩形枠
-                rects.push(UiRect {
-                    rect: [sx - half, sy - half, box_s, box_s],
-                    clip,
-                    fill: [0.0; 4],
-                    border: rgba(accent),
-                    params: [0.0, 1.4 * k, -1.0, 0.0],
-                });
-                // 水平引き出し線
-                let leader = 36.0 * k;
-                rects.push(UiRect {
-                    rect: [sx + half, sy - 0.6 * k, leader, 1.2 * k],
-                    clip,
-                    fill: rgba([255, 138, 58, fa(0.75)]),
-                    border: [0.0; 4],
-                    params: [0.0; 4],
-                });
-                let tag = format!("TRK // {}  {:03.0}M", chord, (anchor[1] * 10.0).max(0.0));
-                lab(tag, sx + half + leader + 5.0 * k, sy - 7.0 * k, 10.5 * k, accent, false);
-            }
-        }
-    }
-
     (labels, rects)
 }
 
