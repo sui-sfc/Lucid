@@ -5,9 +5,9 @@ Lucid の実行ファイルに組み込まれている Rust クレートとそ�
 
 ## 概要
 
-- MIT License (337)
+- MIT License (371)
 - Unicode License v3 (20)
-- Apache License 2.0 (18)
+- Apache License 2.0 (19)
 - Mozilla Public License 2.0 (18)
 - BSD 3-Clause "New" or "Revised" License (6)
 - ISC License (5)
@@ -1291,6 +1291,7 @@ Apache License
 - [ab_glyph 0.2.33](https://github.com/alexheretic/ab-glyph)
 - [ab_glyph_rasterizer 0.1.10](https://github.com/alexheretic/ab-glyph)
 - [aws-lc-sys 0.48.0](https://github.com/aws/aws-lc-rs)
+- [flatbuffers 24.12.23](https://github.com/google/flatbuffers)
 - [gl_generator 0.14.0](https://github.com/brendanzab/gl-rs/)
 - [khronos_api 3.1.0](https://github.com/brendanzab/gl-rs/)
 - [owned_ttf_parser 0.25.3](https://github.com/alexheretic/owned-ttf-parser)
@@ -1933,6 +1934,41 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License
 
 使用しているクレート:
+- [rayon-core 1.13.0](https://github.com/rayon-rs/rayon)
+- [rayon 1.12.0](https://github.com/rayon-rs/rayon)
+
+```
+Copyright (c) 2010 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### MIT License
+
+使用しているクレート:
 - [euclid 0.22.14](https://github.com/servo/euclid)
 
 ```
@@ -2173,6 +2209,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License
 
 使用しているクレート:
+- [bitflags 1.3.2](https://github.com/bitflags/bitflags)
 - [bitflags 2.13.2](https://github.com/bitflags/bitflags)
 - [log 0.4.35](https://github.com/rust-lang/log)
 - [num-complex 0.4.6](https://github.com/rust-num/num-complex)
@@ -2388,6 +2425,34 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 Copyright (c) 2015 Elinor Berger
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+```
+
+### MIT License
+
+使用しているクレート:
+- [winreg 0.56.0](https://github.com/gentoo90/winreg-rs)
+
+```
+Copyright (c) 2015 Igor Shaula
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2670,6 +2735,7 @@ DEALINGS IN THE SOFTWARE.
 
 使用しているクレート:
 - [httparse 1.10.1](https://github.com/seanmonstar/httparse)
+- [num_cpus 1.17.0](https://github.com/seanmonstar/num_cpus)
 
 ```
 Copyright (c) 2015-2025 Sean McArthur
@@ -2845,6 +2911,7 @@ DEALINGS IN THE SOFTWARE.
 - [lock_api 0.4.14](https://github.com/Amanieu/parking_lot)
 - [parking_lot 0.12.5](https://github.com/Amanieu/parking_lot)
 - [parking_lot_core 0.9.12](https://github.com/Amanieu/parking_lot)
+- [rustc_version 0.4.1](https://github.com/djc/rustc-version-rs)
 
 ```
 Copyright (c) 2016 The Rust Project Developers
@@ -4135,6 +4202,33 @@ THE SOFTWARE.
 ### MIT License
 
 使用しているクレート:
+- [rubato 3.0.0](https://github.com/HEnquist/rubato)
+
+```
+Copyright (c) 2020 Henrik Enquist
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT License
+
+使用しているクレート:
 - [document-features 0.2.12](https://github.com/slint-ui/document-features)
 
 ```
@@ -4568,6 +4662,63 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License
 
 使用しているクレート:
+- [windowfunctions 0.1.1](https://github.com/HEnquist/windowfunctions-rs)
+
+```
+Copyright (c) 2025 Henrik Enquist
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT License
+
+使用しているクレート:
+- [audioadapter-buffers 3.0.0](https://github.com/HEnquist/audioadapter-buffers-rs)
+- [audioadapter-sample 3.0.0](https://github.com/HEnquist/audioadapter-sample-rs)
+- [audioadapter 3.0.0](https://github.com/HEnquist/audioadapter-rs)
+
+```
+Copyright (c) 2026 Henrik Enquist
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License
+
+使用しているクレート:
 - [fearless_simd_macros 0.1.0](https://github.com/linebender/fearless_simd)
 
 ```
@@ -4670,9 +4821,12 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License
 
 使用しているクレート:
+- [serde_spanned 1.1.3](https://github.com/toml-rs/toml)
+- [toml 1.2.3+spec-1.1.0](https://github.com/toml-rs/toml)
 - [toml_datetime 1.1.3+spec-1.1.0](https://github.com/toml-rs/toml)
 - [toml_edit 0.25.21+spec-1.1.0](https://github.com/toml-rs/toml)
 - [toml_parser 1.1.7+spec-1.1.0](https://github.com/toml-rs/toml)
+- [toml_writer 1.2.0+spec-1.1.0](https://github.com/toml-rs/toml)
 
 ```
 Copyright (c) Individual contributors
@@ -5726,6 +5880,36 @@ SOFTWARE.
 ### MIT License
 
 使用しているクレート:
+- [visibility 0.1.1](https://github.com/danielhenrymantilla/visibility.rs)
+
+```
+MIT License
+
+Copyright (c) 2024 Daniel Henry-Mantilla
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License
+
+使用しているクレート:
 - [core_maths 0.1.1](https://github.com/robertbastian/core_maths)
 
 ```
@@ -5792,9 +5976,10 @@ SOFTWARE.
 ### MIT License
 
 使用しているクレート:
-- [lucid 0.1.0](https://crates.io/crates/lucid)
-- [lucid-core 0.1.0](https://crates.io/crates/lucid-core)
+- [lucid 0.8.0](https://crates.io/crates/lucid)
+- [lucid-city 0.8.0](https://crates.io/crates/lucid-city)
 - [accesskit 0.25.2](https://github.com/AccessKit/accesskit)
+- [audio-core 0.2.4](https://github.com/udoprog/audio)
 - [dasp_sample 0.11.0](https://github.com/rustaudio/sample.git)
 - [dpi 0.1.2](https://github.com/rust-windowing/winit)
 - [ecolor 0.38.1](https://github.com/emilk/egui)
@@ -5806,6 +5991,15 @@ SOFTWARE.
 - [harfrust 0.5.2](https://github.com/harfbuzz/harfrust)
 - [libm 0.2.16](https://github.com/rust-lang/compiler-builtins)
 - [profiling 1.0.18](https://github.com/aclysma/profiling)
+- [rten-base 0.24.0](https://github.com/robertknight/rten)
+- [rten-gemm 0.24.0](https://github.com/robertknight/rten)
+- [rten-model-file 0.24.0](https://github.com/robertknight/rten)
+- [rten-onnx 0.24.0](https://github.com/robertknight/rten)
+- [rten-shape-inference 0.24.0](https://github.com/robertknight/rten)
+- [rten-simd 0.24.0](https://github.com/robertknight/rten)
+- [rten-tensor 0.24.0](https://github.com/robertknight/rten)
+- [rten-vecmath 0.24.0](https://github.com/robertknight/rten)
+- [rten 0.24.0](https://github.com/robertknight/rten)
 - [type-map 0.5.1](https://github.com/kardeiz/type-map)
 - [windows-collections 0.3.2](https://github.com/microsoft/windows-rs)
 - [windows-core 0.62.2](https://github.com/microsoft/windows-rs)
@@ -6074,6 +6268,43 @@ SOFTWARE.
 ### MIT License
 
 使用しているクレート:
+- [lucid-core 0.8.0](https://crates.io/crates/lucid-core)
+- [beat-this 1.1.0](https://github.com/danigb/beat-this-rs)
+
+```
+MIT License
+
+beat-this-rs is a Rust port of "Beat This!" by the Institute of Computational
+Perception, JKU Linz, Austria (https://github.com/CPJKU/beat_this), which is
+itself distributed under the MIT License. Both copyright notices are retained
+below under the same MIT terms.
+
+Copyright (c) 2025 danigb (Rust port)
+Copyright (c) 2024 Institute of Computational Perception, JKU Linz, Austria ("Beat This!" original work)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License
+
+使用しているクレート:
 - [unicode-script 0.5.9](https://github.com/unicode-rs/unicode-script)
 
 ```
@@ -6209,6 +6440,7 @@ DEALINGS IN THE SOFTWARE.
 - [rustix 0.38.44](https://github.com/bytecodealliance/rustix)
 - [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [rustversion 1.0.23](https://github.com/dtolnay/rustversion)
+- [semver 1.0.28](https://github.com/dtolnay/semver)
 - [serde 1.0.230](https://github.com/serde-rs/serde)
 - [serde_core 1.0.230](https://github.com/serde-rs/serde)
 - [serde_derive 1.0.230](https://github.com/serde-rs/serde)
@@ -6222,6 +6454,7 @@ DEALINGS IN THE SOFTWARE.
 - [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)
 - [thiserror 1.0.69](https://github.com/dtolnay/thiserror)
 - [thiserror 2.0.21](https://github.com/dtolnay/thiserror)
+- [typeid 1.0.3](https://github.com/dtolnay/typeid)
 - [unicode-ident 1.0.27](https://github.com/dtolnay/unicode-ident)
 - [utf8-zero 0.8.1](https://github.com/algesten/utf8-zero)
 - [x11-dl 2.21.0](https://github.com/AltF02/x11-rs.git)
@@ -6516,6 +6749,36 @@ SOFTWARE.
 ### MIT License
 
 使用しているクレート:
+- [embed-resource 3.0.12](https://github.com/nabijaczleweli/rust-embed-resource)
+
+```
+The MIT License (MIT)
+
+Copyright (c) 2017 nabijaczleweli
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License
+
+使用しているクレート:
 - [roxmltree 0.21.3](https://github.com/RazrFalcon/roxmltree)
 
 ```
@@ -6575,6 +6838,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ### MIT License
 
 使用しているクレート:
+- [crossbeam-deque 0.8.8](https://github.com/crossbeam-rs/crossbeam)
+- [crossbeam-epoch 0.9.21](https://github.com/crossbeam-rs/crossbeam)
 - [crossbeam-utils 0.8.23](https://github.com/crossbeam-rs/crossbeam)
 
 ```
@@ -6605,6 +6870,38 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+```
+
+### MIT License
+
+使用しているクレート:
+- [vswhom-sys 0.1.3](https://github.com/nabijaczleweli/vswhom-sys.rs)
+- [vswhom 0.1.0](https://github.com/nabijaczleweli/vswhom.rs)
+
+```
+The MIT License (MIT)
+
+Copyright (c) 2019 nabijaczleweli
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 
 ```
 

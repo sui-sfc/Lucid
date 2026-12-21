@@ -13,6 +13,7 @@ Lucid は sui-sfc が開発しています。ここでは開発・動作に使�
 | 歌詞・文字描画 | [glyphon](https://github.com/grovesNL/glyphon) / [cosmic-text](https://github.com/pop-os/cosmic-text) | MIT OR Apache-2.0 OR Zlib / MIT OR Apache-2.0 |
 | 音声デコード | [Symphonia](https://github.com/pdeljanov/Symphonia) / symphonia-opus | MPL-2.0 |
 | 音声出力 | [cpal](https://github.com/RustAudio/cpal) | Apache-2.0 |
+| 拍・小節頭の推定 (AI) | [beat-this](https://github.com/danigb/beat-this-rs) (Beat This! の Rust 移植) / [rten](https://github.com/robertknight/rten) (ONNX 推論) | MIT / MIT OR Apache-2.0 |
 | FFT | [realfft](https://github.com/HEnquist/realfft) / [rustfft](https://github.com/ejmahler/RustFFT) | MIT / MIT OR Apache-2.0 |
 | ライブラリ DB | [rusqlite](https://github.com/rusqlite/rusqlite) (SQLite を同梱、SQLite 本体はパブリックドメイン) | MIT |
 | 画像 (アルバムアート) | [image](https://github.com/image-rs/image) | MIT OR Apache-2.0 |
@@ -25,6 +26,10 @@ Lucid は sui-sfc が開発しています。ここでは開発・動作に使�
 Symphonia は MPL-2.0 です。Lucid は Symphonia を改変せずに使っており、そのソースコードは上記リンクから入手できます。
 
 動画の書き出しは Windows 標準の Media Foundation と、GPU ドライバーが入れるハードウェアエンコーダー (H.264 / HEVC / AAC) を使います。エンコーダー (ffmpeg など) は Lucid に同梱していません。
+
+## 学習済みモデル
+
+- [Beat This!](https://github.com/CPJKU/beat_this) (Foscarin, Schlüter, Widmer, ISMIR 2024) の small モデルを ONNX に変換したもの (`crates/lucid-core/models/`)。実行ファイルに埋め込んでいます。MIT License, Copyright (c) Institute of Computational Perception, JKU Linz。全文は `crates/lucid-core/models/LICENSE-beat-this`
 
 ## フォント
 
