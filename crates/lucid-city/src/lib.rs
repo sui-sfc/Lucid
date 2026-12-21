@@ -424,6 +424,8 @@ impl ShotKind {
 pub struct CityFrame {
     pub uniform: CityUniform,
     pub shot: ShotKind,
+    /// HUD に出す撮り方の名前 (飛行ルートでは挟んでいる動きの名前)
+    pub shot_label: &'static str,
     pub cam_pos: [f32; 3],
     pub scan_progress: f32,
     pub scan_index: usize,

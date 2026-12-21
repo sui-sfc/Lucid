@@ -95,7 +95,7 @@ pub fn hud(f: &CityFrame, inp: &HudInput, size: (f32, f32)) -> (Vec<crate::rende
         format!("KEY    {}", music.key.name()),
         format!("CHORD  {chord}"),
         format!("LEVEL  {meter}"),
-        format!("SHOT   {}", f.shot.hud_label()),
+        format!("SHOT   {}", f.shot_label),
         format!("LENS   {:03.0} MM", 12.0 / (f.fov * 0.5).tan()),
         format!("MODE   {} / {} / {}", f.render.hud_label(), f.shape.hud_label(), f.palette.hud_label()),
         format!("ALT    {:05.1} M", (f.cam_pos[1] * 10.0).max(0.0)),
