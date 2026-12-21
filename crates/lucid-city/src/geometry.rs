@@ -338,10 +338,10 @@ impl CityGeometry {
     }
 
     /// 時刻 `t` に線路を走っている電車の線画を `out` へ詰める (再利用バッファ向け)。
+    /// 線路 2 本に 1 編成ずつ、途切れず走り続ける。車両は 1 両ごとに区画の中へ折り返して置く
+    /// (区画をはみ出した所に置くと、元の区画が視野外で描かれないときに電車が消えるため)。
     pub fn train_segs_into(&self, t: f64, out: &mut Vec<CitySeg>) {
-        const PERIOD: f64 = 20.0;
-        const RUN: f64 = 13.0;
-        const SPEED: f32 = 20.0;
+        const SPEED: f64 = 20.0;
         const CARS: usize = 7;
         const CAR_LEN: f32 = 3.6;
         const GAP: f32 = 0.5;
@@ -349,49 +349,42 @@ impl CityGeometry {
         if t < 0.0 || self.walls.is_empty() {
             return;
         }
-        let k = (t / PERIOD).floor() as u32;
-        let start = k as f64 * PERIOD + hash01(self.seed ^ 0x7A1A, k) as f64 * (PERIOD - RUN);
-        let age = t - start;
-        if !(0.0..RUN).contains(&age) {
-            return;
-        }
-        let ri = (k as usize + self.seed as usize) % 2;
-        let rp = self.rails[ri];
-        let dir = if hash01(self.seed ^ 0x51DE, k) < 0.5 { 1.0 } else { -1.0 };
-        let s0 = (hash01(self.seed ^ 0xC0DE, k) - 0.5) * 2.0 * WORLD;
-        let head = s0 + dir * SPEED * age as f32;
-        // 線路の上の点 (区画の端を越えても続くよう、繰り返しの分を足す)
-        let at = |sv: f32| -> [f32; 2] {
-            let w = (sv + WORLD).rem_euclid(2.0 * WORLD) - WORLD;
-            let c = rail_curve(ri, w, rp);
-            let shift = sv - w;
-            if ri == 0 { [c[0] + shift, c[1]] } else { [c[0], c[1] + shift] }
-        };
+        let span = 2.0 * WORLD;
         let (hw, y0, y1) = (0.62f32, 0.12f32, 1.25f32);
-        for car in 0..CARS {
-            let sa = head - dir * (car as f32 * (CAR_LEN + GAP));
-            let sb = sa - dir * CAR_LEN;
-            let (a, b) = (at(sa), at(sb));
-            let (dx, dz) = (a[0] - b[0], a[1] - b[1]);
-            let l = (dx * dx + dz * dz).sqrt().max(1e-4);
-            let (nx, nz) = (-dz / l * hw, dx / l * hw);
-            let corner = |p: [f32; 2], side: f32, y: f32| [p[0] + nx * side, y, p[1] + nz * side];
-            let mut edge = |p: [f32; 3], q: [f32; 3]| {
-                out.push(CitySeg { a: [p[0], p[1], p[2], LAYER_RAIL], b: [q[0], q[1], q[2], 5.0], c: [0.0; 4] })
-            };
-            for y in [y0, y1] {
-                for side in [-1.0f32, 1.0] {
-                    edge(corner(a, side, y), corner(b, side, y));
+        for ri in 0..2 {
+            let rp = self.rails[ri];
+            let dir = if hash01(self.seed ^ 0x51DE, ri as u32) < 0.5 { 1.0f32 } else { -1.0 };
+            let s0 = hash01(self.seed ^ 0xC0DE, ri as u32) as f64 * span as f64;
+            // 長い再生でも精度が落ちないよう、先頭の位置は f64 で 1 区画の中へ折り返す
+            let head = ((s0 + dir as f64 * SPEED * t).rem_euclid(span as f64)) as f32 - WORLD;
+            for car in 0..CARS {
+                let sa = head - dir * (car as f32 * (CAR_LEN + GAP));
+                let sb = sa - dir * CAR_LEN;
+                // 車両の中央が区画に入るよう、両端を同じだけずらす (線路の形は区画の周期でつながる)
+                let shift = (((sa + sb) * 0.5) / span).round() * span;
+                let at = |sv: f32| -> [f32; 2] { rail_curve(ri, sv - shift, rp) };
+                let (a, b) = (at(sa), at(sb));
+                let (dx, dz) = (a[0] - b[0], a[1] - b[1]);
+                let l = (dx * dx + dz * dz).sqrt().max(1e-4);
+                let (nx, nz) = (-dz / l * hw, dx / l * hw);
+                let corner = |p: [f32; 2], side: f32, y: f32| [p[0] + nx * side, y, p[1] + nz * side];
+                let mut edge = |p: [f32; 3], q: [f32; 3]| {
+                    out.push(CitySeg { a: [p[0], p[1], p[2], LAYER_RAIL], b: [q[0], q[1], q[2], 5.0], c: [0.0; 4] })
+                };
+                for y in [y0, y1] {
+                    for side in [-1.0f32, 1.0] {
+                        edge(corner(a, side, y), corner(b, side, y));
+                    }
+                    edge(corner(a, -1.0, y), corner(a, 1.0, y));
+                    edge(corner(b, -1.0, y), corner(b, 1.0, y));
                 }
-                edge(corner(a, -1.0, y), corner(a, 1.0, y));
-                edge(corner(b, -1.0, y), corner(b, 1.0, y));
-            }
-            for side in [-1.0f32, 1.0] {
-                edge(corner(a, side, y0), corner(a, side, y1));
-                edge(corner(b, side, y0), corner(b, side, y1));
-                // 窓の並び
-                let ym = y0 + (y1 - y0) * 0.62;
-                edge(corner(a, side, ym), corner(b, side, ym));
+                for side in [-1.0f32, 1.0] {
+                    edge(corner(a, side, y0), corner(a, side, y1));
+                    edge(corner(b, side, y0), corner(b, side, y1));
+                    // 窓の並び
+                    let ym = y0 + (y1 - y0) * 0.62;
+                    edge(corner(a, side, ym), corner(b, side, ym));
+                }
             }
         }
     }
@@ -399,7 +392,7 @@ impl CityGeometry {
     /// 時刻 `t` に線路を走っている電車の線画 (区画の座標。区画ごとに敷き直して描く)。
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn train_segs(&self, t: f64) -> Vec<CitySeg> {
-        let mut out = Vec::with_capacity(98);
+        let mut out = Vec::with_capacity(2 * 98);
         self.train_segs_into(t, &mut out);
         out
     }
@@ -450,15 +443,24 @@ impl CityGeometry {
             [rng.range(-0.4, 0.4) * WORLD, rng.range(4.0, 12.0) * prof.rail_swing, rail_freq(&mut rng), rng.range(0.0, std::f32::consts::TAU)],
             [rng.range(-0.4, 0.4) * WORLD, rng.range(4.0, 12.0) * prof.rail_swing, rail_freq(&mut rng), rng.range(0.0, std::f32::consts::TAU)],
         ];
-        let mut rail_pts: Vec<[f32; 2]> = Vec::new();
+        // 建物を置かない帯 (線路と高架の中心線を細かく刻んだ点, 中心線から空ける幅)
+        let mut keep_clear: Vec<([f32; 2], f32)> = Vec::new();
+        let mut clear_line = |p: [f32; 2], q: [f32; 2], half: f32| {
+            let n = ((q[0] - p[0]).hypot(q[1] - p[1]) / 0.4).ceil().max(1.0) as usize;
+            for i in 0..=n {
+                let u = i as f32 / n as f32;
+                keep_clear.push(([p[0] + (q[0] - p[0]) * u, p[1] + (q[1] - p[1]) * u], half));
+            }
+        };
         for (ri, rp) in rail_params.iter().enumerate() {
             let n = 96;
             let mut prev: Option<[f32; 2]> = None;
             for k in 0..=n {
                 let s = -WORLD + 2.0 * WORLD * k as f32 / n as f32;
                 let c = rail_curve(ri, s, *rp);
-                rail_pts.push(c);
                 if let Some(p) = prev {
+                    // 複線 (±0.7) と電車の車幅 (0.62) にすき間を足した分
+                    clear_line(p, c, 1.6);
                     let (dx, dz) = (c[0] - p[0], c[1] - p[1]);
                     let l = (dx * dx + dz * dz).sqrt().max(1e-4);
                     let (nx, nz) = (-dz / l, dx / l);
@@ -473,7 +475,6 @@ impl CityGeometry {
                 prev = Some(c);
             }
         }
-        let near_rail = |p: [f32; 2], r: f32| rail_pts.iter().any(|q| (q[0] - p[0]).abs() < r && (q[1] - p[1]).abs() < r);
 
         // ── 道路 (縁石の 2 本線) と地図の格子 ──
         for st in &streets {
@@ -531,6 +532,8 @@ impl CityGeometry {
             for k in 0..=n {
                 let cur = highway_point(k as f32 / n as f32, amp, phase);
                 if let Some(p0) = prev {
+                    // 2 車線 (±0.75) と橋脚にすき間を足した分
+                    clear_line(p0, cur, 1.5);
                     let (dx, dz) = (cur[0] - p0[0], cur[1] - p0[1]);
                     let l = (dx * dx + dz * dz).sqrt().max(1e-4);
                     let (nx, nz) = (-dz / l, dx / l);
@@ -562,6 +565,11 @@ impl CityGeometry {
             .map(|&(k, spread)| ([rng.range(-0.8, 0.8) * WORLD, rng.range(-0.8, 0.8) * WORLD], rng.range(10.0, 18.0) * spread, k))
             .collect();
         let wrap = |d: f32| d - (d / (2.0 * WORLD)).round() * 2.0 * WORLD;
+        // 箱 (x0, x1, z0, z1) が線路・高架の帯にかかるか (区画の繰り返しで隣から来る分も見る)
+        let on_track = |x0: f32, x1: f32, z0: f32, z1: f32| {
+            let (cx, cz, hx, hz) = ((x0 + x1) * 0.5, (z0 + z1) * 0.5, (x1 - x0) * 0.5, (z1 - z0) * 0.5);
+            keep_clear.iter().any(|&(q, m)| wrap(q[0] - cx).abs() < hx + m && wrap(q[1] - cz).abs() < hz + m)
+        };
         let density = |p: [f32; 2]| {
             centers
                 .iter()
@@ -606,10 +614,10 @@ impl CityGeometry {
                         if x1 - x0 < 0.8 || z1 - z0 < 0.8 {
                             continue;
                         }
-                        let c = [(x0 + x1) * 0.5, (z0 + z1) * 0.5];
-                        if near_rail(c, 2.6) {
+                        if on_track(x0, x1, z0, z1) {
                             continue;
                         }
+                        let c = [(x0 + x1) * 0.5, (z0 + z1) * 0.5];
                         let d = density(c);
                         let r = rng.next();
                         let mut h = (0.6 + 2.2 * rng.next() + d * 30.0 * r.powf(1.6) + if r > 0.985 { 12.0 } else { 0.0 }) * prof.height;
