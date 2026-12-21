@@ -29,7 +29,7 @@ Symphonia は MPL-2.0 です。Lucid は Symphonia を改変せずに使って�
 
 ## 学習済みモデル
 
-- [Beat This!](https://github.com/CPJKU/beat_this) (Foscarin, Schlüter, Widmer, ISMIR 2024) の small モデルを ONNX に変換したもの (`crates/lucid-core/models/`)。実行ファイルに埋め込んでいます。MIT License, Copyright (c) Institute of Computational Perception, JKU Linz。全文は `crates/lucid-core/models/LICENSE-beat-this`
+- [Beat This!](https://github.com/CPJKU/beat_this) (Foscarin, Schlüter, Widmer, ISMIR 2024) の small モデルを ONNX に変換したもの (`crates/lucid-core/models/`)。実行ファイルに埋め込んでいます。MIT License, Copyright (c) Institute of Computational Perception, JKU Linz。全文は THIRD_PARTY_LICENSES.md の beat-this の項 (ソースでは `crates/lucid-core/models/LICENSE-beat-this`)。学習に使われた音源の一部は著作権付きですが、配布されているのはモデルの重みだけで音源は含みません
 
 ## フォント
 
