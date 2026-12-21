@@ -52,9 +52,9 @@
 | `  src/secret.rs` | LLM の API キーを Windows の資格情報マネージャーへ保存 (`keyring-core`) |
 | `  src/art.rs` | アルバムアートの読み込み (埋め込み画像・`cover.jpg` 等) と縮小・GPU 上の枚数制限 |
 | `  src/batch.rs` | 未解析の曲を裏で 1 曲ずつ解析してキャッシュを作る (再生の読み込み中は止める) |
-| `  src/gui.rs` | 操作画面 (egui): Home / Library / Settings / ミニプレイヤー / 再生キュー、Stage の操作 UI (右上メニュー・Desktop モードの小さな操作バー)、Standard と Cyberpunk の UI テーマ |
+| `  src/gui.rs`, `src/gui/` | 操作画面 (egui、画面ごとに `gui/` の下へ分割): Home / Library / Settings / ミニプレイヤー / 再生キュー、Stage の操作 UI (右上メニュー・Desktop モードの小さな操作バー)、Standard と Cyberpunk の UI テーマ |
 | `  src/i18n.rs` | 表示言語 (自動 / 日本語 / English)。画面の文字は日本語で書いて `tr()` / `trf!` で包み、英語は `i18n_en.rs` の対応表から引く。抜けはテストで検出 |
-| `  src/gui_score.rs` | Visual Score 画面 (エネルギー・曲構造・コード・歌詞・感情・配色・演出のタイムラインと詳細) |
+| `  src/gui/score_view.rs` | Visual Score 画面 (エネルギー・曲構造・コード・歌詞・感情・配色・演出のタイムラインと詳細) |
 | `  src/loader.rs` | 別スレッドでの読み込み、解析キャッシュ、裏での LLM 解析 |
 | `  src/config.rs` | 設定ファイル (`%APPDATA%\Lucid\config.json` — 表示・音量/再生・ライブラリ・解析。API キーは保存しない) |
 | `  src/ui.rs` | 画面の切り替え状態と操作アクションの定義 (描画はすべて `gui.rs`) |

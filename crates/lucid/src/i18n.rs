@@ -92,7 +92,14 @@ mod tests {
             keys
         };
         let mut missing = Vec::new();
-        for f in ["gui.rs", "gui_score.rs", "gui_export.rs", "main.rs", "library.rs", "loader.rs"] {
+        // 画面の文言を持つファイル (分割した gui/ と app/ の下も全部)
+        let mut files: Vec<String> = ["gui.rs", "main.rs", "library.rs", "loader.rs"].map(String::from).to_vec();
+        for sub in ["gui", "app"] {
+            for e in std::fs::read_dir(dir.join(sub)).unwrap() {
+                files.push(format!("{sub}/{}", e.unwrap().file_name().to_string_lossy()));
+            }
+        }
+        for f in &files {
             let src = std::fs::read_to_string(dir.join(f)).unwrap();
             for k in re_key(&src) {
                 match table().get(k.as_str()) {
