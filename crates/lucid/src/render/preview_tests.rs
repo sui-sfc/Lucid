@@ -452,7 +452,7 @@ fn render_ui_previews() {
                 default_view: ViewMode::Home,
                 toast: None,
                 fps: None,
-                export: name.contains("export_progress").then(|| crate::gui::ExportStatus { title: "Crimson Pulse", progress: 0.42, eta: Some(95.0) }),
+                export: name.contains("export_progress").then_some(crate::gui::ExportStatus { title: "Crimson Pulse", progress: 0.42, eta: Some(95.0) }),
                 chrome: crate::gui::WindowChrome { custom: true, maximized: false, focused: true, fullscreen: false },
             };
             for _ in 0..3 {

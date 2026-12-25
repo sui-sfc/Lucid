@@ -1,9 +1,9 @@
 //! スキャン都市 (Scene Layer のシーン `scan_city`)。Lucid 本体と Lucid Stage が共有するライブラリ。
 //!
-//! - [`geometry`]: 曲ごとの種から、線画の街 (街区・ビル・道路・線路・人と車) を自動で組み立てる (`CityGeometry`)
-//! - [`flight`]: 一曲をカットなしの一本の飛行で撮る飛行ルート (`Flight`)
-//! - [`plan`]: Visual Score からカメラ・走査の前線・停電・歌詞配置・演出キューを計算する (`CityPlan`)
-//! - [`math`]: ヒープ確保なしの 3D ベクトル・行列演算・決定的乱数
+//! - `geometry`: 曲ごとの種から、線画の街 (街区・ビル・道路・線路・人と車) を自動で組み立てる (`CityGeometry`)
+//! - `flight`: 一曲をカットなしの一本の飛行で撮る飛行ルート (`Flight`)
+//! - `plan`: Visual Score からカメラ・走査の前線・停電・歌詞配置・演出キューを計算する (`CityPlan`)
+//! - `math`: ヒープ確保なしの 3D ベクトル・行列演算・決定的乱数
 //!
 //! 描画は [`CityPass`] (`city_pass.rs` + `shaders/city.wgsl`)。HUD と残りの描画は Lucid 本体側。
 

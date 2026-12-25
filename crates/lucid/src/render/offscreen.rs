@@ -28,7 +28,7 @@ pub struct Offscreen {
 impl Offscreen {
     /// `width` は 4 の倍数、`height` は 2 の倍数にする (NV12 の 1 スレッドが 4x2 画素を受け持つ)。
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, width: u32, height: u32, scene_scale: f32, art: Option<(&[u8], u32, u32)>) -> Self {
-        assert!(width % 4 == 0 && height % 2 == 0, "動画の大きさは幅 4・高さ 2 の倍数");
+        assert!(width.is_multiple_of(4) && height.is_multiple_of(2), "動画の大きさは幅 4・高さ 2 の倍数");
         let mut core = CoreRenderer::new(device.clone(), queue, FORMAT, width, height);
         core.set_scene_scale(scene_scale);
         core.set_city_art(art);

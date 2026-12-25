@@ -63,6 +63,8 @@ pub trait Sink {
 }
 
 /// 音声 (16 bit、インターリーブ)。AAC が受け付ける 44.1k / 48k、1〜2 ch にそろえてある
+/// (読むのは Windows の Media Foundation のエンコーダーだけ)
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Pcm16 {
     pub samples: Vec<i16>,
     pub rate: u32,
@@ -323,7 +325,7 @@ pub fn to_pcm16(samples: &[f32], channels: usize, rate: u32) -> Pcm16 {
     let ch = channels.max(1);
     let out_ch = ch.min(2);
     let frames = samples.len() / ch;
-    let out_rate = if rate == 44_100 || rate == 48_000 { rate } else if rate % 44_100 == 0 { 44_100 } else { 48_000 };
+    let out_rate = if rate == 44_100 || rate == 48_000 { rate } else if rate.is_multiple_of(44_100) { 44_100 } else { 48_000 };
     if frames == 0 {
         return Pcm16 { samples: Vec::new(), rate: out_rate, channels: out_ch as u32 };
     }

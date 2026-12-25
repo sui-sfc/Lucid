@@ -19,11 +19,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # clippy は版を固定する (Rust の新しい版が新しい警告を足しても、急に CI が落ちないように)。
+      # 上げるときはこの版と下の `cargo +版 clippy` を書き換え、出た警告を直す
+      - name: clippy 用の Rust (版を固定) を用意
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          components: clippy
+
+      # ビルドとテストは最新の stable (後から入れたほうが既定になる)
       - name: Rust (stable) を用意
         uses: dtolnay/rust-toolchain@stable
 
       - name: ビルドキャッシュ
         uses: Swatinem/rust-cache@v2
+
+      - name: 静的チェック (clippy。警告もエラーにする)
+        run: cargo +1.101.0 clippy --workspace --all-targets -- -D warnings
 
       - name: テスト (解析エンジンとシェーダー)
         run: cargo test --release --workspace

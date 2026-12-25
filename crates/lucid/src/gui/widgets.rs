@@ -90,7 +90,6 @@ pub(super) fn icon_button(ui: &mut egui::Ui, pal: &Pal, icon: &str, active: bool
 
 
 /// アルバムアート。まだ読めていないか無い曲は色と頭文字の代用表示。
-
 pub(super) fn art_or_placeholder(p: &egui::Painter, arts: &mut ArtCache, rect: egui::Rect, t: &LibraryTrack, pal: &Pal) {
     match arts.get(&t.path) {
         Some(tex) => paint_texture(p, rect, tex, pal),
