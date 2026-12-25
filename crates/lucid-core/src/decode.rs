@@ -100,7 +100,7 @@ pub fn probe_meta(path: &Path) -> Result<(TrackMeta, Option<f64>)> {
         .and_then(|track| {
             let n_frames = track.num_frames?;
             let rate = track.codec_params.as_ref()?.audio()?.sample_rate?;
-            (rate > 0).then(|| n_frames as f64 / rate as f64)
+            (rate > 0).then_some(n_frames as f64 / rate as f64)
         });
     Ok((meta, duration))
 }

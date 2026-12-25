@@ -652,6 +652,7 @@ impl CityPlan {
     }
 
     /// 再生位置 `t` の街の見え方 (ヒープ確保なし)。
+    #[allow(clippy::too_many_arguments)]
     pub fn frame(&self, geo: &CityGeometry, t: f64, size: (f32, f32), motion: f32, light: f32, audio: &CityAudioInput, art_on: bool) -> CityFrame {
         let (w, h) = (size.0.max(1.0), size.1.max(1.0));
         let si = self.scan_at(t);

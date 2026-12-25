@@ -5,6 +5,8 @@
 pub struct Rng(pub u32);
 
 impl Rng {
+    /// 0..1 の次の乱数。`Iterator` ではない (終わりが無く、f32 を直接返す) ので trait にはしない
+    #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn next(&mut self) -> f32 {
         self.0 ^= self.0 << 13;

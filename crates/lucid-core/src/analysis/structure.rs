@@ -177,9 +177,9 @@ fn section_sim(a: &[f32], b: &[f32]) -> f32 {
     let mut best = base;
     for shift in [-2isize, -1, 1, 2] {
         let mut chroma_dot = 0.0f32;
-        for k in 0..12 {
+        for (k, &ak) in a.iter().enumerate().take(12) {
             let j = (k as isize + shift).rem_euclid(12) as usize;
-            chroma_dot += a[k] * b[j];
+            chroma_dot += ak * b[j];
         }
         // 転調一致はわずかなペナルティ (0.04) を掛けて、無転調一致を優先する
         let sim = (chroma_dot + tail_dot) / denom - 0.04;

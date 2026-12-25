@@ -142,7 +142,7 @@ pub fn hud(f: &CityFrame, inp: &HudInput, size: (f32, f32)) -> (Vec<crate::rende
     let mut y = ruler_top + scroll;
     let mut ti = 0u32;
     while y < ruler_bot {
-        let major = ti % 5 == 0;
+        let major = ti.is_multiple_of(5);
         let tw = if major { 10.0 * k } else { 5.0 * k };
         rects.push(UiRect { rect: [ruler_x - tw, y, tw, 1.1 * k], clip, fill: tick_col, border: [0.0; 4], params: [0.0; 4] });
         y += step;

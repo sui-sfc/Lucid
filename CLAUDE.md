@@ -11,7 +11,8 @@
 - プレビュー画像を書き出すテストは `render/*preview_tests.rs` にある。描画を触らないなら読まない。
 - 画面の文字は日本語で書いて `tr()` で包む。英語は `crates/lucid/src/i18n_en.rs`
   (`gui/` と `app/` の下の抜けはテスト `every_key_is_translated` で見つかる)。
-- 確認: `cargo test --workspace` (Linux では `libasound2-dev` が要る)。
+- 確認: `cargo test --workspace` と `cargo clippy --workspace --all-targets -- -D warnings` (Linux では `libasound2-dev` が要る)。
+  CI も clippy を通す (警告もエラー)。CI の clippy は版を固定してある (`.github/workflows/windows.yml`)。
 
 ## 地図
 
