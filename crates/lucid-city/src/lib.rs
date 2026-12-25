@@ -16,7 +16,7 @@ mod plan;
 pub use geometry::{CityGeometry, visible_tiles_into};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use geometry::visible_tiles;
-pub use city_pass::CityPass;
+pub use city_pass::{CITY_WGSL, CityPass};
 pub use math::{dist3, plane_gap, project};
 pub use plan::CityPlan;
 

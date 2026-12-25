@@ -12,10 +12,22 @@ const MAX_TILES: usize = crate::MAX_TILES;
 /// 動的オフセットの間隔 (wgpu の最小アラインメント)
 const TILE_STRIDE: u64 = 256;
 
+/// exe に埋め込んだ city.wgsl。開発中のホットリロードで、ディスクの中身と比べるのに使う
+pub const CITY_WGSL: &str = include_str!("shaders/city.wgsl");
+
+/// city.wgsl から作る描画パイプライン (シェーダーを差し替えるときはまとめて作り直す)
+struct CityPipelines {
+    face: wgpu::RenderPipeline,
+    line: wgpu::RenderPipeline,
+    point: wgpu::RenderPipeline,
+    /// 夜明けの空と地平線の霞 (画面全体)
+    sky: wgpu::RenderPipeline,
+}
+
 pub struct CityPass {
-    face_pipeline: wgpu::RenderPipeline,
-    line_pipeline: wgpu::RenderPipeline,
-    point_pipeline: wgpu::RenderPipeline,
+    pipes: CityPipelines,
+    /// パイプラインの作り直しに使う (バインドグループの並び)
+    layout: wgpu::PipelineLayout,
     uniform_buf: wgpu::Buffer,
     bgl: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
@@ -25,8 +37,6 @@ pub struct CityPass {
     tile_buf: wgpu::Buffer,
     tile_bg: wgpu::BindGroup,
     geo: Option<(Arc<CityGeometry>, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)>,
-    /// 夜明けの空 (画面全体)
-    sky_pipeline: wgpu::RenderPipeline,
     /// 壁の歌詞の点 (識別子, バッファ, 点の数)
     lyric: Option<(u64, wgpu::Buffer, u32)>,
     /// 歌詞の語ごとの箱 (色収差をかけない範囲を出すため)
@@ -38,6 +48,71 @@ pub struct CityPass {
     tiles_buf: Vec<(i32, i32)>,
     tile_staging: Vec<u8>,
     train_staging: Vec<CitySeg>,
+}
+
+impl CityPipelines {
+    /// `src` (city.wgsl の中身) からパイプラインを作る。文法の誤りなどは wgpu の検証エラーになる
+    fn build(device: &wgpu::Device, layout: &wgpu::PipelineLayout, src: &str) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("city.wgsl"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let additive = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+        };
+        // 面: rgb は加算、a で背後を暗くする
+        let darken = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+        };
+        let mk = |label: &str, vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>], blend, write_depth: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(write_depth),
+                    depth_compare: Some(if write_depth { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::LessEqual }),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let face_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<CityVert>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+        };
+        let seg_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<CitySeg>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+        };
+        let point_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<CityPoint>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+        };
+        Self {
+            face: mk("city_face", "vs_face", "fs_face", &[Some(face_layout)], darken, true),
+            line: mk("city_line", "vs_line", "fs_line", &[Some(seg_layout)], additive, false),
+            point: mk("city_point", "vs_point", "fs_point", &[Some(point_layout)], additive, false),
+            sky: mk("city_sky", "vs_sky", "fs_sky", &[], additive, false),
+        }
+    }
 }
 
 impl CityPass {
@@ -114,68 +189,11 @@ impl CityPass {
             bind_group_layouts: &[Some(&bgl), Some(&tile_bgl)],
             immediate_size: 0,
         });
-        let module = device.create_shader_module(wgpu::include_wgsl!("shaders/city.wgsl"));
-        let additive = wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-        };
-        // 面: rgb は加算、a で背後を暗くする
-        let darken = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-        };
-        let mk = |label: &str, vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>], blend, write_depth: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(write_depth),
-                    depth_compare: Some(if write_depth { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::LessEqual }),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let face_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<CityVert>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-        };
-        let seg_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<CitySeg>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
-        };
-        let point_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<CityPoint>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-        };
-        let face_pipeline = mk("city_face", "vs_face", "fs_face", &[Some(face_layout)], darken, true);
-        let line_pipeline = mk("city_line", "vs_line", "fs_line", &[Some(seg_layout)], additive, false);
-        let point_pipeline = mk("city_point", "vs_point", "fs_point", &[Some(point_layout)], additive, false);
-        let sky_pipeline = mk("city_sky", "vs_sky", "fs_sky", &[], additive, false);
+        let pipes = CityPipelines::build(device, &layout, CITY_WGSL);
         let depth_view = depth_texture(device, w, h);
         Self {
-            face_pipeline,
-            line_pipeline,
-            point_pipeline,
+            pipes,
+            layout,
             uniform_buf,
             bgl,
             bind_group,
@@ -185,7 +203,6 @@ impl CityPass {
             tile_buf,
             tile_bg,
             geo: None,
-            sky_pipeline,
             lyric: None,
             lyric_boxes: Vec::new(),
             train_buf: train_buffer(device, 4096),
@@ -193,6 +210,20 @@ impl CityPass {
             tiles_buf: Vec::with_capacity(MAX_TILES),
             tile_staging: vec![0u8; (TILE_STRIDE as usize) * (MAX_TILES + 1)],
             train_staging: Vec::with_capacity(128),
+        }
+    }
+
+    /// 街のシェーダーを `src` (city.wgsl の中身) に差し替える (開発中のホットリロード用)。
+    /// 文法の誤りなどで作れなかったときは前のまま描き続け、エラーの説明を返す
+    pub fn reload_shader(&mut self, device: &wgpu::Device, src: &str) -> Result<(), String> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipes = CityPipelines::build(device, &self.layout, src);
+        match pollster::block_on(scope.pop()) {
+            None => {
+                self.pipes = pipes;
+                Ok(())
+            }
+            Some(e) => Err(e.to_string()),
         }
     }
 
@@ -344,20 +375,20 @@ impl CityPass {
         pass.set_bind_group(0, &self.bind_group, &[]);
         let offset = |i: usize| (i as u64 * TILE_STRIDE) as u32;
         // 空: 地平線の街明かりの霞 (いつも) + 夜明け (夜明けのときだけ強まる)。面より先に描き、ビルの面が手前を隠す
-        pass.set_pipeline(&self.sky_pipeline);
+        pass.set_pipeline(&self.pipes.sky);
         pass.set_bind_group(1, &self.tile_bg, &[offset(tile_count)]);
         pass.draw(0..3, 0..1);
         // 透視 (X-Ray) 時は全フラグメントが discard されるため、面描画自体をスキップして GPU 負荷を削減
         let is_xray = u.style[1] > 0.5 && u.style[1] < 1.5;
         if !is_xray {
-            pass.set_pipeline(&self.face_pipeline);
+            pass.set_pipeline(&self.pipes.face);
             pass.set_vertex_buffer(0, faces.slice(..));
             for i in 0..tile_count {
                 pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
                 pass.draw(0..g.faces.len() as u32, 0..1);
             }
         }
-        pass.set_pipeline(&self.line_pipeline);
+        pass.set_pipeline(&self.pipes.line);
         pass.set_vertex_buffer(0, segs.slice(..));
         for i in 0..tile_count {
             pass.set_bind_group(1, &self.tile_bg, &[offset(i)]);
@@ -371,7 +402,7 @@ impl CityPass {
                 pass.draw(0..6, 0..self.train_n);
             }
         }
-        pass.set_pipeline(&self.point_pipeline);
+        pass.set_pipeline(&self.pipes.point);
         pass.set_vertex_buffer(0, points.slice(..));
         let (fx, fz) = ((u.focus[0] / span).round() as i32, (u.focus[1] / span).round() as i32);
         for (i, &(dx, dz)) in self.tiles_buf.iter().enumerate() {

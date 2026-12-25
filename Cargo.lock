@@ -2068,6 +2068,7 @@ dependencies = [
  "bytemuck",
  "lucid-core",
  "naga",
+ "pollster",
  "wgpu",
 ]
 

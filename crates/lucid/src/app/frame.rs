@@ -296,6 +296,15 @@ impl App {
             };
             let segs = self.wire.segs_for(mode, g.res_time[2]);
             renderer.render(&self.visual, segs, &ui_rects, &text, gui_frame.as_ref());
+            // 開発ビルド: シェーダーを保存して読み直したら知らせる (エラーの全文はコンソール)
+            #[cfg(debug_assertions)]
+            match renderer.take_shader_reload() {
+                Some(render::ShaderReload::Done(list)) => self.ui.notify(trf!("シェーダーを読み直しました: {}", list)),
+                Some(render::ShaderReload::Failed(list)) => {
+                    self.ui.notify(trf!("シェーダーに誤りがあります (前のまま描いています。詳細はコンソール): {}", list))
+                }
+                None => {}
+            }
         }
         self.handle_actions(gui_actions);
     }

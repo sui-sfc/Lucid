@@ -155,7 +155,7 @@ V / T / G / H / L / R / F は Visual Stage でだけ効きます (操作画面�
 
 ## ビルド
 
-Rust (stable、1.85 以降) が必要です。
+Rust (最新の stable) が必要です (let-chains などを使うので 1.88 より前では通りません)。
 
 ```powershell
 # Windows 上で
@@ -177,11 +177,20 @@ cargo build --release --target x86_64-pc-windows-gnu
 cargo run --release -p lucid-core --bin lucid-analyze -- song.mp3 --json score.json
 ```
 
-テスト:
+テストと静的チェック (CI と同じ):
 
 ```bash
 cargo test --release --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+開発中の確認は開発ビルドが速いです (差分ビルドは数秒。`--release` は最適化のぶん 1 分以上かかります):
+
+```bash
+cargo run -p lucid -- song.mp3
+```
+
+開発ビルドでは **シェーダーのホットリロード** が効きます。`crates/lucid/src/shaders/*.wgsl` や `crates/lucid-city/src/shaders/city.wgsl` を保存すると、アプリを再起動せずにその場で見た目が変わります (曲の位置もそのまま)。文法の誤りなどがあれば前のシェーダーのまま描き続け、エラーの場所をコンソールに出します。リリースビルドは exe に埋め込んだシェーダーだけを使い、ファイルは読みません。
 
 ## 構成
 
