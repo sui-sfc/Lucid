@@ -432,6 +432,8 @@ pub static EN: &[(&str, &str)] = &[
     ("開始", "Start"),
     ("終了", "End"),
     ("0 なら曲の最後まで書き出します", "Leave 0 to export until the end of the track"),
+    ("シェーダーを読み直しました: {}", "Shaders reloaded: {}"),
+    ("シェーダーに誤りがあります (前のまま描いています。詳細はコンソール): {}", "Shader error (still drawing the previous version; see the console for details): {}"),
 ];
 
 /// ソースに `tr("…")` の形で書かれていない (列挙型や解析の段階名から来る) キー

@@ -13,9 +13,14 @@
 pub mod offscreen;
 pub mod text;
 mod lyric_layout;
+mod pipelines;
+mod shaders;
 mod targets;
 
 use lyric_layout::{lyric_points, relay_points};
+use pipelines::{PipeLayouts, Pipelines};
+#[cfg(debug_assertions)]
+pub use shaders::ShaderReload;
 use targets::{create_targets, instance_buffer, pipeline, run_fs_pass};
 
 use crate::visual::{Globals, Particle, SceneUniform, VisualState};
@@ -78,31 +83,25 @@ struct CoreRenderer {
     height: u32,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
-    bg_pipeline: wgpu::RenderPipeline,
-    ring_pipeline: wgpu::RenderPipeline,
-    fg_pipeline: wgpu::RenderPipeline,
     scene_buf: wgpu::Buffer,
     scene_u_bg: wgpu::BindGroup,
-    scene_pipeline: wgpu::RenderPipeline,
     composite_bgl: wgpu::BindGroupLayout,
-    composite_pipeline: wgpu::RenderPipeline,
     /// Scene Layer の内部解像度 (画面に対する倍率)
     scene_scale: f32,
-    particle_pipeline: wgpu::RenderPipeline,
     inst_buf: wgpu::Buffer,
     inst_cap: usize,
-    wire_pipeline: wgpu::RenderPipeline,
     wire_buf: wgpu::Buffer,
     wire_cap: usize,
-    ui_pipeline: wgpu::RenderPipeline,
     ui_buf: wgpu::Buffer,
     ui_cap: usize,
     sampler: wgpu::Sampler,
     bloom_bgl: wgpu::BindGroupLayout,
     post_bgl: wgpu::BindGroupLayout,
-    bright_pipeline: wgpu::RenderPipeline,
-    blur_pipeline: wgpu::RenderPipeline,
-    post_pipeline: wgpu::RenderPipeline,
+    /// パイプラインの作り直しで使い回すバインドグループの並び (作り直すのは開発ビルドだけ)
+    #[cfg(debug_assertions)]
+    layouts: PipeLayouts,
+    /// WGSL から作った描画パイプライン (開発ビルドではシェーダーの保存で作り直す)
+    pipes: Pipelines,
     bloom_buf_bright: wgpu::Buffer,
     bloom_buf_h1: wgpu::Buffer,
     bloom_buf_v1: wgpu::Buffer,
@@ -174,25 +173,6 @@ impl CoreRenderer {
             bind_group_layouts: &[Some(&globals_bgl), Some(&scene_u_bgl)],
             immediate_size: 0,
         });
-        let scene_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/scene.wgsl"));
-        let scene_pipeline = pipeline(&device, &scene_layer_layout, &scene_module, "fs_main", HDR_FORMAT, &[], None, "scene_layer");
-        // 抽象背景もリングの指定 (SceneUniform) を読む
-        let bg_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/background.wgsl"));
-        let bg_pipeline = pipeline(&device, &scene_layer_layout, &bg_module, "fs_main", HDR_FORMAT, &[], None, "background");
-        // 円形リング (型 1〜5): rgb は加算、a で背後を暗くする (日食の円盤)
-        let ring_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-            alpha: wgpu::BlendComponent::OVER,
-        };
-        let ring_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/ring.wgsl"));
-        let ring_pipeline = pipeline(&device, &scene_layer_layout, &ring_module, "fs_main", HDR_FORMAT, &[], Some(ring_blend), "ring");
-        // 前景 (光の帯・前ボケ・万華鏡): 加算
-        let fg_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-            alpha: wgpu::BlendComponent::OVER,
-        };
-        let fg_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/foreground.wgsl"));
-        let fg_pipeline = pipeline(&device, &scene_layer_layout, &fg_module, "fs_main", HDR_FORMAT, &[], Some(fg_blend), "foreground");
 
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("composite_bgl"),
@@ -221,61 +201,14 @@ impl CoreRenderer {
             bind_group_layouts: &[Some(&composite_bgl)],
             immediate_size: 0,
         });
-        let composite_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/composite.wgsl"));
-        // 情景 + 抽象背景 × 残す量 (ブレンド定数)
-        let composite_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::Constant, operation: wgpu::BlendOperation::Add },
-            alpha: wgpu::BlendComponent::OVER,
-        };
-        let composite_pipeline = pipeline(&device, &composite_layout, &composite_module, "fs_main", HDR_FORMAT, &[], Some(composite_blend), "scene_composite");
         let scene_scale = DEFAULT_SCENE_SCALE;
 
-        let p_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/particles.wgsl"));
-        let inst_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Particle>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
-        };
-        let additive = wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-            alpha: wgpu::BlendComponent::OVER,
-        };
-        let particle_pipeline = pipeline(&device, &scene_layout, &p_module, "fs_main", HDR_FORMAT, &[Some(inst_layout)], Some(additive), "particles");
         let inst_cap = 4096;
         let inst_buf = instance_buffer(&device, inst_cap * std::mem::size_of::<Particle>());
 
-        let w_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/wire.wgsl"));
-        let seg_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Seg>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
-        };
-        let wire_pipeline = pipeline(&device, &scene_layout, &w_module, "fs_main", HDR_FORMAT, &[Some(seg_layout)], Some(additive), "wire");
         let wire_cap = 8192;
         let wire_buf = instance_buffer(&device, wire_cap * std::mem::size_of::<Seg>());
 
-        let ui_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/ui.wgsl"));
-        let ui_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<UiRect>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![
-                0 => Float32x4,
-                1 => Float32x4,
-                2 => Float32x4,
-                3 => Float32x4,
-                4 => Float32x4
-            ],
-        };
-        let ui_pipeline = pipeline(
-            &device,
-            &scene_layout,
-            &ui_module,
-            "fs_main",
-            format,
-            &[Some(ui_layout)],
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            "ui",
-        );
         let ui_cap = 512;
         let ui_buf = instance_buffer(&device, ui_cap * std::mem::size_of::<UiRect>());
 
@@ -345,13 +278,15 @@ impl CoreRenderer {
             bind_group_layouts: &[Some(&globals_bgl), Some(&post_bgl)],
             immediate_size: 0,
         });
-
-        let bloom_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/bloom.wgsl"));
-        let bright_pipeline = pipeline(&device, &bloom_layout, &bloom_module, "fs_bright", HDR_FORMAT, &[], None, "bloom_bright");
-        let blur_pipeline = pipeline(&device, &bloom_layout, &bloom_module, "fs_blur", HDR_FORMAT, &[], None, "bloom_blur");
-
-        let post_module = device.create_shader_module(wgpu::include_wgsl!("../shaders/post.wgsl"));
-        let post_pipeline = pipeline(&device, &post_layout, &post_module, "fs_main", format, &[], None, "post");
+        let layouts = PipeLayouts {
+            scene: scene_layout,
+            scene_layer: scene_layer_layout,
+            composite: composite_layout,
+            bloom: bloom_layout,
+            post: post_layout,
+            format,
+        };
+        let pipes = Pipelines::new(&device, &layouts);
 
         let mk_ubuf = |label: &str| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -388,7 +323,16 @@ impl CoreRenderer {
         );
         let text = TextLayer::new(&device, &queue, format);
         let gui = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        let city = lucid_city::CityPass::new(&device, &queue, width, height);
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+        let mut city = lucid_city::CityPass::new(&device, &queue, width, height);
+        // 開発ビルド: 編集中の city.wgsl があればそれで始める (書き出しやプレビューも画面と同じ見た目に)
+        #[cfg(debug_assertions)]
+        if let Ok(src) = std::fs::read_to_string(shaders::city_path())
+            && src != lucid_city::CITY_WGSL
+            && let Err(e) = city.reload_shader(&device, &src)
+        {
+            eprintln!("city.wgsl に誤りがあるので、埋め込みのシェーダーで始めます:\n{e}");
+        }
         Self {
             device,
             queue,
@@ -396,30 +340,22 @@ impl CoreRenderer {
             height,
             globals_buf,
             globals_bg,
-            bg_pipeline,
-            ring_pipeline,
-            fg_pipeline,
             scene_buf,
             scene_u_bg,
-            scene_pipeline,
             composite_bgl,
-            composite_pipeline,
             scene_scale,
-            particle_pipeline,
             inst_buf,
             inst_cap,
-            wire_pipeline,
             wire_buf,
             wire_cap,
-            ui_pipeline,
             ui_buf,
             ui_cap,
             sampler,
             bloom_bgl,
             post_bgl,
-            bright_pipeline,
-            blur_pipeline,
-            post_pipeline,
+            #[cfg(debug_assertions)]
+            layouts,
+            pipes,
             bloom_buf_bright,
             bloom_buf_h1,
             bloom_buf_v1,
@@ -551,7 +487,7 @@ impl CoreRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.scene_pipeline);
+            pass.set_pipeline(&self.pipes.scene);
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, &self.scene_u_bg, &[]);
             pass.draw(0..3, 0..1);
@@ -574,13 +510,13 @@ impl CoreRenderer {
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, &self.scene_u_bg, &[]);
-            pass.set_pipeline(&self.bg_pipeline);
+            pass.set_pipeline(&self.pipes.bg);
             pass.draw(0..3, 0..1);
             if scene_on {
                 // 情景 + 抽象背景 × 残す量
                 let keep = vs.scene_keep() as f64;
                 pass.set_blend_constant(wgpu::Color { r: keep, g: keep, b: keep, a: 1.0 });
-                pass.set_pipeline(&self.composite_pipeline);
+                pass.set_pipeline(&self.pipes.composite);
                 pass.set_bind_group(0, &self.targets.composite_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -621,34 +557,34 @@ impl CoreRenderer {
             pass.set_bind_group(1, &self.scene_u_bg, &[]);
             if vs.ring_active() {
                 pass.set_bind_group(1, &self.scene_u_bg, &[]);
-                pass.set_pipeline(&self.ring_pipeline);
+                pass.set_pipeline(&self.pipes.ring);
                 pass.draw(0..3, 0..1);
             }
             // スキャン都市が主役のときは汎用の粒子を出さない (街の点群と混ざって散らかるため)
             if !vs.particles.is_empty() && vs.city_weight() < 0.5 {
-                pass.set_pipeline(&self.particle_pipeline);
+                pass.set_pipeline(&self.pipes.particle);
                 pass.set_vertex_buffer(0, self.inst_buf.slice(..));
                 pass.draw(0..6, 0..vs.particles.len() as u32);
             }
             if !wire.is_empty() {
-                pass.set_pipeline(&self.wire_pipeline);
+                pass.set_pipeline(&self.pipes.wire);
                 pass.set_vertex_buffer(0, self.wire_buf.slice(..));
                 pass.draw(0..6, 0..wire.len() as u32);
             }
             if vs.fg_shader_active() {
                 pass.set_bind_group(1, &self.scene_u_bg, &[]);
-                pass.set_pipeline(&self.fg_pipeline);
+                pass.set_pipeline(&self.pipes.fg);
                 pass.draw(0..3, 0..1);
             }
         }
 
         // 2. 2 段階ピラミッド HDR ブルーム (1/2 解像度タイト + 1/4 解像度広域ハロー)
-        run_fs_pass(enc, "bloom_bright", &self.targets.bloom_a_view, &self.bright_pipeline, &self.targets.bright_bg);
-        run_fs_pass(enc, "bloom_h1", &self.targets.bloom_b_view, &self.blur_pipeline, &self.targets.blur_h1_bg);
-        run_fs_pass(enc, "bloom_v1", &self.targets.bloom_a_view, &self.blur_pipeline, &self.targets.blur_v1_bg);
-        run_fs_pass(enc, "bloom_down_q", &self.targets.bloom_qa_view, &self.bright_pipeline, &self.targets.down_q_bg);
-        run_fs_pass(enc, "bloom_qh", &self.targets.bloom_qb_view, &self.blur_pipeline, &self.targets.blur_qh_bg);
-        run_fs_pass(enc, "bloom_qv", &self.targets.bloom_qa_view, &self.blur_pipeline, &self.targets.blur_qv_bg);
+        run_fs_pass(enc, "bloom_bright", &self.targets.bloom_a_view, &self.pipes.bright, &self.targets.bright_bg);
+        run_fs_pass(enc, "bloom_h1", &self.targets.bloom_b_view, &self.pipes.blur, &self.targets.blur_h1_bg);
+        run_fs_pass(enc, "bloom_v1", &self.targets.bloom_a_view, &self.pipes.blur, &self.targets.blur_v1_bg);
+        run_fs_pass(enc, "bloom_down_q", &self.targets.bloom_qa_view, &self.pipes.bright, &self.targets.down_q_bg);
+        run_fs_pass(enc, "bloom_qh", &self.targets.bloom_qb_view, &self.pipes.blur, &self.targets.blur_qh_bg);
+        run_fs_pass(enc, "bloom_qv", &self.targets.bloom_qa_view, &self.pipes.blur, &self.targets.blur_qv_bg);
 
         // 3. ポストプロセス合成 + 4. サイバーパンク UI パネル + 5. テキスト (歌詞・HUD・UI ラベル)
         {
@@ -665,12 +601,12 @@ impl CoreRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.post_pipeline);
+            pass.set_pipeline(&self.pipes.post);
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, &self.targets.post_bg, &[]);
             pass.draw(0..3, 0..1);
             if !ui.is_empty() {
-                pass.set_pipeline(&self.ui_pipeline);
+                pass.set_pipeline(&self.pipes.ui);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_vertex_buffer(0, self.ui_buf.slice(..));
                 pass.draw(0..6, 0..ui.len() as u32);
@@ -704,6 +640,11 @@ pub struct Renderer {
     pub adapter_names: Vec<String>,
     /// GPU デバイスを失った (ドライバーのリセットなど)。作り直しが要る
     lost: Arc<std::sync::atomic::AtomicBool>,
+    /// 開発ビルド: シェーダーのファイルを見張り、保存されたら作り直す (`shaders.rs`)
+    #[cfg(debug_assertions)]
+    shader_watch: shaders::ShaderWatcher,
+    #[cfg(debug_assertions)]
+    shader_reload: Option<ShaderReload>,
     // wgpu のサーフェスより後に破棄されるよう、ウィンドウは最後に置く
     window: Arc<Window>,
 }
@@ -762,7 +703,20 @@ impl Renderer {
         };
         surface.configure(&device, &config);
         let core = CoreRenderer::new(device, queue, format, config.width, config.height);
-        Ok(Self { instance, surface, config, core, adapter_name, adapter_names, lost, window })
+        Ok(Self {
+            instance,
+            surface,
+            config,
+            core,
+            adapter_name,
+            adapter_names,
+            lost,
+            #[cfg(debug_assertions)]
+            shader_watch: shaders::ShaderWatcher::new(),
+            #[cfg(debug_assertions)]
+            shader_reload: None,
+            window,
+        })
     }
 
     /// GPU デバイスを失ったか (要件定義書 12.2: 描画を作り直して復帰する)。
@@ -811,6 +765,8 @@ impl Renderer {
     }
 
     pub fn render(&mut self, vs: &VisualState, wire: &[Seg], ui: &[UiRect], frame_text: &TextFrame, gui: Option<&GuiFrame>) {
+        #[cfg(debug_assertions)]
+        self.hot_reload_shaders();
         if let Some(g) = gui {
             self.core.upload_gui_textures(g);
         }

@@ -9,6 +9,8 @@ license.workspace = true
 lucid-core = { path = "../lucid-core", default-features = false }
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
+# シェーダーの差し替えで wgpu のエラースコープの結果を待つ
+pollster = "0.4"
 
 [features]
 # Lucid 本体のテストが使う検証用の関数・環境変数での切り替え
